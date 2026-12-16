@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   canPerform,
+  validatePrivateBridgeUrl,
   type AccountUsageReport,
   type DashboardSummary,
+  type HnmoLinkSummary,
   type OracleAccountSummary,
   type VpsInstance,
   type VpsLifecycleState,
@@ -223,6 +225,14 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
     return map;
   }, [dashboard]);
 
+  const hnmoLinksByInstanceId = useMemo(() => {
+    const map = new Map<string, HnmoLinkSummary>();
+    for (const link of dashboard?.hnmoLinks ?? []) {
+      map.set(link.instanceId, link);
+    }
+    return map;
+  }, [dashboard]);
+
   const mergedUsages = useMemo(() => {
     if (!dashboard) return [];
     const usageById = new Map(dashboard.accountUsages.map((u) => [u.accountId, u]));
@@ -326,6 +336,13 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
               {syncingAll ? 'Syncing Accounts…' : '⟳ Sync All Accounts'}
             </button>
           )}
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary"
+            onClick={() => navigateTab('security')}
+          >
+            Audit Log &amp; Security
+          </button>
           <button
             type="button"
             className="dktx-btn dktx-btn-primary"
@@ -987,6 +1004,163 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                       <MetricProgressBar label="Mem" value={m?.memoryPercent ?? null} />
                       <MetricProgressBar label="Disk" value={m?.diskUsedPercent ?? null} />
                     </div>
+
+                    {/* Quick Machine Actions (Approved Dashboard Direction) */}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                        onClick={() => onOpenInstance(inst.id)}
+                      >
+                        SSH Terminal
+                      </button>
+                      {inst.osType === 'windows' && (
+                        <button
+                          type="button"
+                          className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                          onClick={() => onOpenInstance(inst.id)}
+                        >
+                          RDP
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                        onClick={() => onOpenInstance(inst.id)}
+                      >
+                        Snapshot
+                      </button>
+                      <button
+                        type="button"
+                        className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                        onClick={() => onOpenInstance(inst.id)}
+                      >
+                        Restart
+                      </button>
+                      <button
+                        type="button"
+                        className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                        onClick={() => onOpenInstance(inst.id)}
+                      >
+                        Logs
+                      </button>
+                    </div>
+
+                    {/* Embedded HNMO Game Server Card on HNMO Hosts */}
+                    {(inst.hnmoLinked || hnmoLinksByInstanceId.has(inst.id)) && (() => {
+                      const hnmoLink = hnmoLinksByInstanceId.get(inst.id);
+                      const st = hnmoLink?.lastStatus;
+                      const lastBackup = st?.backups?.[0];
+                      const crashCount = st?.crashWatch?.unacknowledgedCount ?? 0;
+                      const lowDisk = Boolean(st?.disk?.lowDiskWarning);
+                      const adminCandidate =
+                        st?.adminUrl ||
+                        (bestIp.kind !== 'public' && bestIp.ip && st?.ports?.admin
+                          ? `http://${bestIp.ip}:${st.ports.admin}/`
+                          : null);
+                      const adminUrlSafe =
+                        adminCandidate && validatePrivateBridgeUrl(adminCandidate, true).valid
+                          ? adminCandidate
+                          : null;
+                      return (
+                        <div
+                          style={{
+                            padding: 10,
+                            borderRadius: 10,
+                            background: 'rgba(9, 16, 27, 0.78)',
+                            border: '1px solid rgba(56, 189, 248, 0.25)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong style={{ fontSize: 12, color: '#7dd3fc' }}>
+                              HNMO Game Server {st?.version ? `(${st.version})` : ''}
+                            </strong>
+                            <span
+                              className={
+                                st?.emergencyLocked
+                                  ? 'dktx-badge dktx-badge-danger'
+                                  : st?.gameServer
+                                    ? 'dktx-badge dktx-badge-ok'
+                                    : st
+                                      ? 'dktx-badge dktx-badge-warn'
+                                      : 'dktx-badge dktx-badge-muted'
+                              }
+                            >
+                              {st?.emergencyLocked
+                                ? 'Emergency Locked'
+                                : st?.gameServer
+                                  ? 'Online'
+                                  : st
+                                    ? 'Stopped'
+                                    : 'Pending Poll'}
+                            </span>
+                          </div>
+                          <div className="dktx-hint" style={{ fontSize: 11 }}>
+                            Players: <strong style={{ color: '#e2e8f0' }}>{st?.totalOnlinePlayers ?? '—'}</strong>
+                            {' · '}Last backup:{' '}
+                            <strong style={{ color: '#e2e8f0' }}>
+                              {lastBackup ? formatShortTimestamp(lastBackup.createdAtUtc) : '—'}
+                            </strong>
+                            {(crashCount > 0 || lowDisk) && (
+                              <span style={{ color: '#fca5a5' }}>
+                                {' · '}Alerts: {crashCount} crash / {lowDisk ? 'Low Disk' : 'Disk OK'}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            {adminUrlSafe ? (
+                              <a
+                                href={adminUrlSafe}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                              >
+                                Open Admin Panel ↗
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                                onClick={() => navigateTab('hnmo')}
+                              >
+                                Open Admin Panel
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                              onClick={() => navigateTab('hnmo')}
+                            >
+                              Backups
+                            </button>
+                            <button
+                              type="button"
+                              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                              onClick={() => navigateTab('hnmo')}
+                            >
+                              Players
+                            </button>
+                            <button
+                              type="button"
+                              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                              onClick={() => navigateTab('hnmo')}
+                            >
+                              Update
+                            </button>
+                            <button
+                              type="button"
+                              className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                              onClick={() => navigateTab('hnmo')}
+                            >
+                              Emergency Lock
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Footer */}
                     <div

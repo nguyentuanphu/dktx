@@ -119,6 +119,7 @@ export function createAccountRouter(services: AppServices): Router {
         status: 'pending',
         limit: 200,
       });
+      const hnmoLinks = services.repos.hnmoLinks.listLinks();
 
       const runningInstances = instances.filter(
         (i) => i.lifecycleState === 'RUNNING',
@@ -157,6 +158,7 @@ export function createAccountRouter(services: AppServices): Router {
         accountUsages,
         instances,
         recentAlerts,
+        hnmoLinks,
       };
 
       res.json(summary);

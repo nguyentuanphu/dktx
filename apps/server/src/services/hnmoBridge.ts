@@ -118,11 +118,14 @@ function createInitialMockState(): MockBridgeState {
       },
       version: 'sandbox-mock',
       os: 'Windows Server 2022',
+      adminUrl: 'http://100.64.0.10:8095/',
+      emergencyLocked: false,
+      updateAvailable: null,
       ports: {
         web: 8080,
-        admin: 8081,
-        connectServer: 44405,
-        database: 1433,
+        admin: 8095,
+        connectServer: 44406,
+        database: 55432,
       },
       totalOnlinePlayers: 60,
     },
@@ -390,6 +393,34 @@ export class HnmoBridgeClient {
       return { ok: true, scheduledRestart: state.status.scheduledRestart } as T;
     }
 
+    if (method === 'POST' && path === '/api/control/stop') {
+      for (const r of state.status.realmStatuses) {
+        r.running = false;
+        r.webReady = false;
+        r.state = 'stopped';
+        r.onlinePlayers = 0;
+      }
+      state.status.gameServer = false;
+      state.status.totalOnlinePlayers = 0;
+      state.status.emergencyLocked = state.maintenance.enabled;
+      return { ok: true } as T;
+    }
+
+    if (method === 'GET' && path.startsWith('/api/control/update')) {
+      return {
+        ok: true,
+        currentVersion: state.status.version ?? 'sandbox-mock',
+        updateAvailable: state.status.updateAvailable ?? null,
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/update') {
+      return {
+        ok: true,
+        message: 'Update check/install triggered cleanly on mock bridge.',
+      } as T;
+    }
+
     return { ok: true } as T;
   }
 
@@ -538,5 +569,42 @@ export class HnmoBridgeClient {
       'GET',
       path,
     );
+  }
+
+  checkUpdate(target: HnmoBridgeTarget, check = false): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      target,
+      'GET',
+      check ? '/api/control/update?check=1' : '/api/control/update',
+    );
+  }
+
+  triggerUpdate(target: HnmoBridgeTarget): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      target,
+      'POST',
+      '/api/control/update',
+      {},
+    );
+  }
+
+  async emergencyLock(target: HnmoBridgeTarget): Promise<Record<string, unknown>> {
+    const maint = await this.setMaintenance(target, {
+      enabled: true,
+      message: 'Emergency maintenance lock enabled via dktx.',
+    });
+    const stopped = await this.requestJson<Record<string, unknown>>(
+      target,
+      'POST',
+      '/api/control/stop',
+      {},
+    );
+    return {
+      ok: true,
+      emergencyLocked: true,
+      maintenance: maint,
+      stopped,
+      message: 'Emergency lock engaged: new logins blocked and game servers stopped.',
+    };
   }
 }

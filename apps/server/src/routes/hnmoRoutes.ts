@@ -23,6 +23,8 @@ const DESTRUCTIVE_HNMO_ACTIONS = new Set([
   'stop',
   'restart-countdown',
   'maintenance',
+  'update',
+  'emergency-lock',
 ]);
 
 function isMockBridgeAccount(
@@ -379,6 +381,12 @@ export function createHnmoRouter(services: AppServices): Router {
           });
         } else if (action === 'summary') {
           result = await services.hnmoBridge.getHostWindowSummary(target);
+        } else if (action === 'update-check') {
+          result = await services.hnmoBridge.checkUpdate(target, true);
+        } else if (action === 'update') {
+          result = await services.hnmoBridge.triggerUpdate(target);
+        } else if (action === 'emergency-lock') {
+          result = await services.hnmoBridge.emergencyLock(target);
         } else {
           res.status(400).json({ error: `Unsupported HNMO action "${action}".` });
           return;

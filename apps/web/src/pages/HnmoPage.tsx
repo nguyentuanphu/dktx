@@ -769,11 +769,72 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
                     : ''}
                 </div>
               </div>
-              {status.totalOnlinePlayers !== undefined && (
-                <span className="dktx-badge dktx-badge-info">
-                  {status.totalOnlinePlayers} Players Online
-                </span>
-              )}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                {status.totalOnlinePlayers !== undefined && (
+                  <span className="dktx-badge dktx-badge-info">
+                    {status.totalOnlinePlayers} Players Online
+                  </span>
+                )}
+                {(() => {
+                  const candidateAdmin =
+                    status.adminUrl ||
+                    (status.ports?.admin && selectedInstance
+                      ? (() => {
+                          const h =
+                            selectedInstance.tailscaleIp ||
+                            selectedInstance.tailscaleHostname ||
+                            selectedInstance.privateIp;
+                          return h ? `http://${h}:${status.ports.admin}/` : null;
+                        })()
+                      : null);
+                  const safeAdmin =
+                    candidateAdmin && validatePrivateBridgeUrl(candidateAdmin, true).valid
+                      ? candidateAdmin
+                      : null;
+                  return safeAdmin ? (
+                    <a
+                      href={safeAdmin}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                    >
+                      Open HNMO Admin Panel ↗
+                    </a>
+                  ) : null;
+                })()}
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                  disabled={!canSafeControl || Boolean(busyAction)}
+                  onClick={() =>
+                    void runSafeAction('update-check', {
+                      action: 'update-check',
+                    })
+                  }
+                >
+                  Check Updates
+                </button>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                  disabled={!isAdmin || Boolean(busyAction)}
+                  title={!isAdmin ? 'Administrator role required for Emergency Lock' : undefined}
+                  onClick={() => {
+                    setStepUpError(null);
+                    setPendingDialog({
+                      kind: 'action',
+                      instanceId: selectedInstance.id,
+                      action: 'emergency-lock',
+                      title: `Emergency Lock HNMO on "${selectedInstance.displayName}"`,
+                      description: `Locks new player logins (maintenance mode) and stops all game servers on "${selectedInstance.displayName}" while keeping DB and Bridge online.`,
+                      confirmLabel: 'Engage Emergency Lock',
+                      requiredTargetName: selectedInstance.displayName,
+                    });
+                  }}
+                >
+                  Emergency Lock (2FA)
+                </button>
+              </div>
             </div>
 
             <div

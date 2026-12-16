@@ -211,6 +211,7 @@ export interface DashboardSummary {
   accountUsages: AccountUsageReport[];
   instances: VpsInstance[];
   recentAlerts: AlertItem[];
+  hnmoLinks?: HnmoLinkSummary[];
 }
 
 export type InstancePowerAction = 'START' | 'STOP' | 'SOFTSTOP' | 'RESET' | 'SOFTRESET';
@@ -395,6 +396,12 @@ export interface HnmoControlStatus {
   };
   version?: string;
   os?: string;
+  adminUrl?: string;
+  emergencyLocked?: boolean;
+  updateAvailable?: {
+    version: string;
+    phase?: string;
+  } | null;
   ports?: {
     web: number;
     admin: number;
