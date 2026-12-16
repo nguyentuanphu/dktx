@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist-test",
+    "jsx": "react-jsx"
+  },
+  "include": ["src/api/**/*.ts", "src/utils/**/*.ts", "test/**/*.ts"]
+}

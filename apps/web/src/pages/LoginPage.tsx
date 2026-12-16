@@ -1,0 +1,434 @@
+import { useState, type FormEvent } from 'react';
+import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
+import type { UserProfile } from '@dktx/shared';
+import { ApiError, api, type TotpSetupResponse } from '../api/client';
+
+export interface LoginPageProps {
+  bootstrapRequired?: boolean;
+  onAuthenticated: (user: UserProfile) => void;
+}
+
+function defaultDeviceLabel(): string {
+  if (typeof navigator === 'undefined') return 'Browser';
+  const ua = navigator.userAgent;
+  if (/Android|iPhone|iPad/i.test(ua)) return 'Mobile PWA';
+  if (/Windows/i.test(ua)) return 'Windows Browser';
+  if (/Mac/i.test(ua)) return 'macOS Browser';
+  if (/Linux/i.test(ua)) return 'Linux Browser';
+  return 'Web Browser';
+}
+
+/**
+ * Authentication entry page supporting first-run admin bootstrap, password + TOTP login,
+ * and passwordless / 2FA WebAuthn Passkey login.
+ */
+export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginPageProps) {
+  const [loginName, setLoginName] = useState(bootstrapRequired ? 'admin' : '');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [deviceLabel, setDeviceLabel] = useState(defaultDeviceLabel);
+  const [totpCode, setTotpCode] = useState('');
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const [showTotpOptional, setShowTotpOptional] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [pendingBootstrapUser, setPendingBootstrapUser] = useState<UserProfile | null>(null);
+  const [bootstrapTotp, setBootstrapTotp] = useState<TotpSetupResponse | null>(null);
+  const [bootstrapVerifyCode, setBootstrapVerifyCode] = useState('');
+
+  const passkeySupported = browserSupportsWebAuthn();
+
+  const handleBootstrap = async (event: FormEvent) => {
+    event.preventDefault();
+    setError(null);
+
+    const trimmedName = loginName.trim();
+    if (trimmedName.length < 3) {
+      setError('Admin login name must be at least 3 characters.');
+      return;
+    }
+    if (password.length < 12) {
+      setError('Admin password must be at least 12 characters.');
+      return;
+    }
+    let classes = 0;
+    if (/[a-z]/.test(password)) classes += 1;
+    if (/[A-Z]/.test(password)) classes += 1;
+    if (/[0-9]/.test(password)) classes += 1;
+    if (/[^A-Za-z0-9]/.test(password)) classes += 1;
+    if (classes < 3) {
+      setError('Password must include at least 3 of: lowercase, uppercase, digits, symbols.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Password confirmation does not match.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const result = await api.bootstrapAdmin({
+        loginName: trimmedName,
+        password,
+        deviceLabel: deviceLabel.trim() || defaultDeviceLabel(),
+      });
+      if (result.totpSetup) {
+        setPendingBootstrapUser(result.user);
+        setBootstrapTotp(result.totpSetup);
+      } else {
+        onAuthenticated(result.user);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to initialize admin account.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFinishBootstrapTotp = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!pendingBootstrapUser) return;
+    const code = bootstrapVerifyCode.replace(/\D/g, '').slice(0, 6);
+    if (code.length !== 6) {
+      setError('Enter the 6-digit code from your authenticator app or skip to Security settings.');
+      return;
+    }
+
+    setBusy(true);
+    setError(null);
+    try {
+      await api.verifyTotpSetup(code);
+      onAuthenticated({ ...pendingBootstrapUser, totpEnabled: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid TOTP verification code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePasswordLogin = async (event: FormEvent) => {
+    event.preventDefault();
+    setError(null);
+
+    const trimmedName = loginName.trim();
+    if (!trimmedName || !password) {
+      setError('Enter both login name and password.');
+      return;
+    }
+
+    const sanitizedTotp = totpCode.replace(/\D/g, '').slice(0, 6);
+    setBusy(true);
+    try {
+      const res = await api.login({
+        loginName: trimmedName,
+        password,
+        ...(sanitizedTotp.length === 6 ? { totpCode: sanitizedTotp } : {}),
+        deviceLabel: deviceLabel.trim() || defaultDeviceLabel(),
+      });
+
+      if (res.requiresTwoFactor && !res.user) {
+        setNeedsTotp(true);
+        setShowTotpOptional(true);
+        setError('Enter your 6-digit TOTP code or verify with a Passkey.');
+        return;
+      }
+
+      if (res.user) {
+        onAuthenticated(res.user);
+      } else {
+        setError('Authentication did not return a user session.');
+      }
+    } catch (err) {
+      if (err instanceof ApiError && /totp|2fa|two.?factor/i.test(err.message)) {
+        setNeedsTotp(true);
+        setShowTotpOptional(true);
+      }
+      setError(err instanceof Error ? err.message : 'Sign-in failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePasskeyLogin = async () => {
+    if (!passkeySupported) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const trimmedName = loginName.trim() || undefined;
+      const optionsJSON = await api.getWebAuthnLoginOptions(trimmedName);
+      const response = await startAuthentication({ optionsJSON });
+      const user = await api.verifyWebAuthnLogin({
+        loginName: trimmedName,
+        response,
+        deviceLabel: deviceLabel.trim() || defaultDeviceLabel(),
+      });
+      onAuthenticated(user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey authentication cancelled or failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (pendingBootstrapUser && bootstrapTotp) {
+    return (
+      <main className="dktx-login-wrap">
+        <section className="dktx-login-card" aria-label="Enroll TOTP 2FA">
+          <div className="dktx-login-brand">
+            <img src="/icon.svg" alt="dktx" />
+            <div>
+              <div className="dktx-brand-title">Enroll Administrator TOTP</div>
+              <div className="dktx-brand-sub">Step-up 2FA required for destructive OCI/HNMO actions</div>
+            </div>
+          </div>
+
+          {error && (
+            <div className="dktx-alert-banner dktx-alert-error" role="alert">
+              {error}
+            </div>
+          )}
+
+          {bootstrapTotp.qrDataUrl && (
+            <div style={{ display: 'flex', justifyContent: 'center' }}>
+              <img
+                src={bootstrapTotp.qrDataUrl}
+                alt="TOTP QR code"
+                style={{ width: 180, height: 180, borderRadius: 10, background: '#fff', padding: 8 }}
+              />
+            </div>
+          )}
+
+          <div className="dktx-field">
+            <span className="dktx-label">Manual TOTP Secret</span>
+            <code className="dktx-code">{bootstrapTotp.secret}</code>
+          </div>
+
+          <form onSubmit={(e) => void handleFinishBootstrapTotp(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="dktx-field">
+              <label htmlFor="bootstrap-totp-code" className="dktx-label">
+                6-digit verification code
+              </label>
+              <input
+                id="bootstrap-totp-code"
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                className="dktx-input dktx-totp-input"
+                placeholder="000000"
+                value={bootstrapVerifyCode}
+                onChange={(e) => setBootstrapVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                disabled={busy}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-ghost"
+                disabled={busy}
+                onClick={() => onAuthenticated(pendingBootstrapUser)}
+              >
+                Skip for now
+              </button>
+              <button type="submit" className="dktx-btn dktx-btn-primary" disabled={busy}>
+                {busy ? 'Verifying…' : 'Verify & Enter'}
+              </button>
+            </div>
+          </form>
+        </section>
+      </main>
+    );
+  }
+
+  return (
+    <main className="dktx-login-wrap">
+      <section className="dktx-login-card" aria-label={bootstrapRequired ? 'Initialize dktx' : 'Sign in to dktx'}>
+        <div className="dktx-login-brand">
+          <img src="/icon.svg" alt="dktx" />
+          <div>
+            <div className="dktx-brand-title">dktx Control Plane</div>
+            <div className="dktx-brand-sub">
+              {bootstrapRequired
+                ? 'First-run administrator bootstrap'
+                : 'Private Oracle Cloud & HNMO Fleet Console'}
+            </div>
+          </div>
+        </div>
+
+        {bootstrapRequired && (
+          <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 0 }}>
+            Create your initial Administrator account. Store credentials in your password manager.
+          </div>
+        )}
+
+        {error && (
+          <div className="dktx-alert-banner dktx-alert-error" style={{ marginBottom: 0 }} role="alert">
+            {error}
+          </div>
+        )}
+
+        {bootstrapRequired ? (
+          <form onSubmit={(e) => void handleBootstrap(e)} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            <div className="dktx-field">
+              <label htmlFor="boot-login" className="dktx-label">
+                Administrator login name
+              </label>
+              <input
+                id="boot-login"
+                type="text"
+                className="dktx-input"
+                autoComplete="username"
+                value={loginName}
+                onChange={(e) => setLoginName(e.target.value)}
+                disabled={busy}
+                required
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="boot-password" className="dktx-label">
+                Password (min 12 chars, 3 character classes)
+              </label>
+              <input
+                id="boot-password"
+                type="password"
+                className="dktx-input"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={busy}
+                required
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="boot-confirm" className="dktx-label">
+                Confirm password
+              </label>
+              <input
+                id="boot-confirm"
+                type="password"
+                className="dktx-input"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                disabled={busy}
+                required
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="boot-device" className="dktx-label">
+                Session device label
+              </label>
+              <input
+                id="boot-device"
+                type="text"
+                className="dktx-input"
+                value={deviceLabel}
+                onChange={(e) => setDeviceLabel(e.target.value)}
+                disabled={busy}
+              />
+            </div>
+
+            <button type="submit" className="dktx-btn dktx-btn-primary" disabled={busy}>
+              {busy ? 'Creating Administrator…' : 'Initialize Control Plane'}
+            </button>
+          </form>
+        ) : (
+          <>
+            <form onSubmit={(e) => void handlePasswordLogin(e)} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+              <div className="dktx-field">
+                <label htmlFor="login-name" className="dktx-label">
+                  Login name
+                </label>
+                <input
+                  id="login-name"
+                  type="text"
+                  className="dktx-input"
+                  autoComplete="username"
+                  placeholder="admin"
+                  value={loginName}
+                  onChange={(e) => setLoginName(e.target.value)}
+                  disabled={busy}
+                  autoFocus
+                  required
+                />
+              </div>
+
+              <div className="dktx-field">
+                <label htmlFor="login-password" className="dktx-label">
+                  Password
+                </label>
+                <input
+                  id="login-password"
+                  type="password"
+                  className="dktx-input"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  disabled={busy}
+                  required
+                />
+              </div>
+
+              {(needsTotp || showTotpOptional) ? (
+                <div className="dktx-field">
+                  <label htmlFor="login-totp" className="dktx-label">
+                    6-digit TOTP code
+                  </label>
+                  <input
+                    id="login-totp"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    maxLength={6}
+                    autoComplete="one-time-code"
+                    className="dktx-input dktx-totp-input"
+                    placeholder="000000"
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    disabled={busy}
+                    autoFocus={needsTotp}
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                  style={{ alignSelf: 'flex-start', paddingLeft: 2 }}
+                  onClick={() => setShowTotpOptional(true)}
+                >
+                  + Enter 6-digit TOTP code
+                </button>
+              )}
+
+              <button type="submit" className="dktx-btn dktx-btn-primary" disabled={busy}>
+                {busy ? 'Signing in…' : 'Sign in'}
+              </button>
+            </form>
+
+            {passkeySupported && (
+              <>
+                <div className="dktx-divider">or</div>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary"
+                  disabled={busy}
+                  onClick={() => void handlePasskeyLogin()}
+                >
+                  <span aria-hidden="true">&#128273;</span>
+                  <span>Sign in with Passkey (WebAuthn)</span>
+                </button>
+              </>
+            )}
+          </>
+        )}
+
+        <div className="dktx-hint" style={{ fontSize: 11, textAlign: 'center' }}>
+          Self-hosted private mesh console • HttpOnly sessions • Fail-closed RBAC
+        </div>
+      </section>
+    </main>
+  );
+}

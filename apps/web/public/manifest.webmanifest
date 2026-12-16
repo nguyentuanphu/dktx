@@ -1,0 +1,20 @@
+{
+  "name": "dktx Control Plane",
+  "short_name": "dktx",
+  "description": "Private multi-account Oracle Cloud VPS and HNMO fleet management PWA",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b111a",
+  "theme_color": "#0b111a",
+  "categories": ["utilities", "developer", "security"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,1225 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import WebSocket from 'ws';
+import type {
+  AuditLogEntry,
+  DashboardSummary,
+  HnmoLinkSummary,
+  OracleAccountSummary,
+  SafetyLockRecord,
+  UserProfile,
+  VolumeBackupSummary,
+  VpsInstance,
+} from '@dktx/shared';
+import { createApp, type DktxAppContext } from '../src/app.js';
+import { computeTotpCode } from '../src/security/auth.js';
+
+interface HttpResponse<T = unknown> {
+  status: number;
+  headers: Headers;
+  setCookies: string[];
+  data: T;
+  rawText: string;
+}
+
+class CookieJar {
+  private readonly cookies = new Map<string, string>();
+
+  capture(setCookies: string[]): void {
+    for (const raw of setCookies) {
+      const firstPart = raw.split(';')[0] ?? '';
+      const eq = firstPart.indexOf('=');
+      if (eq <= 0) continue;
+      const name = firstPart.slice(0, eq).trim();
+      const value = firstPart.slice(eq + 1).trim();
+      if (!value) {
+        this.cookies.delete(name);
+      } else {
+        this.cookies.set(name, value);
+      }
+    }
+  }
+
+  header(): string {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+
+  get(name: string): string | undefined {
+    return this.cookies.get(name);
+  }
+}
+
+class TotpWallet {
+  readonly secret: string;
+  private nextOffset = -1;
+
+  constructor(secret: string) {
+    this.secret = secret;
+  }
+
+  nextCode(): string {
+    if (this.nextOffset > 1) {
+      throw new Error('Exhausted 3-step TOTP window for this test wallet');
+    }
+    const step = Math.floor(Date.now() / 1000 / 30) + this.nextOffset;
+    this.nextOffset += 1;
+    return computeTotpCode(this.secret, step);
+  }
+
+  currentStepCode(): string {
+    const step = Math.floor(Date.now() / 1000 / 30);
+    return computeTotpCode(this.secret, step);
+  }
+}
+
+async function apiRequest<T = unknown>(
+  baseUrl: string,
+  path: string,
+  opts: {
+    method?: string;
+    jar?: CookieJar;
+    body?: unknown;
+    headers?: Record<string, string>;
+    includeCsrf?: boolean;
+  } = {},
+): Promise<HttpResponse<T>> {
+  const method = opts.method ?? 'GET';
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(opts.headers ?? {}),
+  };
+
+  if (opts.includeCsrf !== false && method !== 'GET' && method !== 'HEAD') {
+    headers['X-DKTX-CSRF'] = '1';
+  }
+  if (opts.jar) {
+    const cookieHeader = opts.jar.header();
+    if (cookieHeader) {
+      headers.Cookie = cookieHeader;
+    }
+  }
+  let body: string | undefined;
+  if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(opts.body);
+  }
+
+  const res = await globalThis.fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body,
+  });
+
+  const setCookies =
+    typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : res.headers.get('set-cookie')
+        ? [res.headers.get('set-cookie')!]
+        : [];
+  if (opts.jar && setCookies.length > 0) {
+    opts.jar.capture(setCookies);
+  }
+
+  const rawText = await res.text();
+  let data: unknown = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as unknown;
+    } catch {
+      data = rawText;
+    }
+  }
+
+  return {
+    status: res.status,
+    headers: res.headers,
+    setCookies,
+    data: data as T,
+    rawText,
+  };
+}
+
+describe('Control Plane HTTP API & WebSocket Integration', () => {
+  let tmpDir: string;
+  let ctx: DktxAppContext;
+  let baseUrl: string;
+  let wsBaseUrl: string;
+
+  let admin1Jar: CookieJar;
+  let admin1Totp: TotpWallet;
+  let adminBackupCodes: string[] = [];
+
+  let viewerJar: CookieJar;
+  let operatorJar: CookieJar;
+  let operatorTotp: TotpWallet;
+  let sshAdminJar: CookieJar;
+  let sshAdminTotp: TotpWallet;
+  let opsAdminJar: CookieJar;
+  let opsAdminTotp: TotpWallet;
+
+  let readOnlyAccountId = '';
+  let operatorAccountId = '';
+  let allInstances: VpsInstance[] = [];
+  let syntheticPem = '';
+  const syntheticTenancy1 = 'ocid1.tenancy.oc1..testsandboxalpha123456';
+  const syntheticUser1 = 'ocid1.user.oc1..testusersandboxalpha654321';
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-api-test-'));
+    ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      rpId: '127.0.0.1',
+      rpOrigin: 'http://127.0.0.1',
+      cookieSecure: false,
+      safetyLockDefaultSeconds: 120,
+    });
+
+    await new Promise<void>((resolve) => {
+      ctx.server.listen(0, '127.0.0.1', resolve);
+    });
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+    wsBaseUrl = `ws://127.0.0.1:${addr.port}`;
+
+    const keyPair = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    syntheticPem = keyPair.privateKey;
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function enrollUserWithTotp(
+    creatorJar: CookieJar,
+    creatorWallet: TotpWallet,
+    loginName: string,
+    password: string,
+    role: 'Viewer' | 'Operator' | 'Administrator',
+  ): Promise<{ user: UserProfile; jar: CookieJar; wallet: TotpWallet }> {
+    const createRes = await apiRequest<{ user: UserProfile }>(
+      baseUrl,
+      '/api/users',
+      {
+        method: 'POST',
+        jar: creatorJar,
+        body: {
+          loginName,
+          password,
+          role,
+          stepUp: { totpCode: creatorWallet.nextCode() },
+        },
+      },
+    );
+    assert.equal(createRes.status, 201, createRes.rawText);
+
+    const userJar = new CookieJar();
+    const loginRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
+      baseUrl,
+      '/api/auth/login',
+      {
+        method: 'POST',
+        jar: userJar,
+        body: { loginName, password, deviceLabel: `${loginName}-agent` },
+      },
+    );
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.data.authenticated, true);
+
+    const setupRes = await apiRequest<{ secret: string; otpauthUrl: string }>(
+      baseUrl,
+      '/api/auth/totp/setup',
+      { method: 'POST', jar: userJar },
+    );
+    assert.equal(setupRes.status, 200);
+    const wallet = new TotpWallet(setupRes.data.secret);
+
+    const verifyRes = await apiRequest<{ enabled: boolean; backupCodes: string[] }>(
+      baseUrl,
+      '/api/auth/totp/verify',
+      {
+        method: 'POST',
+        jar: userJar,
+        body: { code: wallet.nextCode() },
+      },
+    );
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.data.enabled, true);
+
+    return { user: createRes.data.user, jar: userJar, wallet };
+  }
+
+  it('sets hardened security headers, enforces CSRF guard, and bootstraps initial admin with TOTP', async () => {
+    const meBefore = await apiRequest<{
+      authenticated: boolean;
+      bootstrapRequired: boolean;
+    }>(baseUrl, '/api/auth/me');
+    assert.equal(meBefore.status, 401);
+    assert.equal(meBefore.data.bootstrapRequired, true);
+    assert.equal(meBefore.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(meBefore.headers.get('x-frame-options'), 'DENY');
+    assert.equal(meBefore.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(
+      meBefore.headers.get('content-security-policy') ?? '',
+      /frame-ancestors 'none'/,
+    );
+
+    // Missing CSRF header & Origin on POST must fail 403
+    const noCsrf = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      includeCsrf: false,
+      body: { loginName: 'admin', password: 'TestAdminPass!2026' },
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // Mismatched Origin on POST must fail 403
+    const badOrigin = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      includeCsrf: false,
+      headers: { Origin: 'https://evil.invalid' },
+      body: { loginName: 'admin', password: 'TestAdminPass!2026' },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    admin1Jar = new CookieJar();
+    const bootstrapRes = await apiRequest<{
+      user: UserProfile;
+      totpSetup: { secret: string; otpauthUrl: string };
+    }>(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      jar: admin1Jar,
+      headers: { 'X-Forwarded-Proto': 'https' },
+      body: {
+        loginName: 'rootadmin',
+        password: 'TestAdminPass!2026',
+        deviceLabel: 'Bootstrap Browser',
+      },
+    });
+    assert.equal(bootstrapRes.status, 201, bootstrapRes.rawText);
+    assert.equal(bootstrapRes.data.user.role, 'Administrator');
+    assert.ok(bootstrapRes.data.totpSetup.secret.length >= 16);
+
+    const cookieHeader = bootstrapRes.setCookies[0] ?? '';
+    assert.match(cookieHeader, /dktx_session=/);
+    assert.match(cookieHeader, /HttpOnly/i);
+    assert.match(cookieHeader, /SameSite=Strict/i);
+    assert.match(cookieHeader, /Secure/i);
+
+    // Second bootstrap must be rejected with 409
+    const dupBoot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      body: { loginName: 'secondadmin', password: 'TestAdminPass!2026' },
+    });
+    assert.equal(dupBoot.status, 409);
+
+    admin1Totp = new TotpWallet(bootstrapRes.data.totpSetup.secret);
+    const verifyRes = await apiRequest<{ enabled: boolean; backupCodes: string[] }>(
+      baseUrl,
+      '/api/auth/totp/verify',
+      {
+        method: 'POST',
+        jar: admin1Jar,
+        body: { code: admin1Totp.nextCode() },
+      },
+    );
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.data.enabled, true);
+    assert.equal(verifyRes.data.backupCodes.length, 8);
+    adminBackupCodes = verifyRes.data.backupCodes;
+  });
+
+  it('enforces 2FA + TOTP anti-replay on login and supports session management', async () => {
+    const logoutRes = await apiRequest(baseUrl, '/api/auth/logout', {
+      method: 'POST',
+      jar: admin1Jar,
+    });
+    assert.equal(logoutRes.status, 200);
+
+    // Old session cookie must now be rejected
+    const afterLogoutMe = await apiRequest(baseUrl, '/api/auth/me', {
+      jar: admin1Jar,
+    });
+    assert.equal(afterLogoutMe.status, 401);
+
+    // Password-only login prompts for 2FA without issuing a cookie
+    const pwOnlyJar = new CookieJar();
+    const pwOnly = await apiRequest<{
+      authenticated: boolean;
+      requiresTwoFactor: boolean;
+    }>(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      jar: pwOnlyJar,
+      body: { loginName: 'rootadmin', password: 'TestAdminPass!2026' },
+    });
+    assert.equal(pwOnly.status, 200);
+    assert.equal(pwOnly.data.authenticated, false);
+    assert.equal(pwOnly.data.requiresTwoFactor, true);
+    assert.equal(pwOnlyJar.get('dktx_session'), undefined);
+
+    // Wrong TOTP fails 401
+    const badTotp = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: {
+        loginName: 'rootadmin',
+        password: 'TestAdminPass!2026',
+        totpCode: '000000',
+      },
+    });
+    assert.equal(badTotp.status, 401);
+
+    // Valid TOTP succeeds
+    const validCode = admin1Totp.nextCode();
+    const loginOk = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
+      baseUrl,
+      '/api/auth/login',
+      {
+        method: 'POST',
+        jar: admin1Jar,
+        body: {
+          loginName: 'rootadmin',
+          password: 'TestAdminPass!2026',
+          totpCode: validCode,
+        },
+      },
+    );
+    assert.equal(loginOk.status, 200);
+    assert.equal(loginOk.data.authenticated, true);
+    assert.equal(loginOk.data.user.totpEnabled, true);
+
+    // Replaying exact same TOTP code must be blocked by totp_last_step anti-replay!
+    const replayLogin = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: {
+        loginName: 'rootadmin',
+        password: 'TestAdminPass!2026',
+        totpCode: validCode,
+      },
+    });
+    assert.equal(replayLogin.status, 401);
+
+    // Recovery code login works once and is single-use
+    const recJar = new CookieJar();
+    const recLogin = await apiRequest<{ authenticated: boolean }>(
+      baseUrl,
+      '/api/auth/login',
+      {
+        method: 'POST',
+        jar: recJar,
+        body: {
+          loginName: 'rootadmin',
+          password: 'TestAdminPass!2026',
+          recoveryCode: adminBackupCodes[0],
+        },
+      },
+    );
+    assert.equal(recLogin.status, 200);
+    assert.equal(recLogin.data.authenticated, true);
+
+    const recReplay = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: {
+        loginName: 'rootadmin',
+        password: 'TestAdminPass!2026',
+        recoveryCode: adminBackupCodes[0],
+      },
+    });
+    assert.equal(recReplay.status, 401);
+
+    const sessionsRes = await apiRequest<{ sessions: Array<{ id: string; current: boolean }> }>(
+      baseUrl,
+      '/api/auth/sessions',
+      { jar: admin1Jar },
+    );
+    assert.equal(sessionsRes.status, 200);
+    assert.ok(sessionsRes.data.sessions.length >= 2);
+  });
+
+  it('creates Viewer, Operator, and Admin accounts and enforces strict RBAC', async () => {
+    const admin2 = await enrollUserWithTotp(
+      admin1Jar,
+      admin1Totp,
+      'secadmin',
+      'TestSecAdmin!2026',
+      'Administrator',
+    );
+
+    const viewer = await enrollUserWithTotp(
+      admin2.jar,
+      admin2.wallet,
+      'viewer1',
+      'TestViewerPass!2026',
+      'Viewer',
+    );
+    viewerJar = viewer.jar;
+
+    const admin3 = await enrollUserWithTotp(
+      admin2.jar,
+      admin2.wallet,
+      'opsadmin',
+      'TestOpsAdmin!2026',
+      'Administrator',
+    );
+    opsAdminJar = admin3.jar;
+    opsAdminTotp = admin3.wallet;
+
+    const operator = await enrollUserWithTotp(
+      opsAdminJar,
+      opsAdminTotp,
+      'operator1',
+      'TestOperatorPass!2026',
+      'Operator',
+    );
+    operatorJar = operator.jar;
+    operatorTotp = operator.wallet;
+
+    const opsAdmin2 = await enrollUserWithTotp(
+      opsAdminJar,
+      opsAdminTotp,
+      'opsadmin2',
+      'TestOpsAdmin2!2026',
+      'Administrator',
+    );
+    opsAdminJar = opsAdmin2.jar;
+    opsAdminTotp = opsAdmin2.wallet;
+
+    // Viewer cannot create accounts, view audit log, or manage safety locks
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/accounts', {
+          method: 'POST',
+          jar: viewerJar,
+          body: { label: 'Blocked', homeRegion: 'ap-singapore-1', providerMode: 'sandbox_mock' },
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (await apiRequest(baseUrl, '/api/audit', { jar: viewerJar })).status,
+      403,
+    );
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/safety-locks', {
+          method: 'POST',
+          jar: viewerJar,
+          body: { kind: 'firewall', description: 'test', rollbackSummary: 'undo' },
+        })
+      ).status,
+      403,
+    );
+
+    // Operator cannot perform Admin-only account writes, safety lock writes, or read audit logs
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/accounts', {
+          method: 'POST',
+          jar: operatorJar,
+          body: { label: 'BlockedOp', homeRegion: 'ap-singapore-1', providerMode: 'sandbox_mock' },
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (await apiRequest(baseUrl, '/api/audit', { jar: operatorJar })).status,
+      403,
+    );
+    assert.equal(
+      (await apiRequest(baseUrl, '/api/users', { jar: operatorJar })).status,
+      403,
+    );
+  });
+
+  it('adds 2 sandbox_mock Oracle accounts, syncs them, aggregates unified dashboard, and never leaks secrets', async () => {
+    const acctAdmin = await enrollUserWithTotp(
+      opsAdminJar,
+      opsAdminTotp,
+      'acctadmin',
+      'TestAcctAdmin!2026',
+      'Administrator',
+    );
+
+    // Missing typedConfirmation must return 428
+    const missingTyped = await apiRequest<{ requiresTypedConfirmation: boolean }>(
+      baseUrl,
+      '/api/accounts',
+      {
+        method: 'POST',
+        jar: acctAdmin.jar,
+        body: {
+          label: 'Personal Linux',
+          homeRegion: 'ap-singapore-1',
+          providerMode: 'sandbox_mock',
+          privilegeMode: 'read_only',
+          stepUp: { totpCode: acctAdmin.wallet.currentStepCode() },
+        },
+      },
+    );
+    assert.equal(missingTyped.status, 428);
+    assert.equal(missingTyped.data.requiresTypedConfirmation, true);
+
+    const acc1Res = await apiRequest<{ account: OracleAccountSummary }>(
+      baseUrl,
+      '/api/accounts',
+      {
+        method: 'POST',
+        jar: acctAdmin.jar,
+        body: {
+          label: 'Personal Linux',
+          tenancyOcid: syntheticTenancy1,
+          userOcid: syntheticUser1,
+          homeRegion: 'ap-singapore-1',
+          regions: ['ap-singapore-1'],
+          keyFingerprint: 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99',
+          privateKeyPem: syntheticPem,
+          providerMode: 'sandbox_mock',
+          privilegeMode: 'read_only',
+          stepUp: {
+            totpCode: acctAdmin.wallet.nextCode(),
+            typedConfirmation: 'Personal Linux',
+          },
+        },
+      },
+    );
+    assert.equal(acc1Res.status, 201, acc1Res.rawText);
+    readOnlyAccountId = acc1Res.data.account.id;
+    assert.equal(acc1Res.data.account.hasPrivateKey, true);
+    assert.equal(acc1Res.data.account.privilegeMode, 'read_only');
+
+    const acc2Res = await apiRequest<{ account: OracleAccountSummary }>(
+      baseUrl,
+      '/api/accounts',
+      {
+        method: 'POST',
+        jar: acctAdmin.jar,
+        body: {
+          label: 'Work Ops',
+          homeRegion: 'us-ashburn-1',
+          regions: ['us-ashburn-1'],
+          providerMode: 'sandbox_mock',
+          privilegeMode: 'operator',
+          stepUp: {
+            totpCode: acctAdmin.wallet.nextCode(),
+            typedConfirmation: 'Work Ops',
+          },
+        },
+      },
+    );
+    assert.equal(acc2Res.status, 201, acc2Res.rawText);
+    operatorAccountId = acc2Res.data.account.id;
+
+    // Test connection + Sync both accounts
+    const testConn = await apiRequest<{ ok: boolean; compartmentCount: number }>(
+      baseUrl,
+      `/api/accounts/${readOnlyAccountId}/test`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(testConn.status, 200);
+    assert.equal(testConn.data.ok, true);
+
+    const sync1 = await apiRequest<{ account: OracleAccountSummary }>(
+      baseUrl,
+      `/api/accounts/${readOnlyAccountId}/sync`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(sync1.status, 200);
+    assert.equal(sync1.data.account.instanceCount, 2);
+
+    const sync2 = await apiRequest<{ account: OracleAccountSummary }>(
+      baseUrl,
+      `/api/accounts/${operatorAccountId}/sync`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(sync2.status, 200);
+    assert.equal(sync2.data.account.instanceCount, 2);
+
+    // Unified dashboard aggregates across both Oracle accounts
+    const dashRes = await apiRequest<DashboardSummary>(baseUrl, '/api/dashboard', {
+      jar: viewerJar,
+    });
+    assert.equal(dashRes.status, 200);
+    assert.equal(dashRes.data.totalAccounts, 2);
+    assert.equal(dashRes.data.enabledAccounts, 2);
+    assert.equal(dashRes.data.totalInstances, 4);
+    assert.equal(dashRes.data.accountUsages.length, 2);
+    assert.ok(dashRes.data.combinedMonthlyCostUsd > 0);
+    allInstances = dashRes.data.instances;
+
+    // Per-account usage endpoint returns Free Tier evaluation
+    const usageRes = await apiRequest<{ accountId: string; freeTier: { a1OcpuPct: number } }>(
+      baseUrl,
+      `/api/accounts/${readOnlyAccountId}/usage`,
+      { jar: viewerJar },
+    );
+    assert.equal(usageRes.status, 200);
+    assert.equal(usageRes.data.accountId, readOnlyAccountId);
+    assert.equal(typeof usageRes.data.freeTier.a1OcpuPct, 'number');
+
+    // Secret non-leakage verification across accounts, dashboard, and audit endpoints
+    const accountsRes = await apiRequest<{ accounts: OracleAccountSummary[] }>(
+      baseUrl,
+      '/api/accounts',
+      { jar: viewerJar },
+    );
+    const auditRes = await apiRequest<{ entries: AuditLogEntry[] }>(
+      baseUrl,
+      '/api/audit?limit=100',
+      { jar: admin1Jar },
+    );
+    const combinedPayloads =
+      accountsRes.rawText + dashRes.rawText + auditRes.rawText;
+    assert.equal(combinedPayloads.includes(syntheticPem), false);
+    assert.equal(combinedPayloads.includes(syntheticTenancy1), false);
+    assert.equal(combinedPayloads.includes(syntheticUser1), false);
+    assert.equal(combinedPayloads.includes('BEGIN PRIVATE KEY'), false);
+  });
+
+  it('enforces Tailscale mesh validation, read_only blocks, typed power/backup confirmation, SSH WS tunnel, and RDP intent', async () => {
+    const readOnlyLinux = allInstances.find(
+      (i) => i.oracleAccountId === readOnlyAccountId && i.osType === 'linux',
+    )!;
+    const opsLinux = allInstances.find(
+      (i) => i.oracleAccountId === operatorAccountId && i.osType === 'linux',
+    )!;
+    const opsWin = allInstances.find(
+      (i) => i.oracleAccountId === operatorAccountId && i.osType === 'windows',
+    )!;
+    assert.ok(readOnlyLinux && opsLinux && opsWin);
+
+    // Viewer cannot mutate network config
+    assert.equal(
+      (
+        await apiRequest(baseUrl, `/api/instances/${opsLinux.id}/network`, {
+          method: 'PATCH',
+          jar: viewerJar,
+          body: { tailscaleIp: '100.64.99.99' },
+        })
+      ).status,
+      403,
+    );
+
+    // Public IP rejected by isPrivateMeshHost
+    const publicIpRejected = await apiRequest(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/network`,
+      {
+        method: 'PATCH',
+        jar: operatorJar,
+        body: { tailscaleIp: '198.51.100.55' },
+      },
+    );
+    assert.equal(publicIpRejected.status, 400);
+
+    // Valid Tailscale CGNAT + MagicDNS accepted
+    const meshOk = await apiRequest<{ instance: VpsInstance }>(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/network`,
+      {
+        method: 'PATCH',
+        jar: operatorJar,
+        body: {
+          tailscaleIp: '100.64.55.20',
+          tailscaleHostname: 'ops-arm.tailnet.ts.net',
+        },
+      },
+    );
+    assert.equal(meshOk.status, 200);
+    assert.equal(meshOk.data.instance.tailscaleIp, '100.64.55.20');
+
+    // read_only account blocks power & snapshot even for Operator
+    const readOnlyPower = await apiRequest(
+      baseUrl,
+      `/api/instances/${readOnlyLinux.id}/power`,
+      {
+        method: 'POST',
+        jar: operatorJar,
+        body: {
+          action: 'STOP',
+          stepUp: {
+            totpCode: operatorTotp.currentStepCode(),
+            typedConfirmation: readOnlyLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(readOnlyPower.status, 403);
+
+    const readOnlyBackup = await apiRequest(
+      baseUrl,
+      `/api/instances/${readOnlyLinux.id}/backups`,
+      {
+        method: 'POST',
+        jar: operatorJar,
+        body: {
+          displayName: 'blocked-snap',
+          stepUp: {
+            totpCode: operatorTotp.currentStepCode(),
+            typedConfirmation: readOnlyLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(readOnlyBackup.status, 403);
+
+    // Wrong typed name must fail 428 on operator account
+    const wrongTypedPower = await apiRequest(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/power`,
+      {
+        method: 'POST',
+        jar: operatorJar,
+        body: {
+          action: 'STOP',
+          stepUp: {
+            totpCode: operatorTotp.currentStepCode(),
+            typedConfirmation: 'wrong-machine-name',
+          },
+        },
+      },
+    );
+    assert.equal(wrongTypedPower.status, 428);
+
+    // Valid typed name + TOTP stops instance
+    const powerStop = await apiRequest<{ ok: boolean; lifecycleState: string }>(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/power`,
+      {
+        method: 'POST',
+        jar: operatorJar,
+        body: {
+          action: 'STOP',
+          stepUp: {
+            totpCode: operatorTotp.nextCode(),
+            typedConfirmation: opsLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(powerStop.status, 200);
+    assert.equal(powerStop.data.lifecycleState, 'STOPPED');
+
+    // Snapshot / backup creation succeeds with typed name + TOTP
+    const backupCreate = await apiRequest<{ backup: VolumeBackupSummary }>(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/backups`,
+      {
+        method: 'POST',
+        jar: operatorJar,
+        body: {
+          displayName: 'api-test-snapshot',
+          stepUp: {
+            totpCode: operatorTotp.nextCode(),
+            typedConfirmation: opsLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(backupCreate.status, 201, backupCreate.rawText);
+    assert.equal(backupCreate.data.backup.displayName, 'api-test-snapshot');
+
+    const backupList = await apiRequest<{ backups: VolumeBackupSummary[] }>(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/backups`,
+      { jar: viewerJar },
+    );
+    assert.equal(backupList.status, 200);
+    assert.ok(
+      backupList.data.backups.some((b) => b.displayName === 'api-test-snapshot'),
+    );
+
+    // Enroll a second Operator to execute START & SSH ticket cleanly in same 30s window
+    const sshAdmin = await enrollUserWithTotp(
+      opsAdminJar,
+      opsAdminTotp,
+      'sshadmin',
+      'TestSshAdmin!2026',
+      'Administrator',
+    );
+    sshAdminJar = sshAdmin.jar;
+    sshAdminTotp = sshAdmin.wallet;
+    const op2 = await enrollUserWithTotp(
+      sshAdminJar,
+      sshAdminTotp,
+      'operator2',
+      'TestOperator2!2026',
+      'Operator',
+    );
+
+    const powerStart = await apiRequest<{ ok: boolean; lifecycleState: string }>(
+      baseUrl,
+      `/api/instances/${opsLinux.id}/power`,
+      {
+        method: 'POST',
+        jar: op2.jar,
+        body: {
+          action: 'START',
+          stepUp: {
+            totpCode: op2.wallet.nextCode(),
+            typedConfirmation: opsLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(powerStart.status, 200);
+    assert.equal(powerStart.data.lifecycleState, 'RUNNING');
+
+    // SSH ticket + WebSocket sandbox shell + single-use check
+    const ticketRes = await apiRequest<{
+      ticket: string;
+      wsPath: string;
+      expiresAt: string;
+      connectInfo: { host: string; port: number };
+    }>(baseUrl, `/api/instances/${opsLinux.id}/ssh-ticket`, {
+      method: 'POST',
+      jar: op2.jar,
+      body: { stepUp: { totpCode: op2.wallet.nextCode() } },
+    });
+    assert.equal(ticketRes.status, 200, ticketRes.rawText);
+    assert.ok(ticketRes.data.ticket);
+    assert.ok(ticketRes.data.wsPath.startsWith('/ws/ssh-tunnel?ticket='));
+
+    const wsOutput = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}${ticketRes.data.wsPath}`);
+      let buf = '';
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error(`WebSocket timeout; received: ${buf}`));
+      }, 4000);
+      ws.on('open', () => {
+        ws.send('whoami\r');
+      });
+      ws.on('message', (chunk) => {
+        buf += chunk.toString();
+        if (buf.includes('ubuntu')) {
+          clearTimeout(timer);
+          ws.close();
+          resolve(buf);
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.match(wsOutput, /ubuntu/);
+
+    // Reusing same single-use SSH ticket must close with 4401
+    const replayCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}${ticketRes.data.wsPath}`);
+      ws.on('close', (code) => resolve(code));
+      ws.on('error', reject);
+    });
+    assert.equal(replayCode, 4401);
+
+    // RDP launch intent succeeds for private-mesh host
+    const rdpOk = await apiRequest<{
+      intent: { host: string; port: number; username: string };
+      dktxUri: string;
+    }>(baseUrl, `/api/instances/${opsWin.id}/rdp-launch-intent`, {
+      method: 'POST',
+      jar: op2.jar,
+      body: { fullScreen: true },
+    });
+    assert.equal(rdpOk.status, 200);
+    assert.equal(rdpOk.data.intent.host, '100.64.10.12');
+    assert.match(rdpOk.data.dktxUri, /^dktx:\/\/rdp\?/);
+
+    // Instance with NO private-mesh IP must reject RDP launch intent
+    const publicOnlyInst = ctx.repos.instances.upsertInstance({
+      oracleAccountId: operatorAccountId,
+      compartmentId: opsWin.compartmentId,
+      region: opsWin.region,
+      ociInstanceId: 'ocid1.instance.oc1.mock.publiconly01',
+      displayName: 'public-only-win',
+      shape: 'VM.Standard.E4.Flex',
+      ocpus: 1,
+      memoryGb: 8,
+      osType: 'windows',
+      lifecycleState: 'RUNNING',
+      tailscaleIp: null,
+      tailscaleHostname: null,
+      privateIp: null,
+      publicIp: '198.51.100.99',
+    });
+    const rdpRejected = await apiRequest(
+      baseUrl,
+      `/api/instances/${publicOnlyInst.id}/rdp-launch-intent`,
+      { method: 'POST', jar: op2.jar, body: {} },
+    );
+    assert.equal(rdpRejected.status, 422);
+  });
+
+  it('supports 120s safety lock confirmation, auto-revert on deadline expiry, HNMO links, alerts, security stamp invalidation, and audit chain integrity', async () => {
+    const opsLinux = allInstances.find(
+      (i) => i.oracleAccountId === operatorAccountId && i.osType === 'linux',
+    )!;
+    const opsWin = allInstances.find(
+      (i) => i.oracleAccountId === operatorAccountId && i.osType === 'windows',
+    )!;
+
+    const superAdmin1 = await enrollUserWithTotp(
+      sshAdminJar,
+      sshAdminTotp,
+      'safetyadmin',
+      'TestSafetyAdmin!2026',
+      'Administrator',
+    );
+    const lockAdmin = await enrollUserWithTotp(
+      superAdmin1.jar,
+      superAdmin1.wallet,
+      'lockadmin',
+      'TestLockAdmin!2026',
+      'Administrator',
+    );
+    const superAdmin2 = await enrollUserWithTotp(
+      superAdmin1.jar,
+      superAdmin1.wallet,
+      'superadmin2',
+      'TestSuperAdmin2!2026',
+      'Administrator',
+    );
+
+    // 1. Propose + Confirm safety lock
+    const propose1 = await apiRequest<{ lock: SafetyLockRecord }>(
+      baseUrl,
+      '/api/safety-locks',
+      {
+        method: 'POST',
+        jar: lockAdmin.jar,
+        body: {
+          instanceId: opsLinux.id,
+          kind: 'tailscale',
+          description: 'Switch Tailscale IP',
+          rollbackSummary: 'Restore previous Tailscale IP 100.64.55.20',
+          rollbackPayload: { previousTailscaleIp: '100.64.55.20' },
+          ttlSeconds: 120,
+          stepUp: {
+            totpCode: lockAdmin.wallet.nextCode(),
+            typedConfirmation: opsLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(propose1.status, 201, propose1.rawText);
+    assert.equal(propose1.data.lock.status, 'pending');
+
+    const confirm1 = await apiRequest<{ lock: SafetyLockRecord }>(
+      baseUrl,
+      `/api/safety-locks/${propose1.data.lock.id}/confirm`,
+      {
+        method: 'POST',
+        jar: lockAdmin.jar,
+        body: {
+          stepUp: {
+            totpCode: lockAdmin.wallet.nextCode(),
+            typedConfirmation: opsLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(confirm1.status, 200);
+    assert.equal(confirm1.data.lock.status, 'confirmed');
+
+    // 2. Propose short-TTL lock -> auto-revert restores previous Tailscale IP
+    const hnmoAdmin = await enrollUserWithTotp(
+      superAdmin2.jar,
+      superAdmin2.wallet,
+      'hnmoadmin',
+      'TestHnmoAdmin!2026',
+      'Administrator',
+    );
+
+    // Change Tailscale IP temporarily, then let safety lock auto-revert it back!
+    await apiRequest(baseUrl, `/api/instances/${opsLinux.id}/network`, {
+      method: 'PATCH',
+      jar: operatorJar,
+      body: { tailscaleIp: '100.64.55.99' },
+    });
+
+    const proposeAuto = await apiRequest<{ lock: SafetyLockRecord }>(
+      baseUrl,
+      '/api/safety-locks',
+      {
+        method: 'POST',
+        jar: hnmoAdmin.jar,
+        body: {
+          instanceId: opsLinux.id,
+          kind: 'tailscale',
+          description: 'Test temporary Tailscale move',
+          rollbackSummary: 'Auto-revert to 100.64.55.20',
+          rollbackPayload: { previousTailscaleIp: '100.64.55.20' },
+          ttlSeconds: 0.2,
+          stepUp: {
+            totpCode: hnmoAdmin.wallet.nextCode(),
+            typedConfirmation: opsLinux.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(proposeAuto.status, 201);
+
+    await new Promise((r) => setTimeout(r, 450));
+
+    const locksAfter = await apiRequest<{ locks: SafetyLockRecord[] }>(
+      baseUrl,
+      '/api/safety-locks',
+      { jar: viewerJar },
+    );
+    const revertedLock = locksAfter.data.locks.find(
+      (l) => l.id === proposeAuto.data.lock.id,
+    );
+    assert.equal(revertedLock?.status, 'reverted');
+
+    const instAfterRevert = await apiRequest<{ instance: VpsInstance }>(
+      baseUrl,
+      `/api/instances/${opsLinux.id}`,
+      { jar: viewerJar },
+    );
+    assert.equal(instAfterRevert.data.instance.tailscaleIp, '100.64.55.20');
+
+    // 3. HNMO Bridge link rejects public URL, accepts Tailscale URL, hides hostToken
+    const badHnmo = await apiRequest(baseUrl, '/api/hnmo/links', {
+      method: 'POST',
+      jar: hnmoAdmin.jar,
+      body: {
+        instanceId: opsWin.id,
+        bridgeBaseUrl: 'https://public-host.example.com:8080',
+        hostToken: 'test-hnmo-secret-token',
+      },
+    });
+    assert.equal(badHnmo.status, 400);
+
+    const goodHnmo = await apiRequest<{ link: HnmoLinkSummary }>(
+      baseUrl,
+      '/api/hnmo/links',
+      {
+        method: 'POST',
+        jar: hnmoAdmin.jar,
+        body: {
+          instanceId: opsWin.id,
+          bridgeBaseUrl: 'http://100.64.10.12:8080',
+          hostToken: 'test-hnmo-secret-token',
+          stepUp: {
+            totpCode: hnmoAdmin.wallet.nextCode(),
+            typedConfirmation: opsWin.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(goodHnmo.status, 200, goodHnmo.rawText);
+    assert.equal(goodHnmo.data.link.hasHostToken, true);
+    assert.equal(goodHnmo.rawText.includes('test-hnmo-secret-token'), false);
+
+    const pollHnmo = await apiRequest<{ link: HnmoLinkSummary }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/poll`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(pollHnmo.status, 200);
+    assert.equal(pollHnmo.data.link.lastStatus?.gameServer, true);
+
+    const safeAction = await apiRequest<{ ok: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/action`,
+      {
+        method: 'POST',
+        jar: operatorJar,
+        body: { action: 'weekend-boost', payload: { enabled: true, multiplier: 2 } },
+      },
+    );
+    assert.equal(safeAction.status, 200);
+    assert.equal(safeAction.data.ok, true);
+
+    // 4. Alerts RBAC + Ack
+    const createdAlert = ctx.repos.alerts.createAlert({
+      category: 'high_cpu',
+      severity: 'warning',
+      oracleAccountId: operatorAccountId,
+      instanceId: opsLinux.id,
+      instanceName: opsLinux.displayName,
+      title: 'Test High CPU',
+      message: 'CPU above threshold',
+      metricValue: 94,
+      thresholdValue: 90,
+      dedupeKey: `test-cpu:${opsLinux.id}`,
+    });
+    assert.equal(
+      (
+        await apiRequest(baseUrl, `/api/alerts/${createdAlert.id}/ack`, {
+          method: 'POST',
+          jar: viewerJar,
+        })
+      ).status,
+      403,
+    );
+    const ackAlertRes = await apiRequest<{ alert: { acknowledgedBy: string | null } }>(
+      baseUrl,
+      `/api/alerts/${createdAlert.id}/ack`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(ackAlertRes.status, 200);
+    assert.equal(ackAlertRes.data.alert.acknowledgedBy, 'operator1');
+
+    // 5. Disabling Viewer user invalidates existing session via securityStamp
+    const userAdmin = await enrollUserWithTotp(
+      superAdmin2.jar,
+      superAdmin2.wallet,
+      'useradmin',
+      'TestUserAdmin!2026',
+      'Administrator',
+    );
+    const viewerMeBefore = await apiRequest(baseUrl, '/api/auth/me', {
+      jar: viewerJar,
+    });
+    assert.equal(viewerMeBefore.status, 200);
+
+    const usersList = await apiRequest<{ users: UserProfile[] }>(
+      baseUrl,
+      '/api/users',
+      { jar: userAdmin.jar },
+    );
+    const viewerProfile = usersList.data.users.find((u) => u.loginName === 'viewer1')!;
+
+    const disableRes = await apiRequest(
+      baseUrl,
+      `/api/users/${viewerProfile.id}`,
+      {
+        method: 'PATCH',
+        jar: userAdmin.jar,
+        body: {
+          isDisabled: true,
+          stepUp: { totpCode: userAdmin.wallet.nextCode() },
+        },
+      },
+    );
+    assert.equal(disableRes.status, 200);
+
+    const viewerMeAfter = await apiRequest(baseUrl, '/api/auth/me', {
+      jar: viewerJar,
+    });
+    assert.equal(viewerMeAfter.status, 401);
+
+    // 5. Verify full SHA-256 tamper-evident audit chain
+    const auditVerify = await apiRequest<{
+      valid: boolean;
+      checkedEntries: number;
+    }>(baseUrl, '/api/audit/verify', { jar: admin1Jar });
+    assert.equal(auditVerify.status, 200);
+    assert.equal(auditVerify.data.valid, true);
+    assert.ok(auditVerify.data.checkedEntries >= 10);
+  });
+});

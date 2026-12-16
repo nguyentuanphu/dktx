@@ -1,0 +1,1311 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { browserSupportsWebAuthn, startRegistration } from '@simplewebauthn/browser';
+import {
+  canPerform,
+  type AuditLogEntry,
+  type PairedHelperDevice,
+  type Role,
+  type SessionInfo,
+  type StepUpProof,
+  type UserProfile,
+} from '@dktx/shared';
+import {
+  ApiError,
+  api,
+  type AuditVerifyResult,
+  type PasskeySummary,
+  type TotpSetupResponse,
+} from '../api/client';
+import { SafeSecretInput } from '../components/SafeSecretInput';
+import { StepUpDialog } from '../components/StepUpDialog';
+import { formatShortTimestamp } from '../utils/dashboardFilters';
+
+export interface AuditSecurityPageProps {
+  user: UserProfile;
+  onUserUpdated?: (updatedUser?: UserProfile) => void;
+}
+
+type PendingSecurityDialog =
+  | {
+      kind: 'disable_totp';
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'delete_passkey';
+      passkey: PasskeySummary;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'create_user';
+      loginName: string;
+      password: string;
+      role: Role;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'update_user';
+      userId: string;
+      loginName: string;
+      role?: Role;
+      isDisabled?: boolean;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'pair_device';
+      deviceName: string;
+      roleCap: Role;
+      publicKeyPem?: string;
+      publicKeyFingerprint?: string;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'revoke_device';
+      device: PairedHelperDevice;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    };
+
+function outcomeBadgeClass(outcome: AuditLogEntry['outcome']): string {
+  switch (outcome) {
+    case 'success':
+      return 'dktx-badge dktx-badge-ok';
+    case 'denied':
+      return 'dktx-badge dktx-badge-warn';
+    default:
+      return 'dktx-badge dktx-badge-danger';
+  }
+}
+
+/**
+ * Audit & Security Console:
+ * - Self-service TOTP & WebAuthn Passkey enrollment
+ * - Active session management
+ * - Paired Windows Helper device management & pairing token generation (Admin)
+ * - RBAC User management (Admin)
+ * - Tamper-evident SHA-256 hash-chained Audit Log viewer + chain verification (Admin)
+ */
+export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProps) {
+  const isAdmin = canPerform(user.role, 'users:manage');
+  const canAudit = canPerform(user.role, 'audit:read');
+  const canDevices = canPerform(user.role, 'devices:manage');
+
+  const [banner, setBanner] = useState<{ kind: 'success' | 'info' | 'warning' | 'error'; text: string } | null>(
+    null,
+  );
+
+  // TOTP enrollment state
+  const [totpSetup, setTotpSetup] = useState<TotpSetupResponse | null>(null);
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
+  const [totpBusy, setTotpBusy] = useState(false);
+
+  // Passkey state
+  const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
+  const [passkeyLabel, setPasskeyLabel] = useState('Workstation Passkey');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const webauthnSupported = browserSupportsWebAuthn();
+
+  // Sessions state
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(true);
+
+  // Admin: Paired helper devices
+  const [devices, setDevices] = useState<PairedHelperDevice[]>([]);
+  const [newDeviceName, setNewDeviceName] = useState('');
+  const [newDeviceRoleCap, setNewDeviceRoleCap] = useState<Role>('Operator');
+  const [newDevicePublicKeyPem, setNewDevicePublicKeyPem] = useState('');
+  const [issuedPairing, setIssuedPairing] = useState<{
+    device: PairedHelperDevice;
+    pairingCode?: string;
+  } | null>(null);
+
+  // Admin: User management
+  const [usersList, setUsersList] = useState<UserProfile[]>([]);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState<Role>('Operator');
+
+  // Admin: Audit log & hash chain
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditOffset, setAuditOffset] = useState(0);
+  const [auditLimit] = useState(25);
+  const [auditOpFilter, setAuditOpFilter] = useState('');
+  const [auditActorFilter, setAuditActorFilter] = useState('');
+  const [auditOutcomeFilter, setAuditOutcomeFilter] = useState<'' | 'success' | 'denied' | 'failed'>('');
+  const [auditVerify, setAuditVerify] = useState<AuditVerifyResult | null>(null);
+  const [verifyingChain, setVerifyingChain] = useState(false);
+  const [loadingAudit, setLoadingAudit] = useState(false);
+
+  // Step-up dialog
+  const [pendingDialog, setPendingDialog] = useState<PendingSecurityDialog | null>(null);
+  const [stepUpBusy, setStepUpBusy] = useState(false);
+  const [stepUpError, setStepUpError] = useState<string | null>(null);
+
+  const loadSelfSecurity = useCallback(async () => {
+    setLoadingSessions(true);
+    try {
+      const [sessList, pkList] = await Promise.all([
+        api.listSessions(),
+        api.listPasskeys(),
+      ]);
+      setSessions(sessList);
+      setPasskeys(pkList);
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to load sessions or passkeys.',
+      });
+    } finally {
+      setLoadingSessions(false);
+    }
+  }, []);
+
+  const loadAdminResources = useCallback(async () => {
+    if (!isAdmin && !canDevices) return;
+    try {
+      const [uList, dList] = await Promise.all([
+        isAdmin ? api.listUsers() : Promise.resolve([] as UserProfile[]),
+        canDevices ? api.listDevices() : Promise.resolve([] as PairedHelperDevice[]),
+      ]);
+      setUsersList(uList);
+      setDevices(dList);
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to load admin security lists.',
+      });
+    }
+  }, [isAdmin, canDevices]);
+
+  const loadAuditLogs = useCallback(
+    async (offsetOverride?: number) => {
+      if (!canAudit) return;
+      setLoadingAudit(true);
+      try {
+        const effOffset = offsetOverride ?? auditOffset;
+        const res = await api.listAuditLogs({
+          limit: auditLimit,
+          offset: effOffset,
+          operation: auditOpFilter.trim() || undefined,
+          actor: auditActorFilter.trim() || undefined,
+          outcome: auditOutcomeFilter || undefined,
+        });
+        setAuditEntries(res.entries);
+        setAuditTotal(res.total ?? res.entries.length);
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          text: err instanceof ApiError ? err.message : 'Failed to load audit log.',
+        });
+      } finally {
+        setLoadingAudit(false);
+      }
+    },
+    [canAudit, auditLimit, auditOffset, auditOpFilter, auditActorFilter, auditOutcomeFilter],
+  );
+
+  const handleVerifyChain = useCallback(async () => {
+    if (!canAudit) return;
+    setVerifyingChain(true);
+    try {
+      const res = await api.verifyAuditChain();
+      setAuditVerify(res);
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to verify audit hash chain.',
+      });
+    } finally {
+      setVerifyingChain(false);
+    }
+  }, [canAudit]);
+
+  useEffect(() => {
+    void loadSelfSecurity();
+    void loadAdminResources();
+  }, [loadSelfSecurity, loadAdminResources]);
+
+  useEffect(() => {
+    if (!canAudit) return;
+    void loadAuditLogs();
+    void handleVerifyChain();
+  }, [canAudit, loadAuditLogs, handleVerifyChain]);
+
+  const handleStartTotp = async () => {
+    setTotpBusy(true);
+    setBanner(null);
+    setBackupCodes(null);
+    try {
+      const setup = await api.setupTotp();
+      setTotpSetup(setup);
+      setTotpVerifyCode('');
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to start TOTP setup.',
+      });
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleVerifyTotp = async (event: FormEvent) => {
+    event.preventDefault();
+    const clean = totpVerifyCode.replace(/\D/g, '').slice(0, 6);
+    if (clean.length !== 6) {
+      setBanner({ kind: 'error', text: 'Enter the 6-digit code from your authenticator app.' });
+      return;
+    }
+    setTotpBusy(true);
+    setBanner(null);
+    try {
+      const res = await api.verifyTotpSetup(clean);
+      setTotpSetup(null);
+      setTotpVerifyCode('');
+      if (res.backupCodes && res.backupCodes.length > 0) {
+        setBackupCodes(res.backupCodes);
+      }
+      onUserUpdated?.({ ...user, totpEnabled: true });
+      setBanner({ kind: 'success', text: 'TOTP 2FA enabled successfully.' });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Invalid TOTP verification code.',
+      });
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleRegisterPasskey = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!webauthnSupported) return;
+    setPasskeyBusy(true);
+    setBanner(null);
+    try {
+      const optionsJSON = await api.getWebAuthnRegisterOptions();
+      const response = await startRegistration({ optionsJSON });
+      const res = await api.verifyWebAuthnRegister(
+        response,
+        passkeyLabel.trim() || 'Passkey',
+      );
+      const nextCount = res.passkeyCount ?? user.passkeyCount + 1;
+      onUserUpdated?.({ ...user, passkeyCount: nextCount });
+      await loadSelfSecurity();
+      setBanner({ kind: 'success', text: 'Registered WebAuthn Passkey successfully.' });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Passkey registration cancelled or failed.',
+      });
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    setBanner(null);
+    try {
+      await api.revokeSession(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setBanner({ kind: 'info', text: 'Session revoked.' });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to revoke session.',
+      });
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    setBanner(null);
+    try {
+      const res = await api.revokeOtherSessions();
+      await loadSelfSecurity();
+      setBanner({
+        kind: 'info',
+        text: `Revoked ${res.revokedCount ?? 0} other session(s).`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to revoke other sessions.',
+      });
+    }
+  };
+
+  const handleStepUpConfirm = async (proof: StepUpProof) => {
+    if (!pendingDialog) return;
+    setStepUpBusy(true);
+    setStepUpError(null);
+    try {
+      if (pendingDialog.kind === 'disable_totp') {
+        await api.disableTotp(proof);
+        onUserUpdated?.({ ...user, totpEnabled: false });
+        setBanner({ kind: 'info', text: 'TOTP 2FA disabled.' });
+      } else if (pendingDialog.kind === 'delete_passkey') {
+        await api.deletePasskey(pendingDialog.passkey.id, proof);
+        const refreshed = await api.listPasskeys();
+        setPasskeys(refreshed);
+        onUserUpdated?.({ ...user, passkeyCount: refreshed.length });
+        setBanner({ kind: 'info', text: `Deleted passkey "${pendingDialog.passkey.label}".` });
+      } else if (pendingDialog.kind === 'create_user') {
+        const created = await api.createUser({
+          loginName: pendingDialog.loginName,
+          password: pendingDialog.password,
+          role: pendingDialog.role,
+          stepUp: proof,
+        });
+        setUsersList((prev) => [...prev, created]);
+        setNewUserName('');
+        setNewUserPassword('');
+        setBanner({ kind: 'success', text: `Created user "${created.loginName}" (${created.role}).` });
+      } else if (pendingDialog.kind === 'update_user') {
+        const updated = await api.updateUser(pendingDialog.userId, {
+          role: pendingDialog.role,
+          isDisabled: pendingDialog.isDisabled,
+          stepUp: proof,
+        });
+        setUsersList((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+        if (updated.id === user.id) {
+          onUserUpdated?.(updated);
+        }
+        setBanner({ kind: 'success', text: `Updated user "${updated.loginName}".` });
+      } else if (pendingDialog.kind === 'pair_device') {
+        const res = await api.pairDevice({
+          deviceName: pendingDialog.deviceName,
+          roleCap: pendingDialog.roleCap,
+          publicKeyPem: pendingDialog.publicKeyPem,
+          publicKeyFingerprint: pendingDialog.publicKeyFingerprint,
+          stepUp: proof,
+        });
+        setDevices((prev) => [res.device, ...prev]);
+        setIssuedPairing(res);
+        setNewDeviceName('');
+        setNewDevicePublicKeyPem('');
+        setBanner({
+          kind: 'success',
+          text: `Paired helper device "${res.device.deviceName}" (${res.device.roleCap}).`,
+        });
+      } else if (pendingDialog.kind === 'revoke_device') {
+        await api.revokeDevice(pendingDialog.device.id, proof);
+        await loadAdminResources();
+        setBanner({
+          kind: 'info',
+          text: `Revoked helper device "${pendingDialog.device.deviceName}".`,
+        });
+      }
+
+      setPendingDialog(null);
+      if (canAudit) {
+        void loadAuditLogs();
+        void handleVerifyChain();
+      }
+    } catch (err) {
+      setStepUpError(err instanceof Error ? err.message : 'Security operation failed.');
+    } finally {
+      setStepUpBusy(false);
+    }
+  };
+
+  return (
+    <div className="dktx-grid" style={{ gap: 18 }}>
+      {/* Header */}
+      <div className="dktx-page-header" style={{ marginBottom: 0 }}>
+        <div>
+          <h1 className="dktx-page-title">Audit &amp; Security</h1>
+          <p className="dktx-page-subtitle">
+            2FA (TOTP &amp; WebAuthn Passkeys), active sessions, paired Windows Helpers, RBAC users,
+            and tamper-evident SHA-256 audit chain.
+          </p>
+        </div>
+        <span className="dktx-badge dktx-badge-info">
+          Signed in as {user.loginName} ({user.role})
+        </span>
+      </div>
+
+      {banner && (
+        <div
+          className={`dktx-alert-banner ${
+            banner.kind === 'success'
+              ? 'dktx-alert-success'
+              : banner.kind === 'warning'
+                ? 'dktx-alert-warning'
+                : banner.kind === 'error'
+                  ? 'dktx-alert-error'
+                  : 'dktx-alert-info'
+          }`}
+          style={{ marginBottom: 0 }}
+          role="status"
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+            onClick={() => setBanner(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* TOTP & Passkey 2FA Enrollment */}
+      <section
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
+          gap: 14,
+        }}
+      >
+        {/* TOTP Card */}
+        <article className="dktx-card" aria-label="TOTP Authenticator Enrollment">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">My TOTP 2FA (RFC 6238)</h2>
+              <div className="dktx-hint">
+                Required for Step-Up verification on power, snapshot, SSH, and safety-lock operations.
+              </div>
+            </div>
+            <span className={user.totpEnabled ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-warn'}>
+              {user.totpEnabled ? 'Enabled' : 'Not Enrolled'}
+            </span>
+          </div>
+
+          {backupCodes && (
+            <div className="dktx-alert-banner dktx-alert-warning" style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+              <strong>Save these single-use TOTP recovery codes now (shown once):</strong>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {backupCodes.map((c) => (
+                  <code key={c} className="dktx-code">
+                    {c}
+                  </code>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {totpSetup ? (
+            <form onSubmit={(e) => void handleVerifyTotp(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {totpSetup.qrDataUrl && (
+                <div style={{ display: 'flex', justifyContent: 'center' }}>
+                  <img
+                    src={totpSetup.qrDataUrl}
+                    alt="TOTP QR code"
+                    style={{ width: 176, height: 176, background: '#fff', padding: 8, borderRadius: 10 }}
+                  />
+                </div>
+              )}
+
+              <div className="dktx-field">
+                <span className="dktx-label">Manual Base32 Secret</span>
+                <code className="dktx-code">{totpSetup.secret}</code>
+              </div>
+
+              <div className="dktx-field">
+                <span className="dktx-label">Authenticator URI (otpauth://)</span>
+                <code className="dktx-code" style={{ fontSize: 11 }}>{totpSetup.otpauthUrl}</code>
+              </div>
+
+              <div className="dktx-field">
+                <label htmlFor="totp-enroll-code" className="dktx-label">
+                  Verify 6-digit code
+                </label>
+                <input
+                  id="totp-enroll-code"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  className="dktx-input dktx-totp-input"
+                  placeholder="000000"
+                  value={totpVerifyCode}
+                  onChange={(e) => setTotpVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  disabled={totpBusy}
+                />
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                  disabled={totpBusy}
+                  onClick={() => setTotpSetup(null)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="dktx-btn dktx-btn-primary" disabled={totpBusy}>
+                  {totpBusy ? 'Verifying…' : 'Verify & Enable TOTP'}
+                </button>
+              </div>
+            </form>
+          ) : user.totpEnabled ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <span className="dktx-hint">
+                TOTP authenticator is active with replay protection.
+              </span>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                onClick={() => {
+                  setStepUpError(null);
+                  setPendingDialog({
+                    kind: 'disable_totp',
+                    title: 'Disable TOTP 2FA',
+                    description: 'Verify current 2FA to disable TOTP and revoke other active sessions.',
+                    confirmLabel: 'Disable TOTP',
+                  });
+                }}
+              >
+                Disable TOTP
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-primary"
+              disabled={totpBusy}
+              onClick={() => void handleStartTotp()}
+            >
+              {totpBusy ? 'Generating Secret…' : 'Enroll TOTP Authenticator'}
+            </button>
+          )}
+        </article>
+
+        {/* WebAuthn Passkeys Card */}
+        <article className="dktx-card" aria-label="WebAuthn Passkeys">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">My Passkeys (WebAuthn)</h2>
+              <div className="dktx-hint">
+                Hardware security keys, Windows Hello, or Touch ID / Face ID.
+              </div>
+            </div>
+            <span className="dktx-badge dktx-badge-info">{passkeys.length} Registered</span>
+          </div>
+
+          <form
+            onSubmit={(e) => void handleRegisterPasskey(e)}
+            style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}
+          >
+            <input
+              type="text"
+              className="dktx-input"
+              style={{ flex: '1 1 190px' }}
+              placeholder="Passkey label (e.g. Windows Hello)"
+              value={passkeyLabel}
+              onChange={(e) => setPasskeyLabel(e.target.value)}
+              disabled={!webauthnSupported || passkeyBusy}
+            />
+            <button
+              type="submit"
+              className="dktx-btn dktx-btn-primary"
+              disabled={!webauthnSupported || passkeyBusy}
+            >
+              {passkeyBusy ? 'Registering…' : '+ Register Passkey'}
+            </button>
+          </form>
+
+          {!webauthnSupported && (
+            <div className="dktx-alert-banner dktx-alert-warning">
+              WebAuthn is unavailable in this browser context (requires HTTPS or localhost).
+            </div>
+          )}
+
+          {passkeys.length === 0 ? (
+            <div className="dktx-hint">No passkeys registered on your account yet.</div>
+          ) : (
+            <div className="dktx-table-wrap">
+              <table className="dktx-table">
+                <thead>
+                  <tr>
+                    <th>Label</th>
+                    <th>Created</th>
+                    <th>Last Used</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {passkeys.map((pk) => (
+                    <tr key={pk.id}>
+                      <td>
+                        <strong>{pk.label}</strong>
+                      </td>
+                      <td>{formatShortTimestamp(pk.createdAt)}</td>
+                      <td>{formatShortTimestamp(pk.lastUsedAt)}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                          onClick={() => {
+                            setStepUpError(null);
+                            setPendingDialog({
+                              kind: 'delete_passkey',
+                              passkey: pk,
+                              title: `Remove Passkey "${pk.label}"`,
+                              description: 'Verify 2FA to permanently delete this passkey credential.',
+                              confirmLabel: 'Remove Passkey',
+                            });
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </article>
+      </section>
+
+      {/* Active Sessions */}
+      <section className="dktx-card" aria-label="Active Sessions">
+        <div className="dktx-card-header">
+          <div>
+            <h2 className="dktx-card-title">Active Sessions</h2>
+            <div className="dktx-hint">
+              HttpOnly SameSite=Strict sessions with idle and absolute lifetime bounds.
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+              disabled={loadingSessions}
+              onClick={() => void loadSelfSecurity()}
+            >
+              ↻ Refresh
+            </button>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-warning dktx-btn-sm"
+              disabled={sessions.filter((s) => !s.current).length === 0}
+              onClick={() => void handleRevokeOtherSessions()}
+            >
+              Revoke All Other Sessions
+            </button>
+          </div>
+        </div>
+
+        {sessions.length === 0 ? (
+          <div className="dktx-hint">No active sessions found.</div>
+        ) : (
+          <div className="dktx-table-wrap">
+            <table className="dktx-table">
+              <thead>
+                <tr>
+                  <th>Device</th>
+                  <th>Source IP</th>
+                  <th>Last Seen</th>
+                  <th>Expires</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sessions.map((s) => (
+                  <tr key={s.id}>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong>{s.deviceLabel}</strong>
+                        {s.current && <span className="dktx-badge dktx-badge-ok">Current</span>}
+                      </div>
+                      <div className="dktx-hint" style={{ fontSize: 11 }}>
+                        {s.userAgent}
+                      </div>
+                    </td>
+                    <td>
+                      <code className="dktx-code">{s.ipAddress}</code>
+                    </td>
+                    <td>{formatShortTimestamp(s.lastSeenAt)}</td>
+                    <td>{formatShortTimestamp(s.expiresAt)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                        onClick={() => void handleRevokeSession(s.id)}
+                      >
+                        {s.current ? 'Sign out' : 'Revoke'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Paired Windows Helper Devices (Admin) */}
+      {canDevices && (
+        <section className="dktx-card" aria-label="Paired Windows Helper Devices">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">Paired Windows Helper Devices</h2>
+              <div className="dktx-hint">
+                Generate pairing codes for local Windows Helper trays and revoke lost/stale devices.
+              </div>
+            </div>
+          </div>
+
+          {issuedPairing && (
+            <div className="dktx-alert-banner dktx-alert-success" style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+              <div>
+                <strong>Device Paired:</strong> {issuedPairing.device.deviceName} (role cap:{' '}
+                {issuedPairing.device.roleCap})
+              </div>
+              {issuedPairing.pairingCode && (
+                <div>
+                  One-time Pairing Code:{' '}
+                  <code className="dktx-code">{issuedPairing.pairingCode}</code>
+                </div>
+              )}
+              <div className="dktx-hint">
+                Fingerprint: <code className="dktx-code">{issuedPairing.device.publicKeyFingerprint}</code>
+              </div>
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const cleanName = newDeviceName.trim();
+              if (!cleanName) {
+                setBanner({ kind: 'error', text: 'Enter a Windows Helper device name.' });
+                return;
+              }
+              setStepUpError(null);
+              setPendingDialog({
+                kind: 'pair_device',
+                deviceName: cleanName,
+                roleCap: newDeviceRoleCap,
+                publicKeyPem: newDevicePublicKeyPem.trim() || undefined,
+                title: `Pair Windows Helper Device "${cleanName}"`,
+                description: `Authorize pairing "${cleanName}" with maximum role cap "${newDeviceRoleCap}".`,
+                confirmLabel: 'Generate Pairing Code',
+              });
+            }}
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: 12,
+              marginBottom: 14,
+              alignItems: 'end',
+            }}
+          >
+            <div className="dktx-field">
+              <label htmlFor="pair-dev-name" className="dktx-label">
+                Device Name
+              </label>
+              <input
+                id="pair-dev-name"
+                type="text"
+                className="dktx-input"
+                placeholder="Owner Windows Workstation"
+                value={newDeviceName}
+                onChange={(e) => setNewDeviceName(e.target.value)}
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="pair-dev-role" className="dktx-label">
+                Maximum Role Cap
+              </label>
+              <select
+                id="pair-dev-role"
+                className="dktx-select"
+                value={newDeviceRoleCap}
+                onChange={(e) => setNewDeviceRoleCap(e.target.value as Role)}
+              >
+                <option value="Viewer">Viewer</option>
+                <option value="Operator">Operator</option>
+                <option value="Administrator">Administrator</option>
+              </select>
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="pair-dev-pubkey" className="dktx-label">
+                Device Public Key PEM (Optional)
+              </label>
+              <input
+                id="pair-dev-pubkey"
+                type="text"
+                className="dktx-input dktx-mono"
+                placeholder="Optional Ed25519/RSA public key PEM"
+                value={newDevicePublicKeyPem}
+                onChange={(e) => setNewDevicePublicKeyPem(e.target.value)}
+              />
+            </div>
+
+            <button type="submit" className="dktx-btn dktx-btn-primary">
+              + Pair Helper Device (2FA)
+            </button>
+          </form>
+
+          {devices.length === 0 ? (
+            <div className="dktx-hint">No Windows Helper devices paired yet.</div>
+          ) : (
+            <div className="dktx-table-wrap">
+              <table className="dktx-table">
+                <thead>
+                  <tr>
+                    <th>Device</th>
+                    <th>Role Cap</th>
+                    <th>Fingerprint</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {devices.map((dev) => (
+                    <tr key={dev.id}>
+                      <td>
+                        <strong>{dev.deviceName}</strong>
+                      </td>
+                      <td>
+                        <span className="dktx-badge dktx-badge-info">{dev.roleCap}</span>
+                      </td>
+                      <td>
+                        <code className="dktx-code" style={{ fontSize: 11 }}>
+                          {dev.publicKeyFingerprint}
+                        </code>
+                      </td>
+                      <td>
+                        <span className={dev.revokedAt ? 'dktx-badge dktx-badge-danger' : 'dktx-badge dktx-badge-ok'}>
+                          {dev.revokedAt ? `Revoked ${formatShortTimestamp(dev.revokedAt)}` : 'Active'}
+                        </span>
+                      </td>
+                      <td>{formatShortTimestamp(dev.createdAt)}</td>
+                      <td>
+                        {!dev.revokedAt && (
+                          <button
+                            type="button"
+                            className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                            onClick={() => {
+                              setStepUpError(null);
+                              setPendingDialog({
+                                kind: 'revoke_device',
+                                device: dev,
+                                title: `Revoke Helper Device "${dev.deviceName}"`,
+                                description: 'Immediately revoke pairing authorization for this Windows Helper device.',
+                                confirmLabel: 'Revoke Device',
+                              });
+                            }}
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* User Management (Admin) */}
+      {isAdmin && (
+        <section className="dktx-card" aria-label="RBAC User Management">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">User &amp; Role Management</h2>
+              <div className="dktx-hint">
+                Strict fail-closed RBAC: Viewer (read-only), Operator (power/SSH/RDP/ack), Administrator (keys/safety-locks/users).
+              </div>
+            </div>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const cleanLogin = newUserName.trim();
+              if (cleanLogin.length < 3) {
+                setBanner({ kind: 'error', text: 'Login name must be at least 3 characters.' });
+                return;
+              }
+              if (newUserPassword.length < 12) {
+                setBanner({
+                  kind: 'error',
+                  text: 'Password must be at least 12 characters with 3 character classes.',
+                });
+                return;
+              }
+              setStepUpError(null);
+              setPendingDialog({
+                kind: 'create_user',
+                loginName: cleanLogin,
+                password: newUserPassword,
+                role: newUserRole,
+                title: `Create User "${cleanLogin}"`,
+                description: `Create new ${newUserRole} account "${cleanLogin}".`,
+                confirmLabel: 'Create User',
+              });
+            }}
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+              gap: 12,
+              marginBottom: 14,
+              alignItems: 'end',
+            }}
+          >
+            <div className="dktx-field">
+              <label htmlFor="new-user-name" className="dktx-label">
+                Login Name
+              </label>
+              <input
+                id="new-user-name"
+                type="text"
+                className="dktx-input"
+                placeholder="operator1"
+                value={newUserName}
+                onChange={(e) => setNewUserName(e.target.value)}
+              />
+            </div>
+
+            <SafeSecretInput
+              id="new-user-pass"
+              label="Initial Password (min 12 chars)"
+              value={newUserPassword}
+              onChange={setNewUserPassword}
+              placeholder="Strong password (3+ classes)"
+              securityHint="Never reuse personal passwords"
+            />
+
+            <div className="dktx-field">
+              <label htmlFor="new-user-role" className="dktx-label">
+                Role
+              </label>
+              <select
+                id="new-user-role"
+                className="dktx-select"
+                value={newUserRole}
+                onChange={(e) => setNewUserRole(e.target.value as Role)}
+              >
+                <option value="Viewer">Viewer</option>
+                <option value="Operator">Operator</option>
+                <option value="Administrator">Administrator</option>
+              </select>
+            </div>
+
+            <button type="submit" className="dktx-btn dktx-btn-primary">
+              + Create User (2FA)
+            </button>
+          </form>
+
+          <div className="dktx-table-wrap">
+            <table className="dktx-table">
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Role</th>
+                  <th>2FA</th>
+                  <th>Status</th>
+                  <th>Last Login</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {usersList.map((u) => (
+                  <tr key={u.id}>
+                    <td>
+                      <strong>{u.loginName}</strong>
+                      {u.id === user.id && (
+                        <span className="dktx-badge dktx-badge-info" style={{ marginLeft: 6 }}>
+                          You
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      <select
+                        className="dktx-select"
+                        style={{ width: 150, padding: '4px 8px' }}
+                        aria-label={`Role for ${u.loginName}`}
+                        value={u.role}
+                        onChange={(e) => {
+                          const nextRole = e.target.value as Role;
+                          if (nextRole === u.role) return;
+                          setStepUpError(null);
+                          setPendingDialog({
+                            kind: 'update_user',
+                            userId: u.id,
+                            loginName: u.loginName,
+                            role: nextRole,
+                            title: `Change Role for "${u.loginName}"`,
+                            description: `Change RBAC role from ${u.role} to ${nextRole}. Existing sessions will be rotated.`,
+                            confirmLabel: `Set Role: ${nextRole}`,
+                          });
+                        }}
+                      >
+                        <option value="Viewer">Viewer</option>
+                        <option value="Operator">Operator</option>
+                        <option value="Administrator">Administrator</option>
+                      </select>
+                    </td>
+                    <td>
+                      <span className={u.totpEnabled || u.passkeyCount > 0 ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-warn'}>
+                        {u.totpEnabled ? 'TOTP' : 'No TOTP'} · {u.passkeyCount} passkey(s)
+                      </span>
+                    </td>
+                    <td>
+                      <span className={u.isDisabled ? 'dktx-badge dktx-badge-danger' : 'dktx-badge dktx-badge-ok'}>
+                        {u.isDisabled ? 'Disabled' : 'Active'}
+                      </span>
+                    </td>
+                    <td>{formatShortTimestamp(u.lastLoginAt)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className={`dktx-btn dktx-btn-sm ${
+                          u.isDisabled ? 'dktx-btn-secondary' : 'dktx-btn-danger'
+                        }`}
+                        disabled={u.id === user.id && !u.isDisabled}
+                        title={
+                          u.id === user.id && !u.isDisabled
+                            ? 'Cannot disable your own active administrator account'
+                            : undefined
+                        }
+                        onClick={() => {
+                          const nextDisabled = !u.isDisabled;
+                          setStepUpError(null);
+                          setPendingDialog({
+                            kind: 'update_user',
+                            userId: u.id,
+                            loginName: u.loginName,
+                            isDisabled: nextDisabled,
+                            title: `${nextDisabled ? 'Disable' : 'Re-enable'} User "${u.loginName}"`,
+                            description: nextDisabled
+                              ? `Disable "${u.loginName}" and immediately revoke all active sessions.`
+                              : `Re-enable login access for "${u.loginName}".`,
+                            confirmLabel: nextDisabled ? 'Disable User' : 'Enable User',
+                          });
+                        }}
+                      >
+                        {u.isDisabled ? 'Enable' : 'Disable'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Tamper-Evident Audit Log Viewer (Admin) */}
+      {canAudit ? (
+        <section className="dktx-card" aria-label="Tamper-Evident Audit Log">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">Tamper-Evident Audit Log (SHA-256 Hash Chain)</h2>
+              <div className="dktx-hint">
+                Every entry hashes its sequence, actor, operation, redacted payload, and previous entry hash.
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              {auditVerify && (
+                <span
+                  className={auditVerify.valid ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}
+                  role="status"
+                >
+                  {auditVerify.valid
+                    ? `Hash Chain Verified (${auditVerify.checkedEntries} entries)`
+                    : `CHAIN BROKEN @ seq ${auditVerify.brokenAtSeq ?? '?'}: ${auditVerify.reason ?? 'tamper detected'}`}
+                </span>
+              )}
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                disabled={verifyingChain}
+                onClick={() => void handleVerifyChain()}
+              >
+                {verifyingChain ? 'Verifying…' : 'Verify Hash Chain'}
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+              gap: 10,
+              marginBottom: 12,
+            }}
+          >
+            <input
+              type="text"
+              className="dktx-input"
+              placeholder="Filter operation (e.g. power, auth)"
+              value={auditOpFilter}
+              onChange={(e) => {
+                setAuditOpFilter(e.target.value);
+                setAuditOffset(0);
+              }}
+            />
+            <input
+              type="text"
+              className="dktx-input"
+              placeholder="Filter actor login"
+              value={auditActorFilter}
+              onChange={(e) => {
+                setAuditActorFilter(e.target.value);
+                setAuditOffset(0);
+              }}
+            />
+            <select
+              className="dktx-select"
+              value={auditOutcomeFilter}
+              onChange={(e) => {
+                setAuditOutcomeFilter(e.target.value as '' | 'success' | 'denied' | 'failed');
+                setAuditOffset(0);
+              }}
+            >
+              <option value="">All outcomes</option>
+              <option value="success">success</option>
+              <option value="denied">denied</option>
+              <option value="failed">failed</option>
+            </select>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-secondary"
+              disabled={loadingAudit}
+              onClick={() => void loadAuditLogs()}
+            >
+              {loadingAudit ? 'Loading…' : '↻ Reload Audit'}
+            </button>
+          </div>
+
+          <div className="dktx-table-wrap">
+            <table className="dktx-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Time (UTC)</th>
+                  <th>Actor</th>
+                  <th>Operation</th>
+                  <th>Target</th>
+                  <th>Outcome</th>
+                  <th>Details &amp; Hash</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditEntries.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="dktx-hint">
+                      No audit entries match current filters.
+                    </td>
+                  </tr>
+                ) : (
+                  auditEntries.map((entry) => (
+                    <tr key={entry.id}>
+                      <td>{entry.seq}</td>
+                      <td>{formatShortTimestamp(entry.timestampUtc)}</td>
+                      <td>
+                        <div>
+                          <strong>{entry.actorLoginName}</strong>{' '}
+                          <span className="dktx-hint">({entry.actorRole})</span>
+                        </div>
+                        <div className="dktx-hint" style={{ fontSize: 11 }}>
+                          {entry.sourceIp}
+                        </div>
+                      </td>
+                      <td>
+                        <code className="dktx-code">{entry.operation}</code>
+                      </td>
+                      <td>
+                        {entry.targetType}: <code className="dktx-code">{entry.targetId}</code>
+                      </td>
+                      <td>
+                        <span className={outcomeBadgeClass(entry.outcome)}>{entry.outcome}</span>
+                      </td>
+                      <td style={{ maxWidth: 320 }}>
+                        <div className="dktx-hint" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                          {entry.detailsJson}
+                        </div>
+                        <div className="dktx-hint" style={{ fontSize: 10 }}>
+                          sha256: <code className="dktx-code" style={{ fontSize: 10 }}>{entry.entryHash.slice(0, 16)}…</code>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginTop: 12,
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <span className="dktx-hint">
+              Showing {auditEntries.length} of {auditTotal} entries (offset {auditOffset})
+            </span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                disabled={auditOffset === 0 || loadingAudit}
+                onClick={() => setAuditOffset((o) => Math.max(0, o - auditLimit))}
+              >
+                ← Previous
+              </button>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                disabled={auditOffset + auditLimit >= auditTotal || loadingAudit}
+                onClick={() => setAuditOffset((o) => o + auditLimit)}
+              >
+                Next →
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : (
+        <section className="dktx-card" aria-label="Audit Log Access">
+          <div className="dktx-hint">
+            Tamper-evident Audit Log viewer, User Management, and Helper Device pairing require{' '}
+            <strong>Administrator</strong> role.
+          </div>
+        </section>
+      )}
+
+      <StepUpDialog
+        open={Boolean(pendingDialog)}
+        title={pendingDialog?.title ?? ''}
+        description={pendingDialog?.description}
+        confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Execute'}
+        totpEnabled={user.totpEnabled}
+        passkeyCount={user.passkeyCount}
+        busy={stepUpBusy}
+        error={stepUpError}
+        onCancel={() => {
+          if (!stepUpBusy) {
+            setPendingDialog(null);
+            setStepUpError(null);
+          }
+        }}
+        onConfirm={handleStepUpConfirm}
+      />
+    </div>
+  );
+}

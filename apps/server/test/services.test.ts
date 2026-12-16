@@ -1,0 +1,951 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import net from 'node:net';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  DEFAULT_ALERT_RULES,
+  DEFAULT_ALWAYS_FREE_QUOTA,
+  type AccountUsageReport,
+  type HnmoControlStatus,
+  type OracleAccountSummary,
+  type SafetyLockRecord,
+  type VpsInstance,
+} from '@dktx/shared';
+import { loadConfig } from '../src/config.js';
+import { openDatabase } from '../src/db/database.js';
+import { createRepositories } from '../src/db/repositories.js';
+import { CryptoVault } from '../src/security/cryptoVault.js';
+import {
+  AlertEngine,
+  checkTlsCertExpiry,
+} from '../src/services/alertEngine.js';
+import {
+  HnmoBridgeClient,
+  HnmoBridgeError,
+} from '../src/services/hnmoBridge.js';
+import { SafetyLockManager } from '../src/services/safetyLock.js';
+import {
+  attachSshTunnelWebSocket,
+  SshTicketService,
+  type SshTicketClaims,
+} from '../src/services/sshTunnel.js';
+import { SyncWorker } from '../src/services/syncWorker.js';
+
+function createTestRepos() {
+  const db = openDatabase(':memory:');
+  const vault = new CryptoVault(randomBytes(32));
+  const repos = createRepositories(db, vault);
+  const config = loadConfig({
+    dataDir: 'memory',
+    dbPath: ':memory:',
+    masterKeyPath: 'memory-key',
+    vapidSubject: 'mailto:alerts@dktx.invalid',
+  });
+  return { db, repos, config };
+}
+
+function makeSampleInstance(overrides: Partial<VpsInstance> = {}): VpsInstance {
+  return {
+    id: 'inst-1',
+    oracleAccountId: 'acc-1',
+    accountLabel: 'Primary Sandbox',
+    compartmentId: 'comp-1',
+    compartmentName: 'workloads',
+    region: 'ap-singapore-1',
+    ociInstanceId: 'ocid1.instance.oc1.mock.test01',
+    displayName: 'arm-node-01',
+    shape: 'VM.Standard.A1.Flex',
+    ocpus: 2,
+    memoryGb: 12,
+    osType: 'linux',
+    osName: 'Ubuntu 24.04',
+    lifecycleState: 'RUNNING',
+    tailscaleIp: '100.64.10.11',
+    tailscaleHostname: 'arm-node-01.tailnet.ts.net',
+    privateIp: '10.0.1.11',
+    publicIp: '198.51.100.11',
+    sshPort: 22,
+    sshUsername: 'ubuntu',
+    rdpPort: 3389,
+    rdpUsername: 'Administrator',
+    isAlwaysFreeCandidate: true,
+    windowsLicenseNotice: null,
+    tlsCheckUrl: null,
+    tlsCertExpiresAt: null,
+    hnmoLinked: false,
+    lastSeenAt: new Date().toISOString(),
+    latestMetric: {
+      timestampUtc: new Date().toISOString(),
+      cpuPercent: 25,
+      memoryPercent: 40,
+      diskUsedPercent: 35,
+      diskReadBytesPerSec: 1000,
+      diskWriteBytesPerSec: 1000,
+      netInBytesPerSec: 50_000,
+      netOutBytesPerSec: 60_000,
+      uptimeSeconds: 86_400,
+    },
+    volumes: [],
+    idleRisk: {
+      atRisk: false,
+      cpuP95_7d: 25,
+      memoryP95_7d: 40,
+      networkUtilP95_7d: 12,
+      reason: null,
+    },
+    ...overrides,
+  };
+}
+
+function makeSampleAccount(
+  overrides: Partial<OracleAccountSummary> = {},
+): OracleAccountSummary {
+  const now = new Date().toISOString();
+  return {
+    id: 'acc-1',
+    label: 'Primary Sandbox',
+    tenancyOcidMasked: 'ocid1.tenancy.oc1..***000001',
+    userOcidMasked: 'ocid1.user.oc1..***000001',
+    homeRegion: 'ap-singapore-1',
+    regions: ['ap-singapore-1'],
+    keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
+    hasPrivateKey: false,
+    privilegeMode: 'read_only',
+    providerMode: 'sandbox_mock',
+    enabled: true,
+    quota: { ...DEFAULT_ALWAYS_FREE_QUOTA },
+    compartments: [],
+    lastSyncAt: null,
+    lastSyncStatus: 'never',
+    lastError: null,
+    instanceCount: 1,
+    runningCount: 1,
+    monthlyCostUsd: 0,
+    currency: 'USD',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+test('SafetyLockManager auto-reverts unconfirmed lock after TTL and audits hash chain', async () => {
+  const { db, repos } = createTestRepos();
+  try {
+    const revertedCalls: Array<{
+      lock: SafetyLockRecord;
+      payload: Record<string, unknown>;
+    }> = [];
+
+    const manager = new SafetyLockManager(
+      repos,
+      repos.audit,
+      async (lock, payload) => {
+        revertedCalls.push({ lock, payload });
+      },
+    );
+
+    const proposed = await manager.propose({
+      instanceId: null,
+      kind: 'firewall',
+      description: 'Restrict SSH port 22 to Tailscale subnet',
+      proposedBy: 'admin-user',
+      rollbackSummary: 'Restore prior firewall allow rule',
+      rollbackPayload: { previousRuleId: 'rule-42', allowCidr: '100.64.0.0/10' },
+      ttlSeconds: 0.05,
+    });
+
+    assert.equal(proposed.status, 'pending');
+    assert.equal(revertedCalls.length, 0);
+
+    await delay(140);
+
+    const updated = repos.safetyLocks.getById(proposed.id);
+    assert.ok(updated);
+    assert.equal(updated.status, 'reverted');
+    assert.ok(updated.resolvedAt);
+    assert.equal(revertedCalls.length, 1);
+    assert.deepEqual(revertedCalls[0].payload, {
+      previousRuleId: 'rule-42',
+      allowCidr: '100.64.0.0/10',
+    });
+
+    const auditVerify = repos.audit.verifyChain();
+    assert.equal(auditVerify.valid, true);
+    assert.equal(auditVerify.checkedCount, 2);
+
+    manager.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test('SafetyLockManager confirm cancels timer and prevents auto-revert', async () => {
+  const { db, repos } = createTestRepos();
+  try {
+    let revertCount = 0;
+    const manager = new SafetyLockManager(repos, repos.audit, async () => {
+      revertCount += 1;
+    });
+
+    const lock = await manager.propose({
+      instanceId: null,
+      kind: 'ssh_config',
+      description: 'Disable password auth in sshd_config',
+      proposedBy: 'admin-user',
+      rollbackSummary: 'Re-enable previous sshd_config',
+      rollbackPayload: { backupPath: '/etc/ssh/sshd_config.bak' },
+      ttlSeconds: 0.08,
+    });
+
+    const confirmed = await manager.confirm(lock.id, {
+      userId: 'u-1',
+      loginName: 'admin-user',
+      role: 'Administrator',
+      sourceIp: '127.0.0.1',
+    });
+    assert.equal(confirmed.status, 'confirmed');
+
+    await delay(140);
+    assert.equal(revertCount, 0);
+    assert.equal(repos.safetyLocks.getById(lock.id)?.status, 'confirmed');
+
+    await assert.rejects(
+      () => manager.revert(lock.id, 'admin-user', 'too_late'),
+      /already confirmed/,
+    );
+
+    manager.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test('SafetyLockManager recoverOnStartup reverts expired locks immediately and re-arms active locks', async () => {
+  const { db, repos } = createTestRepos();
+  try {
+    const revertedIds: Array<{ id: string; payload: Record<string, unknown> }> =
+      [];
+
+    // Seed an already-expired pending lock and a still-active pending lock directly in DB.
+    const expiredLock = repos.safetyLocks.create({
+      kind: 'tailscale',
+      description: 'Expired pending change during server restart',
+      proposedBy: 'admin-user',
+      deadlineAt: new Date(Date.now() - 5_000).toISOString(),
+      rollbackSummary: 'Restore tailscale ACL',
+      rollbackPayload: { aclVersion: 7 },
+    });
+
+    const futureLock = repos.safetyLocks.create({
+      kind: 'auth_policy',
+      description: 'Pending auth policy waiting confirmation',
+      proposedBy: 'admin-user',
+      deadlineAt: new Date(Date.now() + 90).toISOString(),
+      rollbackSummary: 'Restore auth policy',
+      rollbackPayload: { requireMfa: false },
+    });
+
+    const manager = new SafetyLockManager(
+      repos,
+      repos.audit,
+      async (lock, payload) => {
+        revertedIds.push({ id: lock.id, payload });
+      },
+    );
+
+    const summary = await manager.recoverOnStartup();
+    assert.equal(summary.reverted, 1);
+    assert.equal(summary.armed, 1);
+    assert.equal(summary.failed, 0);
+
+    assert.equal(repos.safetyLocks.getById(expiredLock.id)?.status, 'reverted');
+    assert.equal(repos.safetyLocks.getById(futureLock.id)?.status, 'pending');
+    assert.deepEqual(revertedIds[0], {
+      id: expiredLock.id,
+      payload: { aclVersion: 7 },
+    });
+
+    await delay(160);
+
+    assert.equal(repos.safetyLocks.getById(futureLock.id)?.status, 'reverted');
+    assert.equal(revertedIds.length, 2);
+    assert.deepEqual(revertedIds[1], {
+      id: futureLock.id,
+      payload: { requireMfa: false },
+    });
+
+    manager.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test('SafetyLockManager marks revert_failed when onRevert throws', async () => {
+  const { db, repos } = createTestRepos();
+  try {
+    const manager = new SafetyLockManager(repos, repos.audit, async () => {
+      throw new Error('Tailscale daemon unreachable');
+    });
+
+    const lock = await manager.propose({
+      kind: 'tailscale',
+      description: 'Update mesh route',
+      proposedBy: 'admin',
+      rollbackSummary: 'Restore old route',
+      ttlSeconds: 60,
+    });
+
+    const failed = await manager.revert(lock.id, 'admin', 'manual_abort');
+    assert.equal(failed.status, 'revert_failed');
+    assert.match(failed.errorMessage ?? '', /Tailscale daemon unreachable/);
+
+    manager.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test('AlertEngine persists VAPID keys, evaluates instance/account/HNMO rules, and deletes 410/404 push subscriptions', async () => {
+  const { db, repos, config } = createTestRepos();
+  try {
+    // Seed a user so push_subscriptions FK is satisfied.
+    const user = repos.users.create({
+      loginName: 'operator1',
+      passwordHash: 'scrypt:dummy',
+      role: 'Operator',
+    });
+
+    repos.pushSubscriptions.upsert({
+      userId: user.id,
+      endpoint: 'https://push.example.invalid/ok',
+      p256dh: 'p256dh-ok',
+      auth: 'auth-ok',
+    });
+    repos.pushSubscriptions.upsert({
+      userId: user.id,
+      endpoint: 'https://push.example.invalid/gone-410',
+      p256dh: 'p256dh-410',
+      auth: 'auth-410',
+    });
+    repos.pushSubscriptions.upsert({
+      userId: user.id,
+      endpoint: 'https://push.example.invalid/missing-404',
+      p256dh: 'p256dh-404',
+      auth: 'auth-404',
+    });
+
+    const deliveredEndpoints: string[] = [];
+    const engine = new AlertEngine(repos, config, {
+      sendNotification: async (sub) => {
+        deliveredEndpoints.push(sub.endpoint);
+        if (sub.endpoint.endsWith('/gone-410')) {
+          throw Object.assign(new Error('Gone'), { statusCode: 410 });
+        }
+        if (sub.endpoint.endsWith('/missing-404')) {
+          throw Object.assign(new Error('Not Found'), { statusCode: 404 });
+        }
+        return { statusCode: 201, body: '', headers: {} };
+      },
+      probeTlsCert: async () => ({
+        expiresAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),
+        daysRemaining: 4,
+      }),
+    });
+
+    const pubKey = engine.getVapidPublicKey();
+    assert.ok(pubKey.length > 20);
+    assert.equal(repos.kvConfig.get('vapid_public_key'), pubKey);
+    assert.ok(repos.kvConfig.get('vapid_private_key'));
+
+    // Re-instantiating AlertEngine reuses persisted VAPID keys rather than rotating them.
+    const engine2 = new AlertEngine(repos, config);
+    assert.equal(engine2.getVapidPublicKey(), pubKey);
+
+    // Seed account + instance in DB so FK references in alerts table succeed.
+    const account = repos.oracleAccounts.createAccount({
+      label: 'Sandbox',
+      tenancyOcid: 'ocid1.tenancy.oc1..sandboxtest001',
+      userOcid: 'ocid1.user.oc1..sandboxuser001',
+      homeRegion: 'ap-singapore-1',
+      keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
+      providerMode: 'sandbox_mock',
+    });
+    const dbInstance = repos.instances.upsertInstance({
+      oracleAccountId: account.id,
+      compartmentId: 'comp-1',
+      region: 'ap-singapore-1',
+      ociInstanceId: 'ocid1.instance.oc1.mock.alert01',
+      displayName: 'edge-01',
+      shape: 'VM.Standard.A1.Flex',
+      ocpus: 2,
+      memoryGb: 12,
+      lifecycleState: 'STOPPED',
+      tlsCheckUrl: 'https://edge-01.tailnet.ts.net',
+    });
+
+    const evalInstance: VpsInstance = makeSampleInstance({
+      id: dbInstance.id,
+      oracleAccountId: account.id,
+      displayName: 'edge-01',
+      lifecycleState: 'STOPPED',
+      tlsCheckUrl: 'https://edge-01.tailnet.ts.net',
+      tlsCertExpiresAt: null,
+      latestMetric: {
+        timestampUtc: new Date().toISOString(),
+        cpuPercent: 95,
+        memoryPercent: 91,
+        diskUsedPercent: 89,
+        diskReadBytesPerSec: 0,
+        diskWriteBytesPerSec: 0,
+        netInBytesPerSec: 0,
+        netOutBytesPerSec: 0,
+        uptimeSeconds: 0,
+      },
+      idleRisk: {
+        atRisk: true,
+        cpuP95_7d: 3.1,
+        memoryP95_7d: 8.4,
+        networkUtilP95_7d: 2.0,
+        reason: 'Low 7d P95 utilization',
+      },
+    });
+
+    const instanceAlerts = await engine.evaluateInstanceAlerts(
+      evalInstance,
+      DEFAULT_ALERT_RULES,
+    );
+    const categories = new Set(instanceAlerts.map((a) => a.category));
+    assert.deepEqual(
+      categories,
+      new Set([
+        'instance_down',
+        'high_cpu',
+        'high_memory',
+        'disk_almost_full',
+        'idle_reclamation_risk',
+        'cert_expiring',
+      ]),
+    );
+
+    // Expired 410 and 404 push subscriptions were deleted on first push delivery.
+    const remainingSubs = repos.pushSubscriptions.listAll();
+    assert.equal(remainingSubs.length, 1);
+    assert.equal(remainingSubs[0].endpoint, 'https://push.example.invalid/ok');
+    assert.ok(deliveredEndpoints.includes('https://push.example.invalid/ok'));
+
+    // Deduplication prevents duplicate unacked alerts on immediate re-evaluation.
+    const deduped = await engine.evaluateInstanceAlerts(
+      evalInstance,
+      DEFAULT_ALERT_RULES,
+    );
+    assert.equal(deduped.length, 0);
+
+    // Account cost + Always Free limit evaluation.
+    const usage: AccountUsageReport = {
+      accountId: account.id,
+      accountLabel: account.label,
+      periodStart: new Date(Date.now() - 2 * 86_400_000).toISOString(),
+      periodEnd: new Date().toISOString(),
+      totalCostUsd: 24.5,
+      forecastMonthEndUsd: 367.5,
+      currency: 'USD',
+      ampereOcpuHoursUsed: 1350, // 90% of 1500
+      ampereGbHoursUsed: 5000,
+      amdMicroCountUsed: 1,
+      blockStorageGbUsed: 190, // 95% of 200
+      volumeBackupsCountUsed: 2,
+      outboundEgressGbUsed: 100,
+      quota: { ...DEFAULT_ALWAYS_FREE_QUOTA },
+      usageSource: 'sandbox_mock',
+    };
+
+    const accAlerts = await engine.evaluateAccountAlerts(
+      makeSampleAccount({ id: account.id, label: account.label }),
+      usage,
+      DEFAULT_ALERT_RULES,
+    );
+    assert.deepEqual(
+      new Set(accAlerts.map((a) => a.category)),
+      new Set(['unusual_cost', 'free_tier_limit']),
+    );
+
+    // HNMO alert evaluation.
+    const hnmoStatus: HnmoControlStatus = {
+      webGame: true,
+      webGameState: 'running',
+      webGameReason: null,
+      desktopReady: true,
+      database: true,
+      gameServer: false,
+      gameServerDownReason: 'Process exited',
+      adminPanel: true,
+      realmStatuses: [
+        {
+          season: 's6',
+          name: 'Season 6',
+          enabled: true,
+          running: false,
+          webReady: false,
+          state: 'stopped',
+          downReason: 'Crash',
+        },
+      ],
+      backups: [
+        {
+          fileName: 'corrupt.zip',
+          sizeBytes: 0,
+          createdAtUtc: new Date().toISOString(),
+          hasDatabaseDump: false,
+        },
+      ],
+      backupTotalBytes: 0,
+      disk: {
+        freeMb: 1024,
+        totalMb: 50_000,
+        usedPercent: 98,
+        lowDiskWarning: true,
+      },
+      crashWatch: {
+        autoRestartOnCrash: true,
+        maxRestartsPerHour: 3,
+        delaySeconds: 10,
+        unacknowledgedCount: 2,
+        incidents: [
+          {
+            id: 'inc-1',
+            timeUtc: new Date().toISOString(),
+            reason: 'AccessViolation',
+            acknowledged: false,
+          },
+        ],
+      },
+    };
+
+    const hnmoAlerts = await engine.evaluateHnmoAlerts(
+      makeSampleInstance({ id: dbInstance.id, oracleAccountId: account.id }),
+      hnmoStatus,
+    );
+    const hnmoCats = new Set(hnmoAlerts.map((a) => a.category));
+    assert.ok(hnmoCats.has('hnmo_realm_down'));
+    assert.ok(hnmoCats.has('hnmo_crash_loop'));
+    assert.ok(hnmoCats.has('backup_failed'));
+
+    // checkTlsCertExpiry cleanly returns null for non-HTTPS URLs and unreachable ports.
+    assert.equal(await checkTlsCertExpiry('http://127.0.0.1:8080'), null);
+    assert.equal(await checkTlsCertExpiry('https://127.0.0.1:1', 300), null);
+  } finally {
+    db.close();
+  }
+});
+
+test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to mocked /api/control/status', async () => {
+  let fetchCalled = false;
+  const seenRequests: Array<{
+    url: string;
+    method: string;
+    token: string | null;
+    body: string | null;
+  }> = [];
+
+  const mockStatus: HnmoControlStatus = {
+    webGame: true,
+    webGameState: 'running',
+    webGameReason: null,
+    desktopReady: true,
+    database: true,
+    gameServer: true,
+    gameServerDownReason: null,
+    adminPanel: true,
+    realmStatuses: [
+      {
+        season: 's6',
+        name: 'Season 6',
+        enabled: true,
+        running: true,
+        webReady: true,
+        state: 'ready',
+        downReason: null,
+        onlinePlayers: 12,
+      },
+    ],
+    backups: [],
+    backupTotalBytes: 0,
+    disk: {
+      freeMb: 20_000,
+      totalMb: 50_000,
+      usedPercent: 60,
+      lowDiskWarning: false,
+    },
+    crashWatch: null,
+  };
+
+  const client = new HnmoBridgeClient({
+    fetchFn: async (input, init) => {
+      fetchCalled = true;
+      const headers = new Headers(init?.headers);
+      seenRequests.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        token: headers.get('X-HNMO-Host-Token'),
+        body: typeof init?.body === 'string' ? init.body : null,
+      });
+
+      return new Response(JSON.stringify(mockStatus), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      client.getStatus({
+        bridgeBaseUrl: 'https://203.0.113.50:8080',
+        hostToken: 'secret-token-value',
+      }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError && err.code === 'INVALID_BRIDGE_URL',
+  );
+  assert.equal(fetchCalled, false);
+
+  await assert.rejects(
+    () =>
+      client.getStatus({
+        bridgeBaseUrl: 'https://bridge.public-example.org',
+        hostToken: 'secret-token-value',
+      }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError && err.code === 'INVALID_BRIDGE_URL',
+  );
+  assert.equal(fetchCalled, false);
+
+  const status = await client.getStatus({
+    bridgeBaseUrl: 'https://100.64.0.10:8080/',
+    hostToken: 'bridge-test-token',
+  });
+  assert.equal(status.gameServer, true);
+  assert.equal(status.realmStatuses[0].season, 's6');
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].url, 'https://100.64.0.10:8080/api/control/status');
+  assert.equal(seenRequests[0].method, 'GET');
+  assert.equal(seenRequests[0].token, 'bridge-test-token');
+
+  await client.controlRealm(
+    {
+      bridgeBaseUrl: 'https://hnmo-host.tailnet.ts.net:8443',
+      hostToken: 'bridge-test-token',
+    },
+    's6',
+    'restart',
+  );
+  assert.equal(
+    seenRequests[1].url,
+    'https://hnmo-host.tailnet.ts.net:8443/api/control/realms/s6/restart',
+  );
+  assert.equal(seenRequests[1].method, 'POST');
+  assert.equal(seenRequests[1].token, 'bridge-test-token');
+
+  // Sandbox mock mode handles Tailscale mock URLs without network calls.
+  const mockClient = new HnmoBridgeClient({ mockMode: true });
+  const mockResult = await mockClient.getStatus({
+    bridgeBaseUrl: 'https://100.64.0.10:8080',
+    hostToken: 'sandbox-token',
+    mockMode: true,
+  });
+  assert.equal(mockResult.database, true);
+  assert.ok(mockResult.realmStatuses.length > 0);
+
+  // Verify remaining bridge endpoints send X-HNMO-Host-Token and clean error handling when unreachable.
+  const tailTarget = {
+    bridgeBaseUrl: 'https://100.64.0.10:8080',
+    hostToken: 'bridge-test-token',
+  };
+  await client.getHostWindowSummary(tailTarget);
+  await client.triggerBackup(tailTarget, { includeDatabase: true });
+  await client.triggerRestore(tailTarget, { fileName: 'snap.zip', restoreDatabase: true });
+  await client.setMaintenance(tailTarget, { enabled: true, message: 'Patching' });
+  await client.setWeekendBoost(tailTarget, { enabled: true, multiplier: 2 });
+  await client.startRestartCountdown(tailTarget, { delaySeconds: 120, reason: 'Deploy' });
+  await client.cancelRestartCountdown(tailTarget);
+  await client.getLogs(tailTarget, { lines: 100, source: 'gameserver', season: 's6' });
+
+  const requestedPaths = seenRequests.map((r) => r.url);
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/summary')));
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/backup')));
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/restore')));
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/maintenance')));
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/weekend-boost')));
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/restart-countdown')));
+  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/restart-countdown/cancel')));
+  assert.ok(requestedPaths.some((u) => u.includes('/api/control/logs?lines=100')));
+  assert.ok(seenRequests.every((r) => r.token === 'bridge-test-token'));
+
+  const failingClient = new HnmoBridgeClient({
+    fetchFn: async () => {
+      throw new Error('connect ECONNREFUSED');
+    },
+  });
+  await assert.rejects(
+    () =>
+      failingClient.getStatus({
+        bridgeBaseUrl: 'https://100.64.0.10:8080',
+        hostToken: 'super-secret-host-token',
+      }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      !err.message.includes('super-secret-host-token'),
+  );
+});
+
+test('SshTicketService enforces single-use consumption, TTL expiration, and private-mesh policy', () => {
+  let fakeNow = 1_700_000_000_000;
+  const service = new SshTicketService(30_000, () => fakeNow);
+
+  assert.throws(
+    () =>
+      service.issue({
+        userId: 'u-1',
+        role: 'Operator',
+        instanceId: 'inst-1',
+        host: '198.51.100.20',
+        port: 22,
+        username: 'ubuntu',
+        sandboxMode: false,
+      }),
+    /non-private-mesh/,
+  );
+
+  const issued = service.issue({
+    userId: 'u-1',
+    role: 'Operator',
+    instanceId: 'inst-1',
+    host: '100.64.10.11',
+    port: 22,
+    username: 'ubuntu',
+    sandboxMode: false,
+  });
+
+  const first = service.consume(issued.ticket);
+  assert.ok(first);
+  assert.equal(first.host, '100.64.10.11');
+  assert.equal(first.userId, 'u-1');
+
+  // Single-use: second consumption fails.
+  assert.equal(service.consume(issued.ticket), null);
+
+  // TTL expiry: ticket expires after 30s.
+  const expiring = service.issue({
+    userId: 'u-1',
+    role: 'Operator',
+    instanceId: 'inst-1',
+    host: '100.64.10.11',
+    port: 22,
+    username: 'ubuntu',
+    sandboxMode: true,
+  });
+  fakeNow += 30_001;
+  assert.equal(service.consume(expiring.ticket), null);
+});
+
+test('attachSshTunnelWebSocket rejects invalid tickets & non-private hosts, supports sandbox interactive shell and raw TCP bridging', async () => {
+  const { db, repos } = createTestRepos();
+  const tickets = new SshTicketService(30_000);
+
+  // Start a loopback TCP echo server for testing raw TCP bridging.
+  const tcpServer = net.createServer((socket) => {
+    socket.on('data', (chunk) => {
+      socket.write(Buffer.concat([Buffer.from('ECHO:'), chunk]));
+    });
+  });
+  await new Promise<void>((resolve) => tcpServer.listen(0, '127.0.0.1', resolve));
+  const tcpAddr = tcpServer.address() as net.AddressInfo;
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const wssAddr = wss.address() as net.AddressInfo;
+
+  attachSshTunnelWebSocket(wss, tickets, repos.audit);
+
+  try {
+    // 1. Invalid ticket closes with 4401.
+    const invalidClose = await new Promise<{ code: number }>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${wssAddr.port}/?ticket=bad-token`);
+      ws.once('close', (code) => resolve({ code }));
+    });
+    assert.equal(invalidClose.code, 4401);
+
+    // 2. Non-private-mesh host from a custom verifier closes with 4403 before net.createConnection.
+    const wssBlocked = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve) => wssBlocked.once('listening', resolve));
+    const blockedAddr = wssBlocked.address() as net.AddressInfo;
+    attachSshTunnelWebSocket(
+      wssBlocked,
+      {
+        consume: (): SshTicketClaims => ({
+          userId: 'u-1',
+          role: 'Operator',
+          instanceId: 'inst-public',
+          host: '198.51.100.99',
+          port: 22,
+          username: 'ubuntu',
+          sandboxMode: false,
+        }),
+      },
+      repos.audit,
+    );
+    const blockedClose = await new Promise<{ code: number }>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${blockedAddr.port}/?ticket=any`);
+      ws.once('close', (code) => resolve({ code }));
+    });
+    assert.equal(blockedClose.code, 4403);
+    await new Promise<void>((resolve) => wssBlocked.close(() => resolve()));
+
+    // 3. Sandbox mode interactive prompt works end-to-end.
+    const sandboxTicket = tickets.issue({
+      userId: 'u-1',
+      loginName: 'operator1',
+      role: 'Operator',
+      instanceId: 'arm-sandbox-01',
+      host: '100.64.10.11',
+      port: 22,
+      username: 'ubuntu',
+      sandboxMode: true,
+    });
+
+    const sandboxOutput = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${wssAddr.port}/?ticket=${encodeURIComponent(sandboxTicket.ticket)}`,
+      );
+      let buffer = '';
+      let sentCmd = false;
+      ws.on('message', (data) => {
+        buffer += Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+        if (!sentCmd && buffer.includes('ubuntu@arm-sandbox-01:~$ ')) {
+          sentCmd = true;
+          ws.send('whoami\r');
+        } else if (sentCmd && buffer.includes('ubuntu\r\n')) {
+          ws.send('exit\r');
+        }
+      });
+      ws.once('close', () => resolve(buffer));
+      ws.once('error', reject);
+    });
+    assert.match(sandboxOutput, /Interactive SSH simulation/);
+    assert.match(sandboxOutput, /ubuntu\r\n/);
+
+    // 4. Raw TCP tunnel over loopback bridges bytes cleanly.
+    const tcpTicket = tickets.issue({
+      userId: 'u-1',
+      loginName: 'operator1',
+      role: 'Operator',
+      instanceId: 'inst-loopback',
+      host: '127.0.0.1',
+      port: tcpAddr.port,
+      username: 'ubuntu',
+      sandboxMode: false,
+    });
+
+    const echoed = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${wssAddr.port}/?ticket=${encodeURIComponent(tcpTicket.ticket)}`,
+      );
+      ws.once('open', () => {
+        ws.send(Buffer.from('SSH-2.0-OpenSSH_test'));
+      });
+      ws.once('message', (data) => {
+        const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+        ws.close(1000);
+        resolve(text);
+      });
+      ws.once('error', reject);
+    });
+    assert.equal(echoed, 'ECHO:SSH-2.0-OpenSSH_test');
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+    db.close();
+  }
+});
+
+test('SyncWorker syncAllEnabledAccounts isolates per-account failures and polls linked HNMO Bridges', async () => {
+  const { db, repos, config } = createTestRepos();
+  try {
+    const okAccount = repos.oracleAccounts.createAccount({
+      label: 'Sandbox Account',
+      tenancyOcid: 'ocid1.tenancy.oc1..sandboxok0001',
+      userOcid: 'ocid1.user.oc1..sandboxok0001',
+      homeRegion: 'ap-singapore-1',
+      keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
+      providerMode: 'sandbox_mock',
+    });
+
+    const brokenOciAccount = repos.oracleAccounts.createAccount({
+      label: 'Broken OCI Account',
+      tenancyOcid: 'ocid1.tenancy.oc1..brokenoci001',
+      userOcid: 'ocid1.user.oc1..brokenoci001',
+      homeRegion: 'ap-tokyo-1',
+      keyFingerprint: '11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00',
+      providerMode: 'oci',
+      // Missing privateKeyPem should fail only this account cleanly.
+    });
+
+    const alertEngine = new AlertEngine(repos, config, {
+      sendNotification: async () => ({ statusCode: 201, body: '', headers: {} }),
+    });
+    const hnmoBridge = new HnmoBridgeClient({ mockMode: true });
+    const worker = new SyncWorker(
+      repos,
+      alertEngine,
+      hnmoBridge,
+      repos.audit,
+      60_000,
+    );
+
+    // First sync creates sandbox instances.
+    const firstSummary = await worker.syncAllEnabledAccounts();
+    assert.equal(firstSummary.accountsProcessed, 2);
+    assert.equal(firstSummary.succeeded, 1);
+    assert.equal(firstSummary.failed, 1);
+
+    const refreshedOk = repos.oracleAccounts.getAccountById(okAccount.id)!;
+    const refreshedBroken = repos.oracleAccounts.getAccountById(
+      brokenOciAccount.id,
+    )!;
+    assert.equal(refreshedOk.lastSyncStatus, 'ok');
+    assert.equal(refreshedOk.instanceCount, 2);
+    assert.equal(refreshedBroken.lastSyncStatus, 'error');
+    assert.match(refreshedBroken.lastError ?? '', /private key/i);
+
+    // Link an HNMO bridge to the Windows mock instance and verify polling updates status.
+    const instances = repos.instances.listInstances({
+      oracleAccountId: okAccount.id,
+    });
+    const winInstance = instances.find((i) => i.osType === 'windows')!;
+    repos.hnmoLinks.upsertLink({
+      instanceId: winInstance.id,
+      bridgeBaseUrl: 'https://100.64.0.10:8080',
+      hostToken: 'mock-hnmo-token',
+      enabled: true,
+    });
+
+    const secondSummary = await worker.syncAllEnabledAccounts();
+    const okResult = secondSummary.results.find(
+      (r) => r.accountId === okAccount.id,
+    )!;
+    assert.equal(okResult.ok, true);
+    assert.equal(okResult.hnmoPolledCount, 1);
+
+    const updatedLink = repos.hnmoLinks.getLinkByInstanceId(winInstance.id)!;
+    assert.ok(updatedLink.lastPolledAt);
+    assert.equal(updatedLink.lastError, null);
+    assert.ok(updatedLink.lastStatus?.gameServer);
+
+    worker.start();
+    worker.stop();
+  } finally {
+    db.close();
+  }
+});

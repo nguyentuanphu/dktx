@@ -1,0 +1,2313 @@
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import {
+  DEFAULT_ALERT_RULES,
+  DEFAULT_ALWAYS_FREE_QUOTA,
+  validatePrivateBridgeUrl,
+  type AccountUsageReport,
+  type AlertCategory,
+  type AlertItem,
+  type AlertRuleConfig,
+  type AlertSeverity,
+  type HnmoControlStatus,
+  type HnmoLinkSummary,
+  type IdleReclamationRisk,
+  type InstanceMetricPoint,
+  type OracleAccountCreateInput,
+  type OracleAccountSummary,
+  type OracleAccountUpdateInput,
+  type OracleCompartment,
+  type OracleFreeTierQuota,
+  type OraclePrivilegeMode,
+  type OracleProviderMode,
+  type PairedHelperDevice,
+  type Role,
+  type SafetyLockKind,
+  type SafetyLockRecord,
+  type SafetyLockStatus,
+  type SessionInfo,
+  type UserProfile,
+  type VolumeSummary,
+  type VpsInstance,
+  type VpsLifecycleState,
+  type VpsOsType,
+} from '@dktx/shared';
+import { AuditLogger } from '../security/audit.js';
+import type { AuthenticatorTransportFuture } from '../security/auth.js';
+import { CryptoVault } from '../security/cryptoVault.js';
+import { withTransaction } from './database.js';
+
+type Row = Record<string, unknown>;
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return fallback;
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function asNullableString(val: unknown): string | null {
+  return val === null || val === undefined ? null : String(val);
+}
+
+function asNullableNumber(val: unknown): number | null {
+  return val === null || val === undefined ? null : Number(val);
+}
+
+function mergeQuota(
+  base: OracleFreeTierQuota,
+  patch?: Partial<OracleFreeTierQuota>,
+): OracleFreeTierQuota {
+  if (!patch) return { ...base };
+  return {
+    ampereOcpuHoursLimit:
+      patch.ampereOcpuHoursLimit ?? base.ampereOcpuHoursLimit,
+    ampereGbHoursLimit: patch.ampereGbHoursLimit ?? base.ampereGbHoursLimit,
+    amdMicroCountLimit: patch.amdMicroCountLimit ?? base.amdMicroCountLimit,
+    blockStorageGbLimit: patch.blockStorageGbLimit ?? base.blockStorageGbLimit,
+    volumeBackupsCountLimit:
+      patch.volumeBackupsCountLimit ?? base.volumeBackupsCountLimit,
+    outboundEgressTbLimit:
+      patch.outboundEgressTbLimit ?? base.outboundEgressTbLimit,
+  };
+}
+
+export interface UserAuthRecord extends UserProfile {
+  passwordHash: string;
+  totpLastStep: number;
+  recoveryCodeHashes: string[];
+  failedLoginCount: number;
+  lockedUntil: string | null;
+}
+
+export interface PasskeyRecord {
+  id: string;
+  userId: string;
+  credentialId: string;
+  publicKey: Uint8Array<ArrayBuffer>;
+  counter: number;
+  deviceType: 'singleDevice' | 'multiDevice';
+  backedUp: boolean;
+  transports: AuthenticatorTransportFuture[];
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface SessionRecord {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  ipAddress: string;
+  userAgent: string;
+  deviceLabel: string;
+  mfaVerified: boolean;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  idleExpiresAt: string;
+  revokedAt: string | null;
+}
+
+export interface PairedDeviceRecord extends PairedHelperDevice {
+  userId: string | null;
+  publicKeyPem: string;
+}
+
+export interface DecryptedOracleCredentials {
+  id: string;
+  label: string;
+  tenancyOcid: string;
+  userOcid: string;
+  homeRegion: string;
+  regions: string[];
+  keyFingerprint: string;
+  privateKeyPem: string | null;
+  privilegeMode: OraclePrivilegeMode;
+  providerMode: OracleProviderMode;
+  enabled: boolean;
+  quota: OracleFreeTierQuota;
+}
+
+export interface UpsertInstanceInput {
+  id?: string;
+  oracleAccountId: string;
+  compartmentId: string;
+  compartmentName?: string;
+  region: string;
+  ociInstanceId: string;
+  displayName: string;
+  shape: string;
+  ocpus: number;
+  memoryGb: number;
+  osType?: VpsOsType;
+  osName?: string;
+  lifecycleState: VpsLifecycleState;
+  tailscaleIp?: string | null;
+  tailscaleHostname?: string | null;
+  privateIp?: string | null;
+  publicIp?: string | null;
+  sshPort?: number;
+  sshUsername?: string;
+  rdpPort?: number;
+  rdpUsername?: string;
+  isAlwaysFreeCandidate?: boolean;
+  windowsLicenseNotice?: string | null;
+  tlsCheckUrl?: string | null;
+  tlsCertExpiresAt?: string | null;
+  idleRisk?: IdleReclamationRisk | null;
+  lastSeenAt?: string;
+}
+
+export interface CreateAlertInput {
+  id?: string;
+  category: AlertCategory;
+  severity: AlertSeverity;
+  oracleAccountId?: string | null;
+  instanceId?: string | null;
+  instanceName?: string | null;
+  title: string;
+  message: string;
+  metricValue?: number | null;
+  thresholdValue?: number | null;
+  dedupeKey?: string | null;
+  createdAt?: string;
+}
+
+export interface PushSubscriptionRecord {
+  id: string;
+  userId: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  userAgent: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface CreateSafetyLockInput {
+  id?: string;
+  instanceId?: string | null;
+  kind: SafetyLockKind;
+  description: string;
+  proposedBy: string;
+  deadlineAt: string;
+  rollbackSummary: string;
+  rollbackPayload?: unknown;
+}
+
+export interface DecryptedHnmoCredentials {
+  instanceId: string;
+  bridgeBaseUrl: string;
+  hostToken: string;
+  enabled: boolean;
+}
+
+export class UsersRepository {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly vault: CryptoVault,
+  ) {}
+
+  create(input: {
+    id?: string;
+    loginName: string;
+    passwordHash: string;
+    role: Role;
+    isDisabled?: boolean;
+  }): UserProfile {
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    const loginName = input.loginName.trim();
+
+    this.db
+      .prepare(
+        `INSERT INTO users (
+          id, login_name, password_hash, role, is_disabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        loginName,
+        input.passwordHash,
+        input.role,
+        input.isDisabled ? 1 : 0,
+        now,
+        now,
+      );
+
+    return this.getProfileById(id)!;
+  }
+
+  private mapProfile(row: Row): UserProfile {
+    return {
+      id: String(row.id),
+      loginName: String(row.login_name),
+      role: String(row.role) as Role,
+      totpEnabled: Number(row.totp_enabled) === 1,
+      passkeyCount: Number(row.passkey_count ?? 0),
+      createdAt: String(row.created_at),
+      lastLoginAt: asNullableString(row.last_login_at),
+      isDisabled: Number(row.is_disabled) === 1,
+    };
+  }
+
+  private mapAuthRecord(row: Row): UserAuthRecord {
+    return {
+      ...this.mapProfile(row),
+      passwordHash: String(row.password_hash),
+      totpLastStep: Number(row.totp_last_step),
+      recoveryCodeHashes: safeJsonParse<string[]>(row.recovery_codes_json, []),
+      failedLoginCount: Number(row.failed_login_count),
+      lockedUntil: asNullableString(row.locked_until),
+    };
+  }
+
+  findById(id: string): UserAuthRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT u.*,
+                (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+         FROM users u
+         WHERE u.id = ?`,
+      )
+      .get(id) as Row | undefined;
+    return row ? this.mapAuthRecord(row) : null;
+  }
+
+  findByLoginName(loginName: string): UserAuthRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT u.*,
+                (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+         FROM users u
+         WHERE u.login_name = ? COLLATE NOCASE`,
+      )
+      .get(loginName.trim()) as Row | undefined;
+    return row ? this.mapAuthRecord(row) : null;
+  }
+
+  getProfileById(id: string): UserProfile | null {
+    const row = this.db
+      .prepare(
+        `SELECT u.id, u.login_name, u.role, u.totp_enabled, u.created_at,
+                u.last_login_at, u.is_disabled,
+                (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+         FROM users u
+         WHERE u.id = ?`,
+      )
+      .get(id) as Row | undefined;
+    return row ? this.mapProfile(row) : null;
+  }
+
+  listProfiles(): UserProfile[] {
+    const rows = this.db
+      .prepare(
+        `SELECT u.id, u.login_name, u.role, u.totp_enabled, u.created_at,
+                u.last_login_at, u.is_disabled,
+                (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+         FROM users u
+         ORDER BY u.created_at ASC`,
+      )
+      .all() as Row[];
+    return rows.map((r) => this.mapProfile(r));
+  }
+
+  countUsers(): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM users')
+      .get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  updateRole(id: string, role: Role): UserProfile | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?')
+      .run(role, now, id);
+    return Number(res.changes) > 0 ? this.getProfileById(id) : null;
+  }
+
+  setDisabled(id: string, isDisabled: boolean): UserProfile | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE users SET is_disabled = ?, updated_at = ? WHERE id = ?')
+      .run(isDisabled ? 1 : 0, now, id);
+    return Number(res.changes) > 0 ? this.getProfileById(id) : null;
+  }
+
+  updatePasswordHash(id: string, passwordHash: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+      .run(passwordHash, now, id);
+    return Number(res.changes) > 0;
+  }
+
+  setTotpSecret(id: string, secretBase32: string, enabled = false): void {
+    const enc = this.vault.encrypt(secretBase32);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users
+         SET totp_secret_enc = ?, totp_enabled = ?, totp_last_step = -1, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(enc, enabled ? 1 : 0, now, id);
+  }
+
+  getDecryptedTotpSecret(id: string): string | null {
+    const row = this.db
+      .prepare('SELECT totp_secret_enc FROM users WHERE id = ?')
+      .get(id) as { totp_secret_enc: string | null } | undefined;
+    if (!row || !row.totp_secret_enc) {
+      return null;
+    }
+    return this.vault.decrypt(row.totp_secret_enc);
+  }
+
+  enableTotp(
+    id: string,
+    lastAcceptedStep: number,
+    recoveryCodeHashes: string[],
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users
+         SET totp_enabled = 1, totp_last_step = ?, recovery_codes_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(lastAcceptedStep, JSON.stringify(recoveryCodeHashes), now, id);
+  }
+
+  disableTotp(id: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users
+         SET totp_enabled = 0, totp_secret_enc = NULL, totp_last_step = -1,
+             recovery_codes_json = '[]', updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(now, id);
+  }
+
+  updateTotpLastStep(id: string, step: number): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users
+         SET totp_last_step = MAX(totp_last_step, ?), updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(step, now, id);
+  }
+
+  updateRecoveryCodeHashes(id: string, hashes: string[]): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE users SET recovery_codes_json = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(JSON.stringify(hashes), now, id);
+  }
+
+  recordFailedLogin(
+    id: string,
+    failedCount: number,
+    lockedUntil: string | null,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users
+         SET failed_login_count = ?, locked_until = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(failedCount, lockedUntil, now, id);
+  }
+
+  recordSuccessfulLogin(
+    id: string,
+    nowIso: string = new Date().toISOString(),
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE users
+         SET failed_login_count = 0, locked_until = NULL,
+             last_login_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nowIso, nowIso, id);
+  }
+
+  delete(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+}
+
+export class PasskeysRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapRow(row: Row): PasskeyRecord {
+    const rawKey = row.public_key;
+    const keyCopy =
+      rawKey instanceof Uint8Array
+        ? Uint8Array.from(rawKey)
+        : new Uint8Array();
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      credentialId: String(row.credential_id),
+      publicKey: keyCopy,
+      counter: Number(row.counter),
+      deviceType: String(row.device_type) as 'singleDevice' | 'multiDevice',
+      backedUp: Number(row.backed_up) === 1,
+      transports: safeJsonParse<AuthenticatorTransportFuture[]>(
+        row.transports_json,
+        [],
+      ),
+      label: String(row.label),
+      createdAt: String(row.created_at),
+      lastUsedAt: asNullableString(row.last_used_at),
+    };
+  }
+
+  create(input: {
+    id?: string;
+    userId: string;
+    credentialId: string;
+    publicKey: Uint8Array;
+    counter: number;
+    deviceType: 'singleDevice' | 'multiDevice';
+    backedUp: boolean;
+    transports?: AuthenticatorTransportFuture[];
+    label?: string;
+  }): PasskeyRecord {
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO passkeys (
+          id, user_id, credential_id, public_key, counter,
+          device_type, backed_up, transports_json, label, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.userId,
+        input.credentialId,
+        Uint8Array.from(input.publicKey),
+        input.counter,
+        input.deviceType,
+        input.backedUp ? 1 : 0,
+        JSON.stringify(input.transports ?? []),
+        input.label ?? 'Passkey',
+        now,
+      );
+    return this.findByCredentialId(input.credentialId)!;
+  }
+
+  findByCredentialId(credentialId: string): PasskeyRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM passkeys WHERE credential_id = ?')
+      .get(credentialId) as Row | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
+  listByUserId(userId: string): PasskeyRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM passkeys WHERE user_id = ? ORDER BY created_at ASC')
+      .all(userId) as Row[];
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  updateCounter(
+    credentialId: string,
+    counter: number,
+    backedUp?: boolean,
+  ): void {
+    const now = new Date().toISOString();
+    if (backedUp === undefined) {
+      this.db
+        .prepare(
+          'UPDATE passkeys SET counter = ?, last_used_at = ? WHERE credential_id = ?',
+        )
+        .run(counter, now, credentialId);
+    } else {
+      this.db
+        .prepare(
+          'UPDATE passkeys SET counter = ?, backed_up = ?, last_used_at = ? WHERE credential_id = ?',
+        )
+        .run(counter, backedUp ? 1 : 0, now, credentialId);
+    }
+  }
+
+  deleteForUser(id: string, userId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM passkeys WHERE id = ? AND user_id = ?')
+      .run(id, userId);
+    return Number(res.changes) > 0;
+  }
+}
+
+export class SessionsRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapRow(row: Row): SessionRecord {
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      tokenHash: String(row.token_hash),
+      ipAddress: String(row.ip_address),
+      userAgent: String(row.user_agent),
+      deviceLabel: String(row.device_label),
+      mfaVerified: Number(row.mfa_verified) === 1,
+      createdAt: String(row.created_at),
+      lastSeenAt: String(row.last_seen_at),
+      expiresAt: String(row.expires_at),
+      idleExpiresAt: String(row.idle_expires_at),
+      revokedAt: asNullableString(row.revoked_at),
+    };
+  }
+
+  create(input: {
+    id?: string;
+    userId: string;
+    tokenHash: string;
+    ipAddress: string;
+    userAgent: string;
+    deviceLabel: string;
+    mfaVerified?: boolean;
+    idleMs: number;
+    absoluteMs: number;
+    nowMs?: number;
+  }): SessionRecord {
+    const id = input.id ?? randomUUID();
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + input.absoluteMs).toISOString();
+    const idleExpiresAt = new Date(
+      nowMs + Math.min(input.idleMs, input.absoluteMs),
+    ).toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO sessions (
+          id, user_id, token_hash, ip_address, user_agent, device_label,
+          mfa_verified, created_at, last_seen_at, expires_at, idle_expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.userId,
+        input.tokenHash,
+        input.ipAddress,
+        input.userAgent,
+        input.deviceLabel,
+        input.mfaVerified ? 1 : 0,
+        nowIso,
+        nowIso,
+        expiresAt,
+        idleExpiresAt,
+      );
+
+    return this.findById(id)!;
+  }
+
+  findById(id: string): SessionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .get(id) as Row | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
+  findActiveByTokenHash(
+    tokenHash: string,
+    nowIso: string = new Date().toISOString(),
+  ): SessionRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE token_hash = ?
+           AND revoked_at IS NULL
+           AND expires_at > ?
+           AND idle_expires_at > ?`,
+      )
+      .get(tokenHash, nowIso, nowIso) as Row | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
+  touch(id: string, idleMs: number, nowMs: number = Date.now()): void {
+    const existing = this.findById(id);
+    if (!existing) return;
+    const nowIso = new Date(nowMs).toISOString();
+    const absMs = Date.parse(existing.expiresAt);
+    const nextIdleMs = Math.min(absMs, nowMs + idleMs);
+    const nextIdleIso = new Date(nextIdleMs).toISOString();
+    this.db
+      .prepare(
+        'UPDATE sessions SET last_seen_at = ?, idle_expires_at = ? WHERE id = ?',
+      )
+      .run(nowIso, nextIdleIso, id);
+  }
+
+  setMfaVerified(id: string, verified: boolean): void {
+    this.db
+      .prepare('UPDATE sessions SET mfa_verified = ? WHERE id = ?')
+      .run(verified ? 1 : 0, id);
+  }
+
+  listByUserId(userId: string, currentSessionId?: string): SessionInfo[] {
+    const nowIso = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT id, created_at, expires_at, last_seen_at, ip_address, user_agent, device_label
+         FROM sessions
+         WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? AND idle_expires_at > ?
+         ORDER BY last_seen_at DESC`,
+      )
+      .all(userId, nowIso, nowIso) as Row[];
+
+    return rows.map((row) => ({
+      id: String(row.id),
+      createdAt: String(row.created_at),
+      expiresAt: String(row.expires_at),
+      lastSeenAt: String(row.last_seen_at),
+      ipAddress: String(row.ip_address),
+      userAgent: String(row.user_agent),
+      deviceLabel: String(row.device_label),
+      current: currentSessionId !== undefined && String(row.id) === currentSessionId,
+    }));
+  }
+
+  revoke(id: string, userId?: string): boolean {
+    const nowIso = new Date().toISOString();
+    const res = userId
+      ? this.db
+          .prepare(
+            'UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL',
+          )
+          .run(nowIso, id, userId)
+      : this.db
+          .prepare(
+            'UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+          )
+          .run(nowIso, id);
+    return Number(res.changes) > 0;
+  }
+
+  revokeAllForUser(userId: string, exceptSessionId?: string): number {
+    const nowIso = new Date().toISOString();
+    const res = exceptSessionId
+      ? this.db
+          .prepare(
+            'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL',
+          )
+          .run(nowIso, userId, exceptSessionId)
+      : this.db
+          .prepare(
+            'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
+          )
+          .run(nowIso, userId);
+    return Number(res.changes);
+  }
+
+  purgeExpired(nowIso: string = new Date().toISOString()): number {
+    const res = this.db
+      .prepare(
+        'DELETE FROM sessions WHERE expires_at <= ? OR idle_expires_at <= ? OR revoked_at IS NOT NULL',
+      )
+      .run(nowIso, nowIso);
+    return Number(res.changes);
+  }
+}
+
+export class PairedDevicesRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapSummary(row: Row): PairedHelperDevice {
+    return {
+      id: String(row.id),
+      deviceName: String(row.device_name),
+      publicKeyFingerprint: String(row.public_key_fingerprint),
+      roleCap: String(row.role_cap) as Role,
+      createdAt: String(row.created_at),
+      lastUsedAt: asNullableString(row.last_used_at),
+      revokedAt: asNullableString(row.revoked_at),
+    };
+  }
+
+  private mapFull(row: Row): PairedDeviceRecord {
+    return {
+      ...this.mapSummary(row),
+      userId: asNullableString(row.user_id),
+      publicKeyPem: String(row.public_key_pem),
+    };
+  }
+
+  create(input: {
+    id?: string;
+    userId?: string | null;
+    deviceName: string;
+    publicKeyPem: string;
+    publicKeyFingerprint: string;
+    roleCap: Role;
+  }): PairedHelperDevice {
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO paired_devices (
+          id, user_id, device_name, public_key_pem, public_key_fingerprint,
+          role_cap, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.userId ?? null,
+        input.deviceName,
+        input.publicKeyPem,
+        input.publicKeyFingerprint,
+        input.roleCap,
+        now,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM paired_devices WHERE id = ?')
+      .get(id) as Row;
+    return this.mapSummary(row);
+  }
+
+  findById(id: string): PairedDeviceRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM paired_devices WHERE id = ?')
+      .get(id) as Row | undefined;
+    return row ? this.mapFull(row) : null;
+  }
+
+  findByFingerprint(fingerprint: string): PairedDeviceRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM paired_devices WHERE public_key_fingerprint = ?')
+      .get(fingerprint) as Row | undefined;
+    return row ? this.mapFull(row) : null;
+  }
+
+  list(): PairedHelperDevice[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, device_name, public_key_fingerprint, role_cap,
+                created_at, last_used_at, revoked_at
+         FROM paired_devices
+         ORDER BY created_at DESC`,
+      )
+      .all() as Row[];
+    return rows.map((r) => this.mapSummary(r));
+  }
+
+  touch(id: string): void {
+    this.db
+      .prepare('UPDATE paired_devices SET last_used_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+  }
+
+  revoke(id: string): boolean {
+    const res = this.db
+      .prepare(
+        'UPDATE paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+      )
+      .run(new Date().toISOString(), id);
+    return Number(res.changes) > 0;
+  }
+}
+
+export class OracleAccountsRepository {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly vault: CryptoVault,
+  ) {}
+
+  createAccount(input: OracleAccountCreateInput): OracleAccountSummary {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const regions =
+      input.regions && input.regions.length > 0
+        ? [...new Set(input.regions)]
+        : [input.homeRegion];
+    const quota = mergeQuota(DEFAULT_ALWAYS_FREE_QUOTA, input.quota);
+    const hasPrivateKey =
+      typeof input.privateKeyPem === 'string' &&
+      input.privateKeyPem.trim().length > 0;
+
+    const tenancyEnc = this.vault.encrypt(input.tenancyOcid.trim());
+    const userEnc = this.vault.encrypt(input.userOcid.trim());
+    const pemEnc = hasPrivateKey
+      ? this.vault.encrypt(input.privateKeyPem!)
+      : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO oracle_accounts (
+          id, label, tenancy_ocid_enc, tenancy_ocid_masked,
+          user_ocid_enc, user_ocid_masked, home_region, regions_json,
+          key_fingerprint, private_key_pem_enc, has_private_key,
+          privilege_mode, provider_mode, enabled, quota_json,
+          last_sync_status, currency, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'never', 'USD', ?, ?)`,
+      )
+      .run(
+        id,
+        input.label.trim(),
+        tenancyEnc,
+        CryptoVault.maskOcid(input.tenancyOcid),
+        userEnc,
+        CryptoVault.maskOcid(input.userOcid),
+        input.homeRegion.trim(),
+        JSON.stringify(regions),
+        input.keyFingerprint.trim(),
+        pemEnc,
+        hasPrivateKey ? 1 : 0,
+        input.privilegeMode ?? 'read_only',
+        input.providerMode ?? 'oci',
+        JSON.stringify(quota),
+        now,
+        now,
+      );
+
+    return this.getAccountById(id)!;
+  }
+
+  private mapAccountSummary(row: Row): OracleAccountSummary {
+    const accountId = String(row.id);
+    const compartments = this.listCompartments(accountId);
+    const counts = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN lifecycle_state = 'RUNNING' THEN 1 ELSE 0 END) AS running
+         FROM instances
+         WHERE oracle_account_id = ?`,
+      )
+      .get(accountId) as { total: number; running: number | null };
+
+    const latestUsage = this.db
+      .prepare(
+        `SELECT total_cost_usd, currency
+         FROM account_usages
+         WHERE account_id = ?
+         ORDER BY period_end DESC
+         LIMIT 1`,
+      )
+      .get(accountId) as { total_cost_usd: number; currency: string } | undefined;
+
+    return {
+      id: accountId,
+      label: String(row.label),
+      tenancyOcidMasked: String(row.tenancy_ocid_masked),
+      userOcidMasked: String(row.user_ocid_masked),
+      homeRegion: String(row.home_region),
+      regions: safeJsonParse<string[]>(row.regions_json, []),
+      keyFingerprint: String(row.key_fingerprint),
+      hasPrivateKey: Number(row.has_private_key) === 1,
+      privilegeMode: String(row.privilege_mode) as OraclePrivilegeMode,
+      providerMode: String(row.provider_mode) as OracleProviderMode,
+      enabled: Number(row.enabled) === 1,
+      quota: mergeQuota(
+        DEFAULT_ALWAYS_FREE_QUOTA,
+        safeJsonParse<Partial<OracleFreeTierQuota>>(row.quota_json, {}),
+      ),
+      compartments,
+      lastSyncAt: asNullableString(row.last_sync_at),
+      lastSyncStatus: String(row.last_sync_status) as 'ok' | 'error' | 'never',
+      lastError: asNullableString(row.last_error),
+      instanceCount: Number(counts.total ?? 0),
+      runningCount: Number(counts.running ?? 0),
+      monthlyCostUsd: latestUsage ? Number(latestUsage.total_cost_usd) : null,
+      currency: latestUsage ? String(latestUsage.currency) : String(row.currency),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  /**
+   * Lists Oracle account summaries without decrypting private keys or raw OCIDs.
+   */
+  listAccounts(): OracleAccountSummary[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, label, tenancy_ocid_masked, user_ocid_masked, home_region,
+                regions_json, key_fingerprint, has_private_key, privilege_mode,
+                provider_mode, enabled, quota_json, last_sync_at, last_sync_status,
+                last_error, currency, created_at, updated_at
+         FROM oracle_accounts
+         ORDER BY created_at ASC`,
+      )
+      .all() as Row[];
+    return rows.map((row) => this.mapAccountSummary(row));
+  }
+
+  /**
+   * Returns a single Oracle account summary without decrypting private keys or raw OCIDs.
+   */
+  getAccountById(id: string): OracleAccountSummary | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, label, tenancy_ocid_masked, user_ocid_masked, home_region,
+                regions_json, key_fingerprint, has_private_key, privilege_mode,
+                provider_mode, enabled, quota_json, last_sync_at, last_sync_status,
+                last_error, currency, created_at, updated_at
+         FROM oracle_accounts
+         WHERE id = ?`,
+      )
+      .get(id) as Row | undefined;
+    return row ? this.mapAccountSummary(row) : null;
+  }
+
+  /**
+   * Only method permitted to decrypt stored OCI tenancy/user OCIDs and private key PEM.
+   */
+  getDecryptedAccountCredentials(id: string): DecryptedOracleCredentials | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, label, tenancy_ocid_enc, user_ocid_enc, home_region,
+                regions_json, key_fingerprint, private_key_pem_enc,
+                privilege_mode, provider_mode, enabled, quota_json
+         FROM oracle_accounts
+         WHERE id = ?`,
+      )
+      .get(id) as Row | undefined;
+    if (!row) return null;
+
+    return {
+      id: String(row.id),
+      label: String(row.label),
+      tenancyOcid: this.vault.decrypt(String(row.tenancy_ocid_enc)),
+      userOcid: this.vault.decrypt(String(row.user_ocid_enc)),
+      homeRegion: String(row.home_region),
+      regions: safeJsonParse<string[]>(row.regions_json, []),
+      keyFingerprint: String(row.key_fingerprint),
+      privateKeyPem: row.private_key_pem_enc
+        ? this.vault.decrypt(String(row.private_key_pem_enc))
+        : null,
+      privilegeMode: String(row.privilege_mode) as OraclePrivilegeMode,
+      providerMode: String(row.provider_mode) as OracleProviderMode,
+      enabled: Number(row.enabled) === 1,
+      quota: mergeQuota(
+        DEFAULT_ALWAYS_FREE_QUOTA,
+        safeJsonParse<Partial<OracleFreeTierQuota>>(row.quota_json, {}),
+      ),
+    };
+  }
+
+  updateAccount(
+    id: string,
+    input: OracleAccountUpdateInput,
+  ): OracleAccountSummary | null {
+    const existing = this.getAccountById(id);
+    if (!existing) return null;
+
+    const sets: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (input.label !== undefined) {
+      sets.push('label = ?');
+      params.push(input.label.trim());
+    }
+    if (input.homeRegion !== undefined) {
+      sets.push('home_region = ?');
+      params.push(input.homeRegion.trim());
+    }
+    if (input.regions !== undefined) {
+      sets.push('regions_json = ?');
+      params.push(JSON.stringify([...new Set(input.regions)]));
+    }
+    if (input.keyFingerprint !== undefined) {
+      sets.push('key_fingerprint = ?');
+      params.push(input.keyFingerprint.trim());
+    }
+    if (input.privateKeyPem !== undefined && input.privateKeyPem.trim().length > 0) {
+      sets.push('private_key_pem_enc = ?, has_private_key = 1');
+      params.push(this.vault.encrypt(input.privateKeyPem));
+    }
+    if (input.privilegeMode !== undefined) {
+      sets.push('privilege_mode = ?');
+      params.push(input.privilegeMode);
+    }
+    if (input.enabled !== undefined) {
+      sets.push('enabled = ?');
+      params.push(input.enabled ? 1 : 0);
+    }
+    if (input.quota !== undefined) {
+      sets.push('quota_json = ?');
+      params.push(JSON.stringify(mergeQuota(existing.quota, input.quota)));
+    }
+
+    if (sets.length === 0) {
+      return existing;
+    }
+
+    sets.push('updated_at = ?');
+    params.push(new Date().toISOString());
+    params.push(id);
+
+    this.db
+      .prepare(`UPDATE oracle_accounts SET ${sets.join(', ')} WHERE id = ?`)
+      .run(...params);
+
+    return this.getAccountById(id);
+  }
+
+  updateSyncStatus(
+    id: string,
+    status: 'ok' | 'error' | 'never',
+    error: string | null,
+    syncAt: string = new Date().toISOString(),
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE oracle_accounts
+         SET last_sync_at = ?, last_sync_status = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(syncAt, status, error, syncAt, id);
+  }
+
+  deleteAccount(id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM oracle_accounts WHERE id = ?')
+      .run(id);
+    return Number(res.changes) > 0;
+  }
+
+  upsertCompartments(
+    accountId: string,
+    compartments: OracleCompartment[],
+  ): void {
+    const now = new Date().toISOString();
+    withTransaction(this.db, () => {
+      this.db
+        .prepare('DELETE FROM oracle_compartments WHERE oracle_account_id = ?')
+        .run(accountId);
+
+      const insert = this.db.prepare(
+        `INSERT INTO oracle_compartments (
+          id, oracle_account_id, name, description, lifecycle_state, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const comp of compartments) {
+        insert.run(
+          comp.id,
+          accountId,
+          comp.name,
+          comp.description ?? null,
+          comp.lifecycleState,
+          now,
+        );
+      }
+    });
+  }
+
+  listCompartments(accountId: string): OracleCompartment[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, description, lifecycle_state
+         FROM oracle_compartments
+         WHERE oracle_account_id = ?
+         ORDER BY name ASC`,
+      )
+      .all(accountId) as Row[];
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: r.description === null ? undefined : String(r.description),
+      lifecycleState: String(r.lifecycle_state),
+    }));
+  }
+}
+
+export class InstancesRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapMetric(row: Row): InstanceMetricPoint {
+    return {
+      timestampUtc: String(row.timestamp_utc),
+      cpuPercent: asNullableNumber(row.cpu_percent),
+      memoryPercent: asNullableNumber(row.memory_percent),
+      diskUsedPercent: asNullableNumber(row.disk_used_percent),
+      diskReadBytesPerSec: asNullableNumber(row.disk_read_bytes_per_sec),
+      diskWriteBytesPerSec: asNullableNumber(row.disk_write_bytes_per_sec),
+      netInBytesPerSec: asNullableNumber(row.net_in_bytes_per_sec),
+      netOutBytesPerSec: asNullableNumber(row.net_out_bytes_per_sec),
+      uptimeSeconds: asNullableNumber(row.uptime_seconds),
+    };
+  }
+
+  private mapVolume(row: Row): VolumeSummary {
+    return {
+      id: String(row.id),
+      displayName: String(row.display_name),
+      sizeGb: Number(row.size_gb),
+      isBootVolume: Number(row.is_boot_volume) === 1,
+      state: String(row.state),
+      backupsCount: Number(row.backups_count),
+      lastBackupAt: asNullableString(row.last_backup_at),
+    };
+  }
+
+  private mapInstance(row: Row): VpsInstance {
+    const id = String(row.id);
+    const latestMetricRow = this.db
+      .prepare(
+        `SELECT * FROM instance_metrics
+         WHERE instance_id = ?
+         ORDER BY timestamp_utc DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(id) as Row | undefined;
+
+    const volumes = this.listVolumes(id);
+
+    return {
+      id,
+      oracleAccountId: String(row.oracle_account_id),
+      accountLabel: String(row.account_label ?? ''),
+      compartmentId: String(row.compartment_id),
+      compartmentName: String(row.compartment_name),
+      region: String(row.region),
+      ociInstanceId: String(row.oci_instance_id),
+      displayName: String(row.display_name),
+      shape: String(row.shape),
+      ocpus: Number(row.ocpus),
+      memoryGb: Number(row.memory_gb),
+      osType: String(row.os_type) as VpsOsType,
+      osName: String(row.os_name),
+      lifecycleState: String(row.lifecycle_state) as VpsLifecycleState,
+      tailscaleIp: asNullableString(row.tailscale_ip),
+      tailscaleHostname: asNullableString(row.tailscale_hostname),
+      privateIp: asNullableString(row.private_ip),
+      publicIp: asNullableString(row.public_ip),
+      sshPort: Number(row.ssh_port),
+      sshUsername: String(row.ssh_username),
+      rdpPort: Number(row.rdp_port),
+      rdpUsername: String(row.rdp_username),
+      isAlwaysFreeCandidate: Number(row.is_always_free_candidate) === 1,
+      windowsLicenseNotice: asNullableString(row.windows_license_notice),
+      tlsCheckUrl: asNullableString(row.tls_check_url),
+      tlsCertExpiresAt: asNullableString(row.tls_cert_expires_at),
+      hnmoLinked: Number(row.hnmo_linked ?? 0) === 1,
+      lastSeenAt: String(row.last_seen_at),
+      latestMetric: latestMetricRow ? this.mapMetric(latestMetricRow) : null,
+      volumes,
+      idleRisk: safeJsonParse<IdleReclamationRisk | null>(
+        row.idle_risk_json,
+        null,
+      ),
+    };
+  }
+
+  upsertInstance(input: UpsertInstanceInput): VpsInstance {
+    const now = new Date().toISOString();
+    const lastSeenAt = input.lastSeenAt ?? now;
+    const existing = this.findByOciId(
+      input.oracleAccountId,
+      input.ociInstanceId,
+    );
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE instances SET
+            compartment_id = ?, compartment_name = ?, region = ?,
+            display_name = ?, shape = ?, ocpus = ?, memory_gb = ?,
+            os_type = ?, os_name = ?, lifecycle_state = ?,
+            tailscale_ip = COALESCE(?, tailscale_ip),
+            tailscale_hostname = COALESCE(?, tailscale_hostname),
+            private_ip = ?, public_ip = ?,
+            is_always_free_candidate = ?, windows_license_notice = ?,
+            idle_risk_json = ?, last_seen_at = ?, updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          input.compartmentId,
+          input.compartmentName ?? existing.compartmentName,
+          input.region,
+          input.displayName,
+          input.shape,
+          input.ocpus,
+          input.memoryGb,
+          input.osType ?? existing.osType,
+          input.osName ?? existing.osName,
+          input.lifecycleState,
+          input.tailscaleIp ?? null,
+          input.tailscaleHostname ?? null,
+          input.privateIp ?? null,
+          input.publicIp ?? null,
+          input.isAlwaysFreeCandidate !== undefined
+            ? input.isAlwaysFreeCandidate
+              ? 1
+              : 0
+            : existing.isAlwaysFreeCandidate
+              ? 1
+              : 0,
+          input.windowsLicenseNotice !== undefined
+            ? input.windowsLicenseNotice
+            : existing.windowsLicenseNotice,
+          input.idleRisk !== undefined
+            ? input.idleRisk
+              ? JSON.stringify(input.idleRisk)
+              : null
+            : existing.idleRisk
+              ? JSON.stringify(existing.idleRisk)
+              : null,
+          lastSeenAt,
+          now,
+          existing.id,
+        );
+      return this.getInstanceById(existing.id)!;
+    }
+
+    const id = input.id ?? randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO instances (
+          id, oracle_account_id, compartment_id, compartment_name, region,
+          oci_instance_id, display_name, shape, ocpus, memory_gb,
+          os_type, os_name, lifecycle_state,
+          tailscale_ip, tailscale_hostname, private_ip, public_ip,
+          ssh_port, ssh_username, rdp_port, rdp_username,
+          is_always_free_candidate, windows_license_notice,
+          tls_check_url, tls_cert_expires_at, idle_risk_json,
+          last_seen_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.oracleAccountId,
+        input.compartmentId,
+        input.compartmentName ?? '',
+        input.region,
+        input.ociInstanceId,
+        input.displayName,
+        input.shape,
+        input.ocpus,
+        input.memoryGb,
+        input.osType ?? 'unknown',
+        input.osName ?? '',
+        input.lifecycleState,
+        input.tailscaleIp ?? null,
+        input.tailscaleHostname ?? null,
+        input.privateIp ?? null,
+        input.publicIp ?? null,
+        input.sshPort ?? 22,
+        input.sshUsername ?? 'ubuntu',
+        input.rdpPort ?? 3389,
+        input.rdpUsername ?? 'Administrator',
+        input.isAlwaysFreeCandidate ? 1 : 0,
+        input.windowsLicenseNotice ?? null,
+        input.tlsCheckUrl ?? null,
+        input.tlsCertExpiresAt ?? null,
+        input.idleRisk ? JSON.stringify(input.idleRisk) : null,
+        lastSeenAt,
+        now,
+        now,
+      );
+    return this.getInstanceById(id)!;
+  }
+
+  private baseSelectQuery(whereClause: string): string {
+    return `SELECT i.*,
+                   oa.label AS account_label,
+                   EXISTS(
+                     SELECT 1 FROM hnmo_links hl
+                     WHERE hl.instance_id = i.id AND hl.enabled = 1
+                   ) AS hnmo_linked
+            FROM instances i
+            JOIN oracle_accounts oa ON oa.id = i.oracle_account_id
+            ${whereClause}`;
+  }
+
+  listInstances(filter?: { oracleAccountId?: string }): VpsInstance[] {
+    const rows = filter?.oracleAccountId
+      ? (this.db
+          .prepare(
+            `${this.baseSelectQuery('WHERE i.oracle_account_id = ?')} ORDER BY i.display_name ASC`,
+          )
+          .all(filter.oracleAccountId) as Row[])
+      : (this.db
+          .prepare(`${this.baseSelectQuery('')} ORDER BY i.display_name ASC`)
+          .all() as Row[]);
+    return rows.map((r) => this.mapInstance(r));
+  }
+
+  getInstanceById(id: string): VpsInstance | null {
+    const row = this.db
+      .prepare(this.baseSelectQuery('WHERE i.id = ?'))
+      .get(id) as Row | undefined;
+    return row ? this.mapInstance(row) : null;
+  }
+
+  findByOciId(
+    oracleAccountId: string,
+    ociInstanceId: string,
+  ): VpsInstance | null {
+    const row = this.db
+      .prepare(
+        this.baseSelectQuery(
+          'WHERE i.oracle_account_id = ? AND i.oci_instance_id = ?',
+        ),
+      )
+      .get(oracleAccountId, ociInstanceId) as Row | undefined;
+    return row ? this.mapInstance(row) : null;
+  }
+
+  updateLifecycleState(id: string, lifecycleState: VpsLifecycleState): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE instances SET lifecycle_state = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(lifecycleState, now, id);
+  }
+
+  updateConnectionInfo(
+    id: string,
+    patch: Partial<{
+      tailscaleIp: string | null;
+      tailscaleHostname: string | null;
+      sshPort: number;
+      sshUsername: string;
+      rdpPort: number;
+      rdpUsername: string;
+      tlsCheckUrl: string | null;
+      tlsCertExpiresAt: string | null;
+    }>,
+  ): VpsInstance | null {
+    const sets: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (patch.tailscaleIp !== undefined) {
+      sets.push('tailscale_ip = ?');
+      params.push(patch.tailscaleIp);
+    }
+    if (patch.tailscaleHostname !== undefined) {
+      sets.push('tailscale_hostname = ?');
+      params.push(patch.tailscaleHostname);
+    }
+    if (patch.sshPort !== undefined) {
+      sets.push('ssh_port = ?');
+      params.push(patch.sshPort);
+    }
+    if (patch.sshUsername !== undefined) {
+      sets.push('ssh_username = ?');
+      params.push(patch.sshUsername);
+    }
+    if (patch.rdpPort !== undefined) {
+      sets.push('rdp_port = ?');
+      params.push(patch.rdpPort);
+    }
+    if (patch.rdpUsername !== undefined) {
+      sets.push('rdp_username = ?');
+      params.push(patch.rdpUsername);
+    }
+    if (patch.tlsCheckUrl !== undefined) {
+      sets.push('tls_check_url = ?');
+      params.push(patch.tlsCheckUrl);
+    }
+    if (patch.tlsCertExpiresAt !== undefined) {
+      sets.push('tls_cert_expires_at = ?');
+      params.push(patch.tlsCertExpiresAt);
+    }
+
+    if (sets.length === 0) return this.getInstanceById(id);
+
+    sets.push('updated_at = ?');
+    params.push(new Date().toISOString());
+    params.push(id);
+
+    this.db
+      .prepare(`UPDATE instances SET ${sets.join(', ')} WHERE id = ?`)
+      .run(...params);
+    return this.getInstanceById(id);
+  }
+
+  deleteInstance(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM instances WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  recordMetric(instanceId: string, metric: InstanceMetricPoint): void {
+    this.db
+      .prepare(
+        `INSERT INTO instance_metrics (
+          instance_id, timestamp_utc, cpu_percent, memory_percent,
+          disk_used_percent, disk_read_bytes_per_sec, disk_write_bytes_per_sec,
+          net_in_bytes_per_sec, net_out_bytes_per_sec, uptime_seconds
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        instanceId,
+        metric.timestampUtc,
+        metric.cpuPercent,
+        metric.memoryPercent,
+        metric.diskUsedPercent,
+        metric.diskReadBytesPerSec,
+        metric.diskWriteBytesPerSec,
+        metric.netInBytesPerSec,
+        metric.netOutBytesPerSec,
+        metric.uptimeSeconds,
+      );
+  }
+
+  getMetrics(
+    instanceId: string,
+    sinceIso?: string,
+    limit = 200,
+  ): InstanceMetricPoint[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const rows = sinceIso
+      ? (this.db
+          .prepare(
+            `SELECT * FROM instance_metrics
+             WHERE instance_id = ? AND timestamp_utc >= ?
+             ORDER BY timestamp_utc ASC
+             LIMIT ?`,
+          )
+          .all(instanceId, sinceIso, safeLimit) as Row[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM (
+               SELECT * FROM instance_metrics
+               WHERE instance_id = ?
+               ORDER BY timestamp_utc DESC, id DESC
+               LIMIT ?
+             ) ORDER BY timestamp_utc ASC`,
+          )
+          .all(instanceId, safeLimit) as Row[]);
+    return rows.map((r) => this.mapMetric(r));
+  }
+
+  pruneOldMetrics(olderThanIso: string): number {
+    const res = this.db
+      .prepare('DELETE FROM instance_metrics WHERE timestamp_utc < ?')
+      .run(olderThanIso);
+    return Number(res.changes);
+  }
+
+  replaceVolumes(
+    instanceId: string,
+    oracleAccountId: string,
+    volumes: VolumeSummary[],
+  ): void {
+    const now = new Date().toISOString();
+    withTransaction(this.db, () => {
+      this.db
+        .prepare('DELETE FROM instance_volumes WHERE instance_id = ?')
+        .run(instanceId);
+
+      const insert = this.db.prepare(
+        `INSERT INTO instance_volumes (
+          id, instance_id, oracle_account_id, display_name,
+          size_gb, is_boot_volume, state, backups_count, last_backup_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const vol of volumes) {
+        insert.run(
+          vol.id,
+          instanceId,
+          oracleAccountId,
+          vol.displayName,
+          vol.sizeGb,
+          vol.isBootVolume ? 1 : 0,
+          vol.state,
+          vol.backupsCount,
+          vol.lastBackupAt,
+          now,
+        );
+      }
+    });
+  }
+
+  listVolumes(instanceId: string): VolumeSummary[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM instance_volumes
+         WHERE instance_id = ?
+         ORDER BY is_boot_volume DESC, display_name ASC`,
+      )
+      .all(instanceId) as Row[];
+    return rows.map((r) => this.mapVolume(r));
+  }
+}
+
+export class AccountUsagesRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapUsage(row: Row): AccountUsageReport {
+    return {
+      accountId: String(row.account_id),
+      accountLabel: String(row.account_label),
+      periodStart: String(row.period_start),
+      periodEnd: String(row.period_end),
+      totalCostUsd: Number(row.total_cost_usd),
+      forecastMonthEndUsd: asNullableNumber(row.forecast_month_end_usd),
+      currency: String(row.currency),
+      ampereOcpuHoursUsed: Number(row.ampere_ocpu_hours_used),
+      ampereGbHoursUsed: Number(row.ampere_gb_hours_used),
+      amdMicroCountUsed: Number(row.amd_micro_count_used),
+      blockStorageGbUsed: Number(row.block_storage_gb_used),
+      volumeBackupsCountUsed: Number(row.volume_backups_count_used),
+      outboundEgressGbUsed: Number(row.outbound_egress_gb_used),
+      quota: mergeQuota(
+        DEFAULT_ALWAYS_FREE_QUOTA,
+        safeJsonParse<Partial<OracleFreeTierQuota>>(row.quota_json, {}),
+      ),
+      usageSource: String(row.usage_source) as AccountUsageReport['usageSource'],
+    };
+  }
+
+  upsertUsage(report: Omit<AccountUsageReport, 'accountLabel' | 'quota'>): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO account_usages (
+          account_id, period_start, period_end, total_cost_usd, forecast_month_end_usd,
+          currency, ampere_ocpu_hours_used, ampere_gb_hours_used, amd_micro_count_used,
+          block_storage_gb_used, volume_backups_count_used, outbound_egress_gb_used,
+          usage_source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, period_start) DO UPDATE SET
+          period_end = excluded.period_end,
+          total_cost_usd = excluded.total_cost_usd,
+          forecast_month_end_usd = excluded.forecast_month_end_usd,
+          currency = excluded.currency,
+          ampere_ocpu_hours_used = excluded.ampere_ocpu_hours_used,
+          ampere_gb_hours_used = excluded.ampere_gb_hours_used,
+          amd_micro_count_used = excluded.amd_micro_count_used,
+          block_storage_gb_used = excluded.block_storage_gb_used,
+          volume_backups_count_used = excluded.volume_backups_count_used,
+          outbound_egress_gb_used = excluded.outbound_egress_gb_used,
+          usage_source = excluded.usage_source,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        report.accountId,
+        report.periodStart,
+        report.periodEnd,
+        report.totalCostUsd,
+        report.forecastMonthEndUsd,
+        report.currency,
+        report.ampereOcpuHoursUsed,
+        report.ampereGbHoursUsed,
+        report.amdMicroCountUsed,
+        report.blockStorageGbUsed,
+        report.volumeBackupsCountUsed,
+        report.outboundEgressGbUsed,
+        report.usageSource,
+        now,
+      );
+  }
+
+  getLatestUsage(accountId: string): AccountUsageReport | null {
+    const row = this.db
+      .prepare(
+        `SELECT u.*, oa.label AS account_label, oa.quota_json
+         FROM account_usages u
+         JOIN oracle_accounts oa ON oa.id = u.account_id
+         WHERE u.account_id = ?
+         ORDER BY u.period_end DESC
+         LIMIT 1`,
+      )
+      .get(accountId) as Row | undefined;
+    return row ? this.mapUsage(row) : null;
+  }
+
+  listLatestUsages(): AccountUsageReport[] {
+    const rows = this.db
+      .prepare(
+        `SELECT u.*, oa.label AS account_label, oa.quota_json
+         FROM account_usages u
+         JOIN oracle_accounts oa ON oa.id = u.account_id
+         WHERE u.id IN (
+           SELECT id FROM (
+             SELECT id, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY period_end DESC, id DESC) AS rn
+             FROM account_usages
+           ) WHERE rn = 1
+         )
+         ORDER BY oa.created_at ASC`,
+      )
+      .all() as Row[];
+    return rows.map((r) => this.mapUsage(r));
+  }
+}
+
+export class AlertsRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapAlert(row: Row): AlertItem {
+    return {
+      id: String(row.id),
+      category: String(row.category) as AlertCategory,
+      severity: String(row.severity) as AlertSeverity,
+      oracleAccountId: asNullableString(row.oracle_account_id),
+      instanceId: asNullableString(row.instance_id),
+      instanceName: asNullableString(row.instance_name),
+      title: String(row.title),
+      message: String(row.message),
+      metricValue: asNullableNumber(row.metric_value),
+      thresholdValue: asNullableNumber(row.threshold_value),
+      createdAt: String(row.created_at),
+      acknowledgedAt: asNullableString(row.acknowledged_at),
+      acknowledgedBy: asNullableString(row.acknowledged_by),
+    };
+  }
+
+  createAlert(input: CreateAlertInput): AlertItem {
+    const id = input.id ?? randomUUID();
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO alerts (
+          id, category, severity, oracle_account_id, instance_id, instance_name,
+          title, message, metric_value, threshold_value, dedupe_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.category,
+        input.severity,
+        input.oracleAccountId ?? null,
+        input.instanceId ?? null,
+        input.instanceName ?? null,
+        input.title,
+        input.message,
+        input.metricValue ?? null,
+        input.thresholdValue ?? null,
+        input.dedupeKey ?? null,
+        createdAt,
+      );
+    return this.getAlertById(id)!;
+  }
+
+  getAlertById(id: string): AlertItem | null {
+    const row = this.db
+      .prepare('SELECT * FROM alerts WHERE id = ?')
+      .get(id) as Row | undefined;
+    return row ? this.mapAlert(row) : null;
+  }
+
+  listAlerts(filter?: {
+    unacknowledgedOnly?: boolean;
+    severity?: AlertSeverity;
+    instanceId?: string;
+    limit?: number;
+  }): AlertItem[] {
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter?.unacknowledgedOnly) {
+      conditions.push('acknowledged_at IS NULL');
+    }
+    if (filter?.severity) {
+      conditions.push('severity = ?');
+      params.push(filter.severity);
+    }
+    if (filter?.instanceId) {
+      conditions.push('instance_id = ?');
+      params.push(filter.instanceId);
+    }
+
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(500, filter?.limit ?? 100));
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM alerts ${where} ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(...params) as Row[];
+    return rows.map((r) => this.mapAlert(r));
+  }
+
+  acknowledgeAlert(id: string, actorLoginName: string): AlertItem | null {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE alerts
+         SET acknowledged_at = COALESCE(acknowledged_at, ?),
+             acknowledged_by = COALESCE(acknowledged_by, ?)
+         WHERE id = ?`,
+      )
+      .run(now, actorLoginName, id);
+    return this.getAlertById(id);
+  }
+
+  hasRecentUnackedAlert(dedupeKey: string, withinMinutes = 60): boolean {
+    const cutoff = new Date(
+      Date.now() - withinMinutes * 60 * 1000,
+    ).toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found FROM alerts
+         WHERE dedupe_key = ? AND acknowledged_at IS NULL AND created_at >= ?
+         LIMIT 1`,
+      )
+      .get(dedupeKey, cutoff) as { found: number } | undefined;
+    return Boolean(row);
+  }
+
+  getAlertRules(): AlertRuleConfig {
+    const row = this.db
+      .prepare("SELECT * FROM alert_rules WHERE id = 'default'")
+      .get() as Row | undefined;
+    if (!row) {
+      return { ...DEFAULT_ALERT_RULES };
+    }
+    return {
+      cpuHighPercent: Number(row.cpu_high_percent),
+      memoryHighPercent: Number(row.memory_high_percent),
+      diskAlmostFullPercent: Number(row.disk_almost_full_percent),
+      unusualDailyCostUsd: Number(row.unusual_daily_cost_usd),
+      freeTierWarningPercent: Number(row.free_tier_warning_percent),
+      certExpiryWarningDays: Number(row.cert_expiry_warning_days),
+      heartbeatStaleSeconds: Number(row.heartbeat_stale_seconds),
+    };
+  }
+
+  updateAlertRules(
+    patch: Partial<AlertRuleConfig>,
+    updatedBy?: string,
+  ): AlertRuleConfig {
+    const current = this.getAlertRules();
+    const next: AlertRuleConfig = {
+      cpuHighPercent: patch.cpuHighPercent ?? current.cpuHighPercent,
+      memoryHighPercent: patch.memoryHighPercent ?? current.memoryHighPercent,
+      diskAlmostFullPercent:
+        patch.diskAlmostFullPercent ?? current.diskAlmostFullPercent,
+      unusualDailyCostUsd:
+        patch.unusualDailyCostUsd ?? current.unusualDailyCostUsd,
+      freeTierWarningPercent:
+        patch.freeTierWarningPercent ?? current.freeTierWarningPercent,
+      certExpiryWarningDays:
+        patch.certExpiryWarningDays ?? current.certExpiryWarningDays,
+      heartbeatStaleSeconds:
+        patch.heartbeatStaleSeconds ?? current.heartbeatStaleSeconds,
+    };
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO alert_rules (
+          id, cpu_high_percent, memory_high_percent, disk_almost_full_percent,
+          unusual_daily_cost_usd, free_tier_warning_percent, cert_expiry_warning_days,
+          heartbeat_stale_seconds, updated_at, updated_by
+        ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          cpu_high_percent = excluded.cpu_high_percent,
+          memory_high_percent = excluded.memory_high_percent,
+          disk_almost_full_percent = excluded.disk_almost_full_percent,
+          unusual_daily_cost_usd = excluded.unusual_daily_cost_usd,
+          free_tier_warning_percent = excluded.free_tier_warning_percent,
+          cert_expiry_warning_days = excluded.cert_expiry_warning_days,
+          heartbeat_stale_seconds = excluded.heartbeat_stale_seconds,
+          updated_at = excluded.updated_at,
+          updated_by = excluded.updated_by`,
+      )
+      .run(
+        next.cpuHighPercent,
+        next.memoryHighPercent,
+        next.diskAlmostFullPercent,
+        next.unusualDailyCostUsd,
+        next.freeTierWarningPercent,
+        next.certExpiryWarningDays,
+        next.heartbeatStaleSeconds,
+        now,
+        updatedBy ?? null,
+      );
+
+    return next;
+  }
+}
+
+export class PushSubscriptionsRepository {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private mapRow(row: Row): PushSubscriptionRecord {
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      endpoint: String(row.endpoint),
+      p256dh: String(row.p256dh),
+      auth: String(row.auth),
+      userAgent: String(row.user_agent),
+      createdAt: String(row.created_at),
+      lastUsedAt: asNullableString(row.last_used_at),
+    };
+  }
+
+  upsert(input: {
+    id?: string;
+    userId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+    userAgent?: string;
+  }): PushSubscriptionRecord {
+    const id = input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (
+          id, user_id, endpoint, p256dh, auth, user_agent, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(endpoint) DO UPDATE SET
+          user_id = excluded.user_id,
+          p256dh = excluded.p256dh,
+          auth = excluded.auth,
+          user_agent = excluded.user_agent`,
+      )
+      .run(
+        id,
+        input.userId,
+        input.endpoint,
+        input.p256dh,
+        input.auth,
+        input.userAgent ?? '',
+        now,
+      );
+    const row = this.db
+      .prepare('SELECT * FROM push_subscriptions WHERE endpoint = ?')
+      .get(input.endpoint) as Row;
+    return this.mapRow(row);
+  }
+
+  listByUserId(userId: string): PushSubscriptionRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC',
+      )
+      .all(userId) as Row[];
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  listAll(): PushSubscriptionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM push_subscriptions ORDER BY created_at DESC')
+      .all() as Row[];
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  deleteByEndpoint(endpoint: string, userId?: string): boolean {
+    const res = userId
+      ? this.db
+          .prepare(
+            'DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?',
+          )
+          .run(endpoint, userId)
+      : this.db
+          .prepare('DELETE FROM push_subscriptions WHERE endpoint = ?')
+          .run(endpoint);
+    return Number(res.changes) > 0;
+  }
+
+  markUsed(endpoint: string): void {
+    this.db
+      .prepare('UPDATE push_subscriptions SET last_used_at = ? WHERE endpoint = ?')
+      .run(new Date().toISOString(), endpoint);
+  }
+}
+
+export class SafetyLocksRepository {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly vault: CryptoVault,
+  ) {}
+
+  private mapRecord(row: Row): SafetyLockRecord {
+    return {
+      id: String(row.id),
+      instanceId: asNullableString(row.instance_id),
+      kind: String(row.kind) as SafetyLockKind,
+      description: String(row.description),
+      proposedBy: String(row.proposed_by),
+      createdAt: String(row.created_at),
+      deadlineAt: String(row.deadline_at),
+      status: String(row.status) as SafetyLockStatus,
+      resolvedAt: asNullableString(row.resolved_at),
+      rollbackSummary: String(row.rollback_summary),
+      errorMessage: asNullableString(row.error_message),
+    };
+  }
+
+  create(input: CreateSafetyLockInput): SafetyLockRecord {
+    const id = input.id ?? randomUUID();
+    const createdAt = new Date().toISOString();
+    const payloadEnc =
+      input.rollbackPayload !== undefined
+        ? this.vault.encrypt(JSON.stringify(input.rollbackPayload))
+        : null;
+
+    this.db
+      .prepare(
+        `INSERT INTO safety_locks (
+          id, instance_id, kind, description, proposed_by, created_at,
+          deadline_at, status, rollback_summary, rollback_payload_enc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(
+        id,
+        input.instanceId ?? null,
+        input.kind,
+        input.description,
+        input.proposedBy,
+        createdAt,
+        input.deadlineAt,
+        input.rollbackSummary,
+        payloadEnc,
+      );
+
+    return this.getById(id)!;
+  }
+
+  getById(id: string): SafetyLockRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, instance_id, kind, description, proposed_by, created_at,
+                deadline_at, status, resolved_at, rollback_summary, error_message
+         FROM safety_locks WHERE id = ?`,
+      )
+      .get(id) as Row | undefined;
+    return row ? this.mapRecord(row) : null;
+  }
+
+  getDecryptedRollbackPayload(id: string): unknown | null {
+    const row = this.db
+      .prepare('SELECT rollback_payload_enc FROM safety_locks WHERE id = ?')
+      .get(id) as { rollback_payload_enc: string | null } | undefined;
+    if (!row || !row.rollback_payload_enc) {
+      return null;
+    }
+    return JSON.parse(this.vault.decrypt(row.rollback_payload_enc)) as unknown;
+  }
+
+  list(filter?: {
+    status?: SafetyLockStatus;
+    limit?: number;
+  }): SafetyLockRecord[] {
+    const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
+    const rows = filter?.status
+      ? (this.db
+          .prepare(
+            `SELECT id, instance_id, kind, description, proposed_by, created_at,
+                    deadline_at, status, resolved_at, rollback_summary, error_message
+             FROM safety_locks
+             WHERE status = ?
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(filter.status, limit) as Row[])
+      : (this.db
+          .prepare(
+            `SELECT id, instance_id, kind, description, proposed_by, created_at,
+                    deadline_at, status, resolved_at, rollback_summary, error_message
+             FROM safety_locks
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(limit) as Row[]);
+    return rows.map((r) => this.mapRecord(r));
+  }
+
+  listDuePending(nowIso: string = new Date().toISOString()): SafetyLockRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, instance_id, kind, description, proposed_by, created_at,
+                deadline_at, status, resolved_at, rollback_summary, error_message
+         FROM safety_locks
+         WHERE status = 'pending' AND deadline_at <= ?
+         ORDER BY deadline_at ASC`,
+      )
+      .all(nowIso) as Row[];
+    return rows.map((r) => this.mapRecord(r));
+  }
+
+  resolve(
+    id: string,
+    status: Exclude<SafetyLockStatus, 'pending'>,
+    errorMessage: string | null = null,
+  ): SafetyLockRecord | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE safety_locks
+         SET status = ?, resolved_at = ?, error_message = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(status, now, errorMessage, id);
+    if (Number(res.changes) === 0) {
+      return null;
+    }
+    return this.getById(id);
+  }
+}
+
+export class HnmoLinksRepository {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly vault: CryptoVault,
+  ) {}
+
+  private mapSummary(row: Row): HnmoLinkSummary {
+    return {
+      instanceId: String(row.instance_id),
+      bridgeBaseUrl: String(row.bridge_base_url),
+      hasHostToken: Number(row.has_host_token) === 1,
+      enabled: Number(row.enabled) === 1,
+      lastPolledAt: asNullableString(row.last_polled_at),
+      lastStatus: safeJsonParse<HnmoControlStatus | null>(
+        row.last_status_json,
+        null,
+      ),
+      lastError: asNullableString(row.last_error),
+    };
+  }
+
+  upsertLink(input: {
+    instanceId: string;
+    bridgeBaseUrl: string;
+    hostToken?: string;
+    enabled?: boolean;
+  }): HnmoLinkSummary {
+    const validation = validatePrivateBridgeUrl(input.bridgeBaseUrl, true);
+    if (!validation.valid) {
+      throw new Error(
+        validation.reason ?? 'Invalid private HNMO Bridge base URL.',
+      );
+    }
+
+    const normalizedUrl = input.bridgeBaseUrl.replace(/\/+$/, '');
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT instance_id, enabled FROM hnmo_links WHERE instance_id = ?')
+      .get(input.instanceId) as { instance_id: string; enabled: number } | undefined;
+
+    if (!existing) {
+      if (!input.hostToken || input.hostToken.trim().length === 0) {
+        throw new Error('hostToken is required when creating a new HNMO link.');
+      }
+      const encToken = this.vault.encrypt(input.hostToken.trim());
+      this.db
+        .prepare(
+          `INSERT INTO hnmo_links (
+            instance_id, bridge_base_url, host_token_enc, enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.instanceId,
+          normalizedUrl,
+          encToken,
+          input.enabled === false ? 0 : 1,
+          now,
+          now,
+        );
+    } else {
+      const enabled =
+        input.enabled !== undefined
+          ? input.enabled
+            ? 1
+            : 0
+          : existing.enabled;
+
+      if (input.hostToken && input.hostToken.trim().length > 0) {
+        const encToken = this.vault.encrypt(input.hostToken.trim());
+        this.db
+          .prepare(
+            `UPDATE hnmo_links
+             SET bridge_base_url = ?, host_token_enc = ?, enabled = ?, updated_at = ?
+             WHERE instance_id = ?`,
+          )
+          .run(normalizedUrl, encToken, enabled, now, input.instanceId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE hnmo_links
+             SET bridge_base_url = ?, enabled = ?, updated_at = ?
+             WHERE instance_id = ?`,
+          )
+          .run(normalizedUrl, enabled, now, input.instanceId);
+      }
+    }
+
+    return this.getLinkByInstanceId(input.instanceId)!;
+  }
+
+  /**
+   * Returns an HNMO link summary without decrypting or exposing `hostToken`.
+   */
+  getLinkByInstanceId(instanceId: string): HnmoLinkSummary | null {
+    const row = this.db
+      .prepare(
+        `SELECT instance_id, bridge_base_url,
+                (length(host_token_enc) > 0) AS has_host_token,
+                enabled, last_polled_at, last_status_json, last_error
+         FROM hnmo_links
+         WHERE instance_id = ?`,
+      )
+      .get(instanceId) as Row | undefined;
+    return row ? this.mapSummary(row) : null;
+  }
+
+  /**
+   * Lists HNMO link summaries without decrypting or exposing `hostToken`.
+   */
+  listLinks(): HnmoLinkSummary[] {
+    const rows = this.db
+      .prepare(
+        `SELECT instance_id, bridge_base_url,
+                (length(host_token_enc) > 0) AS has_host_token,
+                enabled, last_polled_at, last_status_json, last_error
+         FROM hnmo_links
+         ORDER BY created_at ASC`,
+      )
+      .all() as Row[];
+    return rows.map((r) => this.mapSummary(r));
+  }
+
+  /**
+   * Only method permitted to decrypt the HNMO Bridge host token.
+   */
+  getDecryptedHostToken(instanceId: string): DecryptedHnmoCredentials | null {
+    const row = this.db
+      .prepare(
+        'SELECT instance_id, bridge_base_url, host_token_enc, enabled FROM hnmo_links WHERE instance_id = ?',
+      )
+      .get(instanceId) as Row | undefined;
+    if (!row) return null;
+
+    return {
+      instanceId: String(row.instance_id),
+      bridgeBaseUrl: String(row.bridge_base_url),
+      hostToken: this.vault.decrypt(String(row.host_token_enc)),
+      enabled: Number(row.enabled) === 1,
+    };
+  }
+
+  updatePollResult(
+    instanceId: string,
+    status: HnmoControlStatus | null,
+    error: string | null,
+    polledAt: string = new Date().toISOString(),
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE hnmo_links
+         SET last_polled_at = ?, last_status_json = COALESCE(?, last_status_json),
+             last_error = ?, updated_at = ?
+         WHERE instance_id = ?`,
+      )
+      .run(
+        polledAt,
+        status ? JSON.stringify(status) : null,
+        error,
+        polledAt,
+        instanceId,
+      );
+  }
+
+  deleteLink(instanceId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM hnmo_links WHERE instance_id = ?')
+      .run(instanceId);
+    return Number(res.changes) > 0;
+  }
+}
+
+export class KvConfigRepository {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly vault: CryptoVault,
+  ) {}
+
+  get(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT value, is_encrypted FROM kv_config WHERE key = ?')
+      .get(key) as { value: string; is_encrypted: number } | undefined;
+    if (!row) return null;
+    return Number(row.is_encrypted) === 1
+      ? this.vault.decrypt(String(row.value))
+      : String(row.value);
+  }
+
+  set(key: string, value: string, encrypt = false): void {
+    const stored = encrypt ? this.vault.encrypt(value) : value;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO kv_config (key, value, is_encrypted, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           is_encrypted = excluded.is_encrypted,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, stored, encrypt ? 1 : 0, now);
+  }
+
+  delete(key: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM kv_config WHERE key = ?')
+      .run(key);
+    return Number(res.changes) > 0;
+  }
+}
+
+/**
+ * Unified repository facade over the SQLite database and encrypted secrets vault.
+ */
+export class DktxRepositories {
+  public readonly db: DatabaseSync;
+  public readonly vault: CryptoVault;
+  public readonly users: UsersRepository;
+  public readonly passkeys: PasskeysRepository;
+  public readonly sessions: SessionsRepository;
+  public readonly pairedDevices: PairedDevicesRepository;
+  public readonly oracleAccounts: OracleAccountsRepository;
+  public readonly instances: InstancesRepository;
+  public readonly accountUsages: AccountUsagesRepository;
+  public readonly alerts: AlertsRepository;
+  public readonly pushSubscriptions: PushSubscriptionsRepository;
+  public readonly safetyLocks: SafetyLocksRepository;
+  public readonly hnmoLinks: HnmoLinksRepository;
+  public readonly kvConfig: KvConfigRepository;
+  public readonly audit: AuditLogger;
+
+  constructor(db: DatabaseSync, vault: CryptoVault) {
+    this.db = db;
+    this.vault = vault;
+    this.users = new UsersRepository(db, vault);
+    this.passkeys = new PasskeysRepository(db);
+    this.sessions = new SessionsRepository(db);
+    this.pairedDevices = new PairedDevicesRepository(db);
+    this.oracleAccounts = new OracleAccountsRepository(db, vault);
+    this.instances = new InstancesRepository(db);
+    this.accountUsages = new AccountUsagesRepository(db);
+    this.alerts = new AlertsRepository(db);
+    this.pushSubscriptions = new PushSubscriptionsRepository(db);
+    this.safetyLocks = new SafetyLocksRepository(db, vault);
+    this.hnmoLinks = new HnmoLinksRepository(db, vault);
+    this.kvConfig = new KvConfigRepository(db, vault);
+    this.audit = new AuditLogger(db);
+  }
+}
+
+export function createRepositories(
+  db: DatabaseSync,
+  vault: CryptoVault,
+): DktxRepositories {
+  return new DktxRepositories(db, vault);
+}

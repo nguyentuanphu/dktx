@@ -1,0 +1,27 @@
+{
+  "name": "@dktx/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "npm run build && node dist/src/index.js",
+    "start": "node dist/src/index.js",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@dktx/shared": "0.1.0",
+    "@simplewebauthn/server": "^13.1.0",
+    "express": "^4.21.2",
+    "web-push": "^3.6.7",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.0",
+    "@types/web-push": "^3.6.4",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.8.2"
+  }
+}
