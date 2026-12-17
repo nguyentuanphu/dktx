@@ -23,10 +23,26 @@ import {
   type RegistrationResponseJSON,
 } from '../security/auth.js';
 import { computeLockoutEnd } from '../security/rateLimit.js';
+import type { UserAuthRecord } from '../db/repositories.js';
+import {
+  buildGoogleAuthorizationUrl,
+  constantTimeStringEquals,
+  createPkceStateBundle,
+  exchangeGoogleAuthCode,
+  KV_GOOGLE_CLIENT_ID,
+  KV_GOOGLE_CLIENT_SECRET,
+  KV_GOOGLE_ENABLED,
+  matchAndPinAllowlistedGoogleUser,
+  readRequestCookie,
+  resolveGoogleRuntimeConfig,
+  toGoogleConfigSummary,
+  verifyGoogleIdToken,
+} from '../security/googleAuth.js';
 import {
   asyncRoute,
   bindSessionSecurityStamp,
   clearSessionCookie,
+  clearTransientCookie,
   extractSourceIp,
   getAllowedOrigins,
   getParam,
@@ -35,6 +51,7 @@ import {
   resolveSessionAuth,
   rotateUserSecurityStamp,
   setSessionCookie,
+  setTransientCookie,
   toUserProfile,
   verifyStepUp,
   type AppServices,
@@ -42,7 +59,63 @@ import {
 } from './middleware.js';
 
 const LOGIN_NAME_RE = /^[a-zA-Z0-9._-]{3,64}$/;
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,63}$/;
 const VALID_ROLES = new Set<Role>(['Viewer', 'Operator', 'Administrator']);
+const GOOGLE_STATE_COOKIE = 'dktx_gstate';
+const GOOGLE_MFA_COOKIE = 'dktx_google_mfa';
+
+function parseOptionalEmail(
+  raw: unknown,
+): { ok: true; value: string | null | undefined } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'googleEmail must be a string or null.' };
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (trimmed.length > 254 || !EMAIL_RE.test(trimmed)) {
+    return { ok: false, error: 'googleEmail must be a valid email address.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function verifyUserSecondFactor(
+  services: AppServices,
+  user: UserAuthRecord,
+  totpCode: string,
+  recoveryCode: string,
+): boolean {
+  if (totpCode) {
+    const secret = services.repos.users.getDecryptedTotpSecret(user.id);
+    if (secret) {
+      const result = verifyTotpCode(secret, totpCode, user.totpLastStep);
+      if (result.valid && result.matchedStep !== null) {
+        services.repos.users.updateTotpLastStep(user.id, result.matchedStep);
+        return true;
+      }
+    }
+  } else if (recoveryCode) {
+    const consumed = verifyAndConsumeRecoveryCode(
+      recoveryCode,
+      user.recoveryCodeHashes,
+    );
+    if (consumed.valid) {
+      services.repos.users.updateRecoveryCodeHashes(
+        user.id,
+        consumed.remainingHashes,
+      );
+      return true;
+    }
+  }
+  return false;
+}
 
 // Precomputed dummy scrypt hash used for constant-time login timing when username does not exist.
 const DUMMY_PASSWORD_HASH = hashPassword('DummyFallbackPassword!2026');
@@ -312,29 +385,7 @@ export function createAuthRouter(services: AppServices): Router {
           return;
         }
 
-        let twoFactorOk = false;
-        if (totpCode) {
-          const secret = services.repos.users.getDecryptedTotpSecret(user.id);
-          if (secret) {
-            const result = verifyTotpCode(secret, totpCode, user.totpLastStep);
-            if (result.valid && result.matchedStep !== null) {
-              services.repos.users.updateTotpLastStep(user.id, result.matchedStep);
-              twoFactorOk = true;
-            }
-          }
-        } else if (recoveryCode) {
-          const consumed = verifyAndConsumeRecoveryCode(
-            recoveryCode,
-            user.recoveryCodeHashes,
-          );
-          if (consumed.valid) {
-            services.repos.users.updateRecoveryCodeHashes(
-              user.id,
-              consumed.remainingHashes,
-            );
-            twoFactorOk = true;
-          }
-        }
+        const twoFactorOk = verifyUserSecondFactor(services, user, totpCode, recoveryCode);
 
         if (!twoFactorOk) {
           const nextFailed = user.failedLoginCount + 1;
@@ -928,6 +979,651 @@ export function createAuthRouter(services: AppServices): Router {
     }),
   );
 
+  // --- Google Sign-In (PKCE OAuth2 + ID Token + Fail-Closed Sub Allowlist) ---
+
+  router.get(
+    '/google/config',
+    asyncRoute((_req, res) => {
+      const runtime = resolveGoogleRuntimeConfig(
+        services.config,
+        services.repos.kvConfig,
+      );
+      res.json(toGoogleConfigSummary(runtime));
+    }),
+  );
+
+  router.put(
+    '/google/config',
+    requireAuth(services),
+    requireRole(services, 'users:manage'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const body = (req.body ?? {}) as {
+        enabled?: unknown;
+        clientId?: unknown;
+        clientSecret?: unknown;
+      };
+
+      const enabled = Boolean(body.enabled);
+      const clientId =
+        typeof body.clientId === 'string' ? body.clientId.trim() : '';
+
+      if (enabled && !clientId) {
+        res.status(400).json({
+          error: 'Google OAuth Client ID is required when enabling Google Sign-In.',
+        });
+        return;
+      }
+
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'users:manage',
+        targetType: 'auth_config',
+        targetId: 'google_oauth',
+      });
+      if (!ok) return;
+
+      services.repos.kvConfig.set(
+        KV_GOOGLE_ENABLED,
+        enabled ? 'true' : 'false',
+        false,
+      );
+      if (clientId) {
+        services.repos.kvConfig.set(KV_GOOGLE_CLIENT_ID, clientId, false);
+      } else {
+        services.repos.kvConfig.delete(KV_GOOGLE_CLIENT_ID);
+      }
+
+      if (body.clientSecret === null) {
+        services.repos.kvConfig.delete(KV_GOOGLE_CLIENT_SECRET);
+      } else if (
+        typeof body.clientSecret === 'string' &&
+        body.clientSecret.trim().length > 0
+      ) {
+        services.repos.kvConfig.set(
+          KV_GOOGLE_CLIENT_SECRET,
+          body.clientSecret.trim(),
+          true,
+        );
+      }
+
+      const updated = resolveGoogleRuntimeConfig(
+        services.config,
+        services.repos.kvConfig,
+      );
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'auth.google.config_update',
+        targetType: 'auth_config',
+        targetId: 'google_oauth',
+        outcome: 'success',
+        details: {
+          enabled: updated.enabled,
+          hasClientId: updated.clientId.length > 0,
+          hasClientSecret: updated.hasClientSecret,
+        },
+      });
+
+      res.json(toGoogleConfigSummary(updated));
+    }),
+  );
+
+  router.get(
+    '/google/start',
+    asyncRoute((req, res) => {
+      const runtime = resolveGoogleRuntimeConfig(
+        services.config,
+        services.repos.kvConfig,
+      );
+      if (!runtime.enabled || !runtime.clientId) {
+        res.status(400).json({ error: 'Google Sign-In is not enabled.' });
+        return;
+      }
+
+      const bundle = createPkceStateBundle();
+      setChallenge(
+        `oauth_google:${bundle.state}`,
+        {
+          challenge: JSON.stringify({
+            codeVerifier: bundle.codeVerifier,
+            nonce: bundle.nonce,
+          }),
+          purpose: 'authenticate',
+        },
+        5 * 60_000,
+      );
+
+      setTransientCookie(
+        req,
+        res,
+        services.config,
+        GOOGLE_STATE_COOKIE,
+        bundle.state,
+        300,
+        '/api/auth/google',
+      );
+
+      const authUrl = buildGoogleAuthorizationUrl(runtime, {
+        codeChallenge: bundle.codeChallenge,
+        state: bundle.state,
+        nonce: bundle.nonce,
+      });
+
+      res.redirect(302, authUrl);
+    }),
+  );
+
+  router.get(
+    '/google/callback',
+    asyncRoute(async (req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const runtime = resolveGoogleRuntimeConfig(
+        services.config,
+        services.repos.kvConfig,
+      );
+      const cookieState = readRequestCookie(
+        req.headers.cookie,
+        GOOGLE_STATE_COOKIE,
+      );
+      clearTransientCookie(
+        req,
+        res,
+        services.config,
+        GOOGLE_STATE_COOKIE,
+        '/api/auth/google',
+      );
+
+      const redirectError = (code: string) => {
+        res.redirect(302, `/?google_error=${encodeURIComponent(code)}`);
+      };
+
+      const oauthError =
+        typeof req.query.error === 'string' ? req.query.error.trim() : '';
+      if (oauthError) {
+        redirectError('oauth_denied');
+        return;
+      }
+
+      const state =
+        typeof req.query.state === 'string' ? req.query.state.trim() : '';
+      const code =
+        typeof req.query.code === 'string' ? req.query.code.trim() : '';
+
+      if (!runtime.enabled || !runtime.clientId) {
+        redirectError('not_configured');
+        return;
+      }
+      if (
+        !state ||
+        !code ||
+        !cookieState ||
+        !constantTimeStringEquals(state, cookieState)
+      ) {
+        redirectError('invalid_state');
+        return;
+      }
+
+      const stored = consumeChallenge(`oauth_google:${state}`, 'authenticate');
+      if (!stored) {
+        redirectError('state_expired');
+        return;
+      }
+
+      let codeVerifier = '';
+      let nonce = '';
+      try {
+        const parsed = JSON.parse(stored.challenge) as {
+          codeVerifier?: string;
+          nonce?: string;
+        };
+        codeVerifier = parsed.codeVerifier ?? '';
+        nonce = parsed.nonce ?? '';
+      } catch {
+        redirectError('invalid_state');
+        return;
+      }
+
+      let claims;
+      try {
+        const exchanged = await exchangeGoogleAuthCode(
+          runtime,
+          code,
+          codeVerifier,
+        );
+        claims = await verifyGoogleIdToken(runtime, exchanged.idToken, nonce);
+      } catch (err) {
+        services.repos.audit.log({
+          actorUserId: null,
+          actorLoginName: 'google-oauth',
+          actorRole: 'Unknown',
+          sourceIp,
+          operation: 'auth.login.google',
+          targetType: 'google_oauth',
+          targetId: 'callback',
+          outcome: 'failed',
+          details: {
+            reason: err instanceof Error ? err.message : 'token_verification_failed',
+          },
+        });
+        redirectError('token_invalid');
+        return;
+      }
+
+      const lookup = matchAndPinAllowlistedGoogleUser(
+        services.repos.users,
+        claims,
+      );
+      if (lookup.status !== 'matched') {
+        services.repos.audit.log({
+          actorUserId: lookup.status === 'sub_mismatch' ? lookup.user.id : null,
+          actorLoginName:
+            lookup.status === 'sub_mismatch' ? lookup.user.loginName : claims.email,
+          actorRole:
+            lookup.status === 'sub_mismatch' ? lookup.user.role : 'Unknown',
+          sourceIp,
+          operation: 'auth.login.google',
+          targetType: 'user',
+          targetId: claims.email,
+          outcome: 'denied',
+          details: { reason: lookup.status },
+        });
+        redirectError(lookup.status);
+        return;
+      }
+
+      const user = lookup.user;
+      if (user.lockedUntil && Date.parse(user.lockedUntil) > Date.now()) {
+        redirectError('account_locked');
+        return;
+      }
+      if (user.isDisabled) {
+        redirectError('user_disabled');
+        return;
+      }
+
+      if (user.totpEnabled) {
+        const mfaToken = generateRandomToken(24);
+        setChallenge(
+          `gmfa:${mfaToken}`,
+          {
+            challenge: JSON.stringify({
+              newlyPinned: lookup.newlyPinned,
+              flow: 'oauth_callback',
+            }),
+            userId: user.id,
+            purpose: 'authenticate',
+          },
+          5 * 60_000,
+        );
+        setTransientCookie(
+          req,
+          res,
+          services.config,
+          GOOGLE_MFA_COOKIE,
+          mfaToken,
+          300,
+          '/',
+        );
+        res.redirect(302, '/?google_mfa=required');
+        return;
+      }
+
+      services.repos.users.recordSuccessfulLogin(user.id);
+      const ua =
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent']
+          : '';
+      createIssuedSession(
+        services,
+        req,
+        res,
+        user.id,
+        sanitizeDeviceLabel(undefined, ua),
+        false,
+      );
+
+      services.repos.audit.log({
+        actorUserId: user.id,
+        actorLoginName: user.loginName,
+        actorRole: user.role,
+        sourceIp,
+        operation: 'auth.login.google',
+        targetType: 'user',
+        targetId: user.id,
+        outcome: 'success',
+        details: { method: 'google_oauth', newlyPinned: lookup.newlyPinned },
+      });
+
+      res.redirect(302, '/');
+    }),
+  );
+
+  router.post(
+    '/google/mfa',
+    asyncRoute((req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const ipLimit = services.loginLimiter.check(`login:ip:${sourceIp}`, 15, 60_000);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
+        res.status(429).json({ error: 'Too many authentication attempts. Please wait.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        pendingToken?: unknown;
+        totpCode?: unknown;
+        recoveryCode?: unknown;
+        deviceLabel?: unknown;
+      };
+      const cookieToken = readRequestCookie(req.headers.cookie, GOOGLE_MFA_COOKIE);
+      const bodyToken =
+        typeof body.pendingToken === 'string' ? body.pendingToken.trim() : '';
+      const rawToken = bodyToken || cookieToken || '';
+
+      if (!rawToken) {
+        res.status(401).json({ error: 'Google MFA session missing or expired.' });
+        return;
+      }
+
+      const stored = consumeChallenge(`gmfa:${rawToken}`, 'authenticate');
+      clearTransientCookie(req, res, services.config, GOOGLE_MFA_COOKIE, '/');
+      if (!stored || !stored.userId) {
+        res.status(401).json({ error: 'Google MFA session expired. Sign in with Google again.' });
+        return;
+      }
+
+      const user = services.repos.users.findById(stored.userId);
+      if (!user || user.isDisabled) {
+        res.status(403).json({ error: 'User account unavailable.' });
+        return;
+      }
+      if (user.lockedUntil && Date.parse(user.lockedUntil) > Date.now()) {
+        res.status(429).json({
+          error: 'Account temporarily locked due to repeated failed attempts.',
+          lockedUntil: user.lockedUntil,
+        });
+        return;
+      }
+
+      const totpCode = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
+      const recoveryCode =
+        typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
+
+      if (!totpCode && !recoveryCode) {
+        // Re-store challenge for user retry if no code was submitted yet
+        setChallenge(
+          `gmfa:${rawToken}`,
+          {
+            challenge: stored.challenge,
+            userId: user.id,
+            purpose: 'authenticate',
+          },
+          5 * 60_000,
+        );
+        setTransientCookie(req, res, services.config, GOOGLE_MFA_COOKIE, rawToken, 300, '/');
+        res.status(400).json({ error: 'totpCode or recoveryCode is required.' });
+        return;
+      }
+
+      const ok = verifyUserSecondFactor(services, user, totpCode, recoveryCode);
+      if (!ok) {
+        const nextFailed = user.failedLoginCount + 1;
+        const lockedUntil = computeLockoutEnd(nextFailed);
+        services.repos.users.recordFailedLogin(user.id, nextFailed, lockedUntil);
+        services.repos.audit.log({
+          actorUserId: user.id,
+          actorLoginName: user.loginName,
+          actorRole: user.role,
+          sourceIp,
+          operation: 'auth.login.google_mfa',
+          targetType: 'user',
+          targetId: user.id,
+          outcome: 'failed',
+          details: { reason: 'invalid_or_replayed_2fa' },
+        });
+        res.status(401).json({ error: 'Invalid or already-used 2FA code.' });
+        return;
+      }
+
+      services.repos.users.recordSuccessfulLogin(user.id);
+      services.loginLimiter.reset(`login:ip:${sourceIp}`);
+      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+      createIssuedSession(
+        services,
+        req,
+        res,
+        user.id,
+        sanitizeDeviceLabel(body.deviceLabel, ua),
+        true,
+      );
+
+      services.repos.audit.log({
+        actorUserId: user.id,
+        actorLoginName: user.loginName,
+        actorRole: user.role,
+        sourceIp,
+        operation: 'auth.login.google_mfa',
+        targetType: 'user',
+        targetId: user.id,
+        outcome: 'success',
+        details: { method: 'google+totp' },
+      });
+
+      const refreshedProfile = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);
+      res.json({ authenticated: true, user: refreshedProfile });
+    }),
+  );
+
+  router.post(
+    '/google/token',
+    asyncRoute(async (req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const ipLimit = services.loginLimiter.check(`login:ip:${sourceIp}`, 15, 60_000);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
+        res.status(429).json({ error: 'Too many login attempts. Please wait and retry.' });
+        return;
+      }
+
+      const runtime = resolveGoogleRuntimeConfig(
+        services.config,
+        services.repos.kvConfig,
+      );
+      if (!runtime.enabled || !runtime.clientId) {
+        res.status(400).json({ error: 'Google Sign-In is not enabled.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        idToken?: unknown;
+        totpCode?: unknown;
+        recoveryCode?: unknown;
+        deviceLabel?: unknown;
+      };
+      const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
+      if (!idToken) {
+        res.status(400).json({ error: 'idToken is required.' });
+        return;
+      }
+
+      let claims;
+      try {
+        claims = await verifyGoogleIdToken(runtime, idToken);
+      } catch (err) {
+        services.repos.audit.log({
+          actorUserId: null,
+          actorLoginName: 'google-token',
+          actorRole: 'Unknown',
+          sourceIp,
+          operation: 'auth.login.google_token',
+          targetType: 'google_oauth',
+          targetId: 'tokeninfo',
+          outcome: 'failed',
+          details: {
+            reason: err instanceof Error ? err.message : 'invalid_id_token',
+          },
+        });
+        res.status(401).json({
+          error: err instanceof Error ? err.message : 'Invalid Google ID token.',
+        });
+        return;
+      }
+
+      const lookup = matchAndPinAllowlistedGoogleUser(
+        services.repos.users,
+        claims,
+      );
+      if (lookup.status !== 'matched') {
+        services.repos.audit.log({
+          actorUserId: lookup.status === 'sub_mismatch' ? lookup.user.id : null,
+          actorLoginName:
+            lookup.status === 'sub_mismatch' ? lookup.user.loginName : claims.email,
+          actorRole:
+            lookup.status === 'sub_mismatch' ? lookup.user.role : 'Unknown',
+          sourceIp,
+          operation: 'auth.login.google_token',
+          targetType: 'user',
+          targetId: claims.email,
+          outcome: 'denied',
+          details: { reason: lookup.status },
+        });
+        res.status(403).json({
+          error:
+            lookup.status === 'sub_mismatch'
+              ? 'Google account identity does not match the pinned Google subject for this user.'
+              : 'Google account is not on the dktx allowlist. Ask an Administrator to link your email.',
+        });
+        return;
+      }
+
+      const user = lookup.user;
+      if (user.lockedUntil && Date.parse(user.lockedUntil) > Date.now()) {
+        res.status(429).json({
+          error: 'Account temporarily locked due to repeated failed attempts.',
+          lockedUntil: user.lockedUntil,
+        });
+        return;
+      }
+      if (user.isDisabled) {
+        res.status(403).json({ error: 'User account is disabled.' });
+        return;
+      }
+
+      if (user.totpEnabled) {
+        const totpCode = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
+        const recoveryCode =
+          typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
+
+        if (!totpCode && !recoveryCode) {
+          const pendingToken = generateRandomToken(24);
+          setChallenge(
+            `gmfa:${pendingToken}`,
+            {
+              challenge: JSON.stringify({
+                newlyPinned: lookup.newlyPinned,
+                flow: 'token',
+              }),
+              userId: user.id,
+              purpose: 'authenticate',
+            },
+            5 * 60_000,
+          );
+          res.json({
+            authenticated: false,
+            user: null,
+            requiresTwoFactor: true,
+            methods: user.passkeyCount > 0 ? ['totp', 'passkey'] : ['totp'],
+            pendingToken,
+          });
+          return;
+        }
+
+        const twoFactorOk = verifyUserSecondFactor(services, user, totpCode, recoveryCode);
+        if (!twoFactorOk) {
+          const nextFailed = user.failedLoginCount + 1;
+          const lockedUntil = computeLockoutEnd(nextFailed);
+          services.repos.users.recordFailedLogin(user.id, nextFailed, lockedUntil);
+          services.repos.audit.log({
+            actorUserId: user.id,
+            actorLoginName: user.loginName,
+            actorRole: user.role,
+            sourceIp,
+            operation: 'auth.login.google_token',
+            targetType: 'user',
+            targetId: user.id,
+            outcome: 'failed',
+            details: { reason: 'invalid_or_replayed_2fa' },
+          });
+          res.status(401).json({ error: 'Invalid or already-used 2FA code.' });
+          return;
+        }
+      }
+
+      services.repos.users.recordSuccessfulLogin(user.id);
+      services.loginLimiter.reset(`login:ip:${sourceIp}`);
+      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+      createIssuedSession(
+        services,
+        req,
+        res,
+        user.id,
+        sanitizeDeviceLabel(body.deviceLabel, ua),
+        user.totpEnabled,
+      );
+
+      services.repos.audit.log({
+        actorUserId: user.id,
+        actorLoginName: user.loginName,
+        actorRole: user.role,
+        sourceIp,
+        operation: 'auth.login.google_token',
+        targetType: 'user',
+        targetId: user.id,
+        outcome: 'success',
+        details: {
+          method: user.totpEnabled ? 'google_token+totp' : 'google_token',
+          newlyPinned: lookup.newlyPinned,
+        },
+      });
+
+      const refreshedProfile = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);
+      res.json({ authenticated: true, user: refreshedProfile });
+    }),
+  );
+
+  router.delete(
+    '/google/link',
+    requireAuth(services),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'users:manage',
+        targetType: 'user',
+        targetId: auth.user.id,
+      });
+      if (!ok) return;
+
+      const updated = services.repos.users.setGoogleBinding(auth.user.id, {
+        googleSub: null,
+        googleEmail: null,
+      });
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'auth.google.unlink',
+        targetType: 'user',
+        targetId: auth.user.id,
+        outcome: 'success',
+      });
+      res.json({ user: updated });
+    }),
+  );
+
   return router;
 }
 
@@ -956,10 +1652,12 @@ export function createUsersDevicesRouter(services: AppServices): Router {
         loginName?: unknown;
         password?: unknown;
         role?: unknown;
+        googleEmail?: unknown;
       };
       const loginName = typeof body.loginName === 'string' ? body.loginName.trim() : '';
       const password = typeof body.password === 'string' ? body.password : '';
       const role = typeof body.role === 'string' ? (body.role as Role) : null;
+      const parsedEmail = parseOptionalEmail(body.googleEmail);
 
       if (!LOGIN_NAME_RE.test(loginName)) {
         res.status(400).json({
@@ -971,6 +1669,10 @@ export function createUsersDevicesRouter(services: AppServices): Router {
         res.status(400).json({ error: 'role must be Viewer, Operator, or Administrator.' });
         return;
       }
+      if (!parsedEmail.ok) {
+        res.status(400).json({ error: parsedEmail.error });
+        return;
+      }
       const strength = validatePasswordStrength(password);
       if (!strength.valid) {
         res.status(400).json({ error: strength.reason ?? 'Weak password.' });
@@ -978,6 +1680,10 @@ export function createUsersDevicesRouter(services: AppServices): Router {
       }
       if (services.repos.users.findByLoginName(loginName)) {
         res.status(409).json({ error: `User "${loginName}" already exists.` });
+        return;
+      }
+      if (parsedEmail.value && services.repos.users.findByGoogleEmail(parsedEmail.value)) {
+        res.status(409).json({ error: 'Google email is already bound to another user.' });
         return;
       }
 
@@ -992,6 +1698,7 @@ export function createUsersDevicesRouter(services: AppServices): Router {
         loginName,
         passwordHash: hashPassword(password),
         role,
+        googleEmail: parsedEmail.value ?? null,
       });
 
       services.repos.audit.log({
@@ -1003,7 +1710,11 @@ export function createUsersDevicesRouter(services: AppServices): Router {
         targetType: 'user',
         targetId: created.id,
         outcome: 'success',
-        details: { loginName: created.loginName, role: created.role },
+        details: {
+          loginName: created.loginName,
+          role: created.role,
+          hasGoogleEmail: Boolean(created.googleEmail),
+        },
       });
 
       res.status(201).json({ user: created });
@@ -1027,7 +1738,26 @@ export function createUsersDevicesRouter(services: AppServices): Router {
         role?: unknown;
         isDisabled?: unknown;
         password?: unknown;
+        googleEmail?: unknown;
+        googleSub?: unknown;
+        clearGoogle?: unknown;
       };
+
+      const parsedEmail = parseOptionalEmail(body.googleEmail);
+      if (!parsedEmail.ok) {
+        res.status(400).json({ error: parsedEmail.error });
+        return;
+      }
+      const explicitSub =
+        body.googleSub === undefined
+          ? undefined
+          : typeof body.googleSub === 'string'
+            ? body.googleSub.trim() || null
+            : null;
+      if (body.googleSub !== undefined && body.googleSub !== null && typeof body.googleSub !== 'string') {
+        res.status(400).json({ error: 'googleSub must be a string or null.' });
+        return;
+      }
 
       if (body.role !== undefined && !VALID_ROLES.has(body.role as Role)) {
         res.status(400).json({ error: 'Invalid role.' });
@@ -1086,6 +1816,50 @@ export function createUsersDevicesRouter(services: AppServices): Router {
         stampShouldRotate = true;
       }
 
+      let googleChanged = false;
+      if (body.clearGoogle === true || parsedEmail.value === null) {
+        services.repos.users.setGoogleBinding(targetId, {
+          googleSub: null,
+          googleEmail: null,
+        });
+        googleChanged = true;
+        stampShouldRotate = true;
+      } else if (parsedEmail.value !== undefined || explicitSub !== undefined) {
+        if (parsedEmail.value) {
+          const conflict = services.repos.users.findByGoogleEmail(parsedEmail.value);
+          if (conflict && conflict.id !== targetId) {
+            res.status(409).json({ error: 'Google email is already bound to another user.' });
+            return;
+          }
+        }
+        if (explicitSub) {
+          const conflictSub = services.repos.users.findByGoogleSub(explicitSub);
+          if (conflictSub && conflictSub.id !== targetId) {
+            res.status(409).json({ error: 'Google subject ID is already bound to another user.' });
+            return;
+          }
+        }
+
+        const nextEmail = parsedEmail.value !== undefined ? parsedEmail.value : existing.googleEmail;
+        const emailChanged =
+          parsedEmail.value !== undefined && parsedEmail.value !== existing.googleEmail;
+        const nextSub =
+          explicitSub !== undefined
+            ? explicitSub
+            : emailChanged
+              ? null
+              : existing.googleSub;
+
+        services.repos.users.setGoogleBinding(targetId, {
+          googleSub: nextSub,
+          googleEmail: nextEmail,
+        });
+        googleChanged = true;
+        if (emailChanged || explicitSub !== undefined) {
+          stampShouldRotate = true;
+        }
+      }
+
       if (stampShouldRotate) {
         rotateUserSecurityStamp(
           services.repos,
@@ -1108,6 +1882,7 @@ export function createUsersDevicesRouter(services: AppServices): Router {
           role: updated.role,
           isDisabled: updated.isDisabled,
           passwordRotated: typeof body.password === 'string',
+          googleUpdated: googleChanged,
         },
       });
 

@@ -80,6 +80,7 @@ export interface UserAuthRecord extends UserProfile {
   passwordHash: string;
   totpLastStep: number;
   recoveryCodeHashes: string[];
+  googleSub: string | null;
   failedLoginCount: number;
   lockedUntil: string | null;
 }
@@ -218,23 +219,29 @@ export class UsersRepository {
     loginName: string;
     passwordHash: string;
     role: Role;
+    googleSub?: string | null;
+    googleEmail?: string | null;
     isDisabled?: boolean;
   }): UserProfile {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
     const loginName = input.loginName.trim();
+    const googleSub = input.googleSub?.trim() || null;
+    const googleEmail = input.googleEmail?.trim().toLowerCase() || null;
 
     this.db
       .prepare(
         `INSERT INTO users (
-          id, login_name, password_hash, role, is_disabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          id, login_name, password_hash, role, google_sub, google_email, is_disabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         loginName,
         input.passwordHash,
         input.role,
+        googleSub,
+        googleEmail,
         input.isDisabled ? 1 : 0,
         now,
         now,
@@ -244,12 +251,16 @@ export class UsersRepository {
   }
 
   private mapProfile(row: Row): UserProfile {
+    const googleSub = asNullableString(row.google_sub);
+    const googleEmail = asNullableString(row.google_email);
     return {
       id: String(row.id),
       loginName: String(row.login_name),
       role: String(row.role) as Role,
       totpEnabled: Number(row.totp_enabled) === 1,
       passkeyCount: Number(row.passkey_count ?? 0),
+      googleEmail,
+      hasGoogleLinked: Boolean(googleSub),
       createdAt: String(row.created_at),
       lastLoginAt: asNullableString(row.last_login_at),
       isDisabled: Number(row.is_disabled) === 1,
@@ -262,6 +273,7 @@ export class UsersRepository {
       passwordHash: String(row.password_hash),
       totpLastStep: Number(row.totp_last_step),
       recoveryCodeHashes: safeJsonParse<string[]>(row.recovery_codes_json, []),
+      googleSub: asNullableString(row.google_sub),
       failedLoginCount: Number(row.failed_login_count),
       lockedUntil: asNullableString(row.locked_until),
     };
@@ -291,11 +303,39 @@ export class UsersRepository {
     return row ? this.mapAuthRecord(row) : null;
   }
 
+  findByGoogleSub(googleSub: string): UserAuthRecord | null {
+    const sub = googleSub.trim();
+    if (!sub) return null;
+    const row = this.db
+      .prepare(
+        `SELECT u.*,
+                (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+         FROM users u
+         WHERE u.google_sub = ?`,
+      )
+      .get(sub) as Row | undefined;
+    return row ? this.mapAuthRecord(row) : null;
+  }
+
+  findByGoogleEmail(googleEmail: string): UserAuthRecord | null {
+    const email = googleEmail.trim().toLowerCase();
+    if (!email) return null;
+    const row = this.db
+      .prepare(
+        `SELECT u.*,
+                (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+         FROM users u
+         WHERE lower(u.google_email) = ?`,
+      )
+      .get(email) as Row | undefined;
+    return row ? this.mapAuthRecord(row) : null;
+  }
+
   getProfileById(id: string): UserProfile | null {
     const row = this.db
       .prepare(
-        `SELECT u.id, u.login_name, u.role, u.totp_enabled, u.created_at,
-                u.last_login_at, u.is_disabled,
+        `SELECT u.id, u.login_name, u.role, u.totp_enabled, u.google_sub, u.google_email,
+                u.created_at, u.last_login_at, u.is_disabled,
                 (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
          FROM users u
          WHERE u.id = ?`,
@@ -307,8 +347,8 @@ export class UsersRepository {
   listProfiles(): UserProfile[] {
     const rows = this.db
       .prepare(
-        `SELECT u.id, u.login_name, u.role, u.totp_enabled, u.created_at,
-                u.last_login_at, u.is_disabled,
+        `SELECT u.id, u.login_name, u.role, u.totp_enabled, u.google_sub, u.google_email,
+                u.created_at, u.last_login_at, u.is_disabled,
                 (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
          FROM users u
          ORDER BY u.created_at ASC`,
@@ -346,6 +386,71 @@ export class UsersRepository {
       .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
       .run(passwordHash, now, id);
     return Number(res.changes) > 0;
+  }
+
+  setGoogleBinding(
+    id: string,
+    binding: { googleSub?: string | null; googleEmail?: string | null },
+  ): UserProfile | null {
+    const now = new Date().toISOString();
+    const nextSub =
+      binding.googleSub === undefined
+        ? undefined
+        : binding.googleSub?.trim() || null;
+    const nextEmail =
+      binding.googleEmail === undefined
+        ? undefined
+        : binding.googleEmail?.trim().toLowerCase() || null;
+
+    if (nextSub === undefined && nextEmail === undefined) {
+      return this.getProfileById(id);
+    }
+
+    const existing = this.findById(id);
+    if (!existing) return null;
+
+    const finalSub = nextSub !== undefined ? nextSub : existing.googleSub;
+    const finalEmail =
+      nextEmail !== undefined ? nextEmail : (existing.googleEmail ?? null);
+
+    this.db
+      .prepare(
+        'UPDATE users SET google_sub = ?, google_email = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(finalSub, finalEmail, now, id);
+
+    return this.getProfileById(id);
+  }
+
+  pinGoogleSub(
+    id: string,
+    googleSub: string,
+    googleEmail?: string | null,
+  ): UserAuthRecord | null {
+    const sub = googleSub.trim();
+    if (!sub) return null;
+    const now = new Date().toISOString();
+    const normalizedEmail =
+      googleEmail !== undefined ? googleEmail?.trim().toLowerCase() || null : undefined;
+
+    if (normalizedEmail !== undefined) {
+      this.db
+        .prepare(
+          `UPDATE users
+           SET google_sub = ?, google_email = ?, updated_at = ?
+           WHERE id = ? AND (google_sub IS NULL OR google_sub = ?)`,
+        )
+        .run(sub, normalizedEmail, now, id, sub);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE users
+           SET google_sub = ?, updated_at = ?
+           WHERE id = ? AND (google_sub IS NULL OR google_sub = ?)`,
+        )
+        .run(sub, now, id, sub);
+    }
+    return this.findById(id);
   }
 
   setTotpSecret(id: string, secretBase32: string, enabled = false): void {

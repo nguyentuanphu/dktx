@@ -15,6 +15,11 @@ export interface ServerConfig {
   safetyLockDefaultSeconds: number;
   cookieSecure: boolean;
   vapidSubject: string;
+  googleClientId?: string;
+  googleClientSecret?: string;
+  googleAuthUrl: string;
+  googleTokenUrl: string;
+  googleTokenInfoUrl: string;
 }
 
 function parseIntegerEnv(
@@ -125,6 +130,29 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     readOptionalEnv(process.env.DKTX_VAPID_SUBJECT) ??
     'mailto:admin@localhost.invalid';
 
+  const googleClientId =
+    overrides.googleClientId ??
+    readOptionalEnv(process.env.DKTX_GOOGLE_CLIENT_ID);
+
+  const googleClientSecret =
+    overrides.googleClientSecret ??
+    readOptionalEnv(process.env.DKTX_GOOGLE_CLIENT_SECRET);
+
+  const googleAuthUrl =
+    overrides.googleAuthUrl ??
+    readOptionalEnv(process.env.DKTX_GOOGLE_AUTH_URL) ??
+    'https://accounts.google.com/o/oauth2/v2/auth';
+
+  const googleTokenUrl =
+    overrides.googleTokenUrl ??
+    readOptionalEnv(process.env.DKTX_GOOGLE_TOKEN_URL) ??
+    'https://oauth2.googleapis.com/token';
+
+  const googleTokenInfoUrl =
+    overrides.googleTokenInfoUrl ??
+    readOptionalEnv(process.env.DKTX_GOOGLE_TOKENINFO_URL) ??
+    'https://oauth2.googleapis.com/tokeninfo';
+
   return {
     host,
     port,
@@ -140,5 +168,10 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     safetyLockDefaultSeconds,
     cookieSecure,
     vapidSubject,
+    googleClientId,
+    googleClientSecret,
+    googleAuthUrl,
+    googleTokenUrl,
+    googleTokenInfoUrl,
   };
 }

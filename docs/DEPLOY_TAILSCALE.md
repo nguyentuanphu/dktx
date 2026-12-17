@@ -199,6 +199,18 @@ https://<dktx-host>.<your-tailnet>.ts.net {
    }
    ```
 
+### Optional Step 5b: Enable Google Sign-In Over Tailscale MagicDNS (`*.ts.net`)
+
+Google OAuth **rejects** raw Tailscale IP addresses (`100.64.x.y`), so HTTPS via MagicDNS (`https://<dktx-host>.<your-tailnet>.ts.net`) is required:
+
+1. In Google Cloud Console -> **APIs & Services -> Credentials**, create an **OAuth 2.0 Client ID** (`Web application`).
+2. Add your exact Authorized Redirect URI shown in `dktx` **Audit & Security -> Google Sign-In Settings**:
+   ```text
+   https://<dktx-host>.<your-tailnet>.ts.net/api/auth/google/callback
+   ```
+3. In `dktx` (`Audit & Security -> Google Sign-In Settings`), enter your Client ID and encrypted Client Secret via `SafeSecretInput`, enable Google Sign-In, and bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login).
+4. Set `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net` in `/etc/dktx/dktx.env` so `dktx` constructs the exact Tailscale redirect URI for Google OAuth, Passkeys, and Web Push.
+
 ---
 
 ## Step 6: Enroll 2FA & Add Oracle Cloud Accounts via `SafeSecretInput`

@@ -228,9 +228,24 @@ export interface UserProfile {
   role: Role;
   totpEnabled: boolean;
   passkeyCount: number;
+  googleEmail?: string | null;
+  hasGoogleLinked?: boolean;
   createdAt: string;
   lastLoginAt: string | null;
   isDisabled: boolean;
+}
+
+export interface GoogleAuthConfigSummary {
+  enabled: boolean;
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+}
+
+export interface GoogleAuthConfigUpdateInput {
+  enabled: boolean;
+  clientId: string;
+  clientSecret?: string;
 }
 
 export interface SessionInfo {

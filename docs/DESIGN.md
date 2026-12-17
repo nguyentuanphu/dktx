@@ -167,6 +167,24 @@ Because design documentation is written without connecting to your private produ
 4. **Shared Contract Package (`packages/shared`)**
    - Pure TypeScript DTOs (`types.ts`), RBAC & step-up rules (`roles.ts`), and private-mesh validators (`tailscale.ts`) shared identically between `apps/server` and `apps/web`.
 
+### 3.1a What Is the `dktx` Control Plane Server (`apps/server`) and Where Does It Run?
+
+In plain terms, the **Control Plane Server** (`apps/server`) is the small always-on backend brain of `dktx` (a Node.js HTTP/WebSocket service + embedded SQLite database). Without an always-on backend, a browser PWA alone cannot hold encrypted OCI API keys, poll OCI usage/metrics every minute, trigger 120-second commit-confirmed auto-rollbacks, or send phone Web Push notifications when your VPS goes down.
+
+Because `dktx` runs purely on your **private network (Tailscale / WireGuard)** with zero public management ports, you have three clean hosting choices:
+1. **Recommended (zero extra VM, resilient if the Windows VPS restarts):** Run `apps/server` on your existing **Linux Oracle VPS** behind Caddy/Nginx listening only on your Tailscale IP (`127.0.0.1:3001` proxied to `https://<linux-node>.<tailnet>.ts.net`).
+2. **Independent dedicated monitor node:** Run `apps/server` on a separate small `VM.Standard.E2.1.Micro` Always Free Linux VM, so `dktx` stays online even while restarting either game VPS.
+3. **Always-on home mini-PC / workstation on Tailscale:** Keeps OCI keys completely off Oracle VMs, at the cost of alerts pausing if your home internet or PC is turned off.
+
+### 3.1b Unified Fleet Manager & Google Sign-In Integration (Owner Decision `17 Dec 2026`)
+
+- **`dktx` IS the single unified Fleet Manager web app:** One private-mesh portal for multi-account Oracle VPS inventory/monitoring/power/SSH/RDP **and** linked HNMO management cards (`Open Admin Panel`, `Backups`, `Players`, `Update`, `Emergency Lock`).
+- **Google Sign-In with Fail-Closed Pinned `sub` Allowlist (`docs/hnmo-integration.md` compliant):** Both `dktx` and HNMO `1.0.8` AdminPanel support Google Sign-In over Tailscale MagicDNS `https://<node>.<tailnet>.ts.net/api/auth/google/callback`:
+  - `dktx` verifies Google ID tokens via OAuth 2.0 Authorization Code + PKCE (`/api/auth/google/start` & `/callback`) or ID token verification (`/api/auth/google/token`).
+  - **Fail-closed allowlist:** Unknown Google accounts are rejected with `403` (zero auto-provisioning). Administrators explicitly pre-bind a `googleEmail` on allowlisted `dktx` users, and `dktx` pins Google's immutable `sub` claim on first verified sign-in.
+  - **Defense in depth:** When a user has TOTP enabled (`totpEnabled`), Google login completes **only** after entering a valid 6-digit TOTP (or recovery code) at `/api/auth/google/mfa`, while keeping break-glass local password + TOTP/Passkey login active.
+  - **HNMO keeps its own AdminPanel session:** Opening HNMO from `dktx` sends the owner over Tailscale to the HNMO host's independent AdminPanel (which also signs in via Google against HNMO's pinned host allowlist), while `dktx`'s background card polls HNMO via a revocable per-device credential.
+
 ### 3.2 HNMO Concepts Reused (100% Independent Codebase)
 
 `dktx` deliberately builds on proven security and operational patterns originally developed in HNMO, **while maintaining zero repository, build, or runtime dependency on HNMO**:
@@ -275,15 +293,17 @@ Every push and pull request runs automated checks before merge:
 
 ---
 
-## 6. Open Questions Only the Owner Can Answer
+## 6. Recorded Owner Decisions (`17 Dec 2026`) & Remaining Open Questions
 
-Before moving from `sandbox_mock` testing to live Phase 1 / Phase 2 production operation, only you can confirm:
+### Recorded Decisions (`17 Dec 2026`)
+- **Unified Fleet Manager + Google Sign-In (`A1`):** Confirmed — `dktx` IS the single Fleet Manager web app; both `dktx` and HNMO `1.0.8` AdminPanel enable Google Sign-In (fail-closed pinned Google `sub` allowlist + TOTP/Passkey step-up), while HNMO keeps its own independent login session over Tailscale.
+- **Private Mesh & HTTPS (`A2`):** Confirmed — Tailscale MagicDNS (`*.ts.net` + `tailscale cert` / Caddy TLS) so Google OAuth, WebAuthn Passkeys, and Web Push work without opening internet management ports.
+- **Account Quota Defaults (`A4`):** Unconfirmed live — initialize safely with `sandbox_mock` / Phase 1 Read-Only and configurable A1 caps (`1,500`/`9,000` vs `3,000`/`18,000`) verified post-connection inside the app.
+- **Rollout Mode (`A5`):** Operator controls (`privilegeMode: 'operator'`) will be loaded once ready **with** mandatory Step-Up 2FA + typed instance name confirmation (still blocked behind explicit written owner approval per live VM step; always test `sandbox_mock` + disposable VM first).
+- **Telemetry & Mesh Prerequisites (`A6`):** Oracle Cloud Agent monitoring plugin + Tailscale are installed or enableable on both Linux and Windows VPSs.
 
-1. **Real Oracle Account Tiers & A1 Quotas:** Are both of your Oracle accounts still on Always Free / Free Trial, or is either upgraded to Pay-As-You-Go (PAYG)? Does either account have the legacy **3,000 OCPU-hr / 18,000 GB-hr** A1 limit instead of **1,500 OCPU-hr / 9,000 GB-hr**?
-2. **Windows Server Billing Status:** If one of your VMs runs Windows Server, is that tenancy on PAYG (paying hourly Windows license fees) or BYOL, and should `dktx` display `windowsLicenseNotice` warnings continuously or acknowledge/suppress them per instance?
-3. **Oracle Cloud Agent Availability:** Is the Oracle Cloud Agent (`Compute Instance Monitoring` plugin) running and visible in OCI Console Metrics on both VMs?
-4. **Compartments & Subscribed Regions:** Which OCI regions and compartment names contain your VMs, and should Phase 2 `use instances` permissions target a single child compartment or multiple compartments?
-5. **Where the Control Plane Will Live:** Do you want to host `apps/server` on one of your existing Oracle VMs, on a dedicated `VM.Standard.E2.1.Micro` management node, or on an always-on home PC/server joined to your tailnet?
-6. **Private Mesh & HTTPS Preference:** Are all your nodes already in one Tailscale tailnet (allowing native `*.ts.net` HTTPS via `tailscale cert`), or do you prefer self-hosted WireGuard with a custom private domain?
-7. **HNMO Bridge Integration Scope:** Which VM runs HNMO Bridge `/api/control/*`, and do you want Phase 2 linked initially in read-only monitoring mode before enabling remote restart/backup triggers?
-8. **Alert Thresholds & Backup Slot Budget:** Do the defaults in `DEFAULT_ALERT_RULES` (90% CPU, 88% RAM, 85% disk, $5/day cost, 80% free-tier quota, 14-day cert expiry) fit your workload, and how many of your 5 free backup slots should be reserved for automated vs manual pre-maintenance snapshots?
+### Remaining Open Questions Only the Owner Can Confirm
+
+1. **Where to Host `dktx` Control Plane (`apps/server`):** Among Option 1 (existing Linux Oracle VPS), Option 2 (dedicated `VM.Standard.E2.1.Micro`), or Option 3 (home PC on Tailscale), which node should host `apps/server`?
+2. **Real Live Tenancy Checks (post-connection):** Confirm exact A1 quota (`1500`/`9000` vs `3000`/`18000`), Windows license tier (PAYG vs BYOL), actual compartment hierarchy, and current boot-volume/backup usage in the app.
+3. **Alert Thresholds & Backup Slot Budget:** Confirm whether `DEFAULT_ALERT_RULES` (90% CPU, 88% RAM, 85% disk, $5/day cost, 80% free-tier quota, 14-day cert expiry) fit your workload and how many of the 5 free backup slots to reserve for automated vs manual snapshots.

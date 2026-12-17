@@ -3,6 +3,7 @@ import { browserSupportsWebAuthn, startRegistration } from '@simplewebauthn/brow
 import {
   canPerform,
   type AuditLogEntry,
+  type GoogleAuthConfigSummary,
   type PairedHelperDevice,
   type Role,
   type SessionInfo,
@@ -54,6 +55,27 @@ type PendingSecurityDialog =
       loginName: string;
       role?: Role;
       isDisabled?: boolean;
+      googleEmail?: string | null;
+      clearGoogle?: boolean;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'update_google_config';
+      enabled: boolean;
+      clientId: string;
+      clientSecret?: string;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'create_user_google';
+      loginName: string;
+      password: string;
+      role: Role;
+      googleEmail?: string;
       title: string;
       description: string;
       confirmLabel: string;
@@ -130,11 +152,18 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
     pairingCode?: string;
   } | null>(null);
 
-  // Admin: User management
+  // Admin: User management & Google OAuth settings
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [newUserName, setNewUserName] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState<Role>('Operator');
+  const [newUserGoogleEmail, setNewUserGoogleEmail] = useState('');
+  const [editingGoogleUserId, setEditingGoogleUserId] = useState<string | null>(null);
+  const [editingGoogleEmail, setEditingGoogleEmail] = useState('');
+  const [googleConfig, setGoogleConfig] = useState<GoogleAuthConfigSummary | null>(null);
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+  const [googleClientId, setGoogleClientId] = useState('');
+  const [googleClientSecret, setGoogleClientSecret] = useState('');
 
   // Admin: Audit log & hash chain
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
@@ -175,12 +204,18 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
   const loadAdminResources = useCallback(async () => {
     if (!isAdmin && !canDevices) return;
     try {
-      const [uList, dList] = await Promise.all([
+      const [uList, dList, gCfg] = await Promise.all([
         isAdmin ? api.listUsers() : Promise.resolve([] as UserProfile[]),
         canDevices ? api.listDevices() : Promise.resolve([] as PairedHelperDevice[]),
+        isAdmin ? api.getGoogleAuthConfig() : Promise.resolve(null),
       ]);
       setUsersList(uList);
       setDevices(dList);
+      if (gCfg) {
+        setGoogleConfig(gCfg);
+        setGoogleEnabled(gCfg.enabled);
+        setGoogleClientId(gCfg.clientId);
+      }
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -361,28 +396,51 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
         setPasskeys(refreshed);
         onUserUpdated?.({ ...user, passkeyCount: refreshed.length });
         setBanner({ kind: 'info', text: `Deleted passkey "${pendingDialog.passkey.label}".` });
-      } else if (pendingDialog.kind === 'create_user') {
+      } else if (pendingDialog.kind === 'create_user' || pendingDialog.kind === 'create_user_google') {
         const created = await api.createUser({
           loginName: pendingDialog.loginName,
           password: pendingDialog.password,
           role: pendingDialog.role,
+          googleEmail: pendingDialog.kind === 'create_user_google' ? pendingDialog.googleEmail : undefined,
           stepUp: proof,
         });
         setUsersList((prev) => [...prev, created]);
         setNewUserName('');
         setNewUserPassword('');
+        setNewUserGoogleEmail('');
         setBanner({ kind: 'success', text: `Created user "${created.loginName}" (${created.role}).` });
       } else if (pendingDialog.kind === 'update_user') {
         const updated = await api.updateUser(pendingDialog.userId, {
           role: pendingDialog.role,
           isDisabled: pendingDialog.isDisabled,
+          googleEmail: pendingDialog.googleEmail,
+          clearGoogle: pendingDialog.clearGoogle,
           stepUp: proof,
         });
         setUsersList((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+        setEditingGoogleUserId(null);
+        setEditingGoogleEmail('');
         if (updated.id === user.id) {
           onUserUpdated?.(updated);
         }
         setBanner({ kind: 'success', text: `Updated user "${updated.loginName}".` });
+      } else if (pendingDialog.kind === 'update_google_config') {
+        const saved = await api.updateGoogleAuthConfig({
+          enabled: pendingDialog.enabled,
+          clientId: pendingDialog.clientId,
+          ...(pendingDialog.clientSecret ? { clientSecret: pendingDialog.clientSecret } : {}),
+          stepUp: proof,
+        });
+        setGoogleConfig(saved);
+        setGoogleEnabled(saved.enabled);
+        setGoogleClientId(saved.clientId);
+        setGoogleClientSecret('');
+        setBanner({
+          kind: 'success',
+          text: saved.enabled
+            ? 'Google Sign-In enabled and configuration saved.'
+            : 'Google Sign-In settings saved (currently disabled).',
+        });
       } else if (pendingDialog.kind === 'pair_device') {
         const res = await api.pairDevice({
           deviceName: pendingDialog.deviceName,
@@ -747,6 +805,105 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
         )}
       </section>
 
+      {/* Google Sign-In OAuth Configuration (Admin) */}
+      {isAdmin && (
+        <section className="dktx-card" aria-label="Google Sign-In Settings">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">Google Sign-In (OIDC + Pinned Sub Allowlist)</h2>
+              <div className="dktx-hint">
+                Optional SSO layered with strict allowlist matching and Step-Up TOTP/Passkey. Unknown Google accounts are rejected.
+              </div>
+            </div>
+            <span className={googleConfig?.enabled ? 'dktx-badge dktx-badge-ok' : 'dktx-badge'}>
+              {googleConfig?.enabled ? 'Enabled' : 'Disabled'}
+            </span>
+          </div>
+
+          {googleConfig && (
+            <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 12, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+              <div>
+                <strong>Authorized Redirect URI (Google Cloud Console):</strong>
+              </div>
+              <code className="dktx-code" style={{ wordBreak: 'break-all' }}>
+                {googleConfig.redirectUri}
+              </code>
+              <div className="dktx-hint">
+                Requires HTTPS on Tailscale MagicDNS (<code>https://&lt;node&gt;.&lt;tailnet&gt;.ts.net</code> via <code>tailscale cert</code>) or <code>https://localhost</code>.
+              </div>
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (googleEnabled && !googleClientId.trim()) {
+                setBanner({ kind: 'error', text: 'Google OAuth Client ID is required when enabling Google Sign-In.' });
+                return;
+              }
+              setStepUpError(null);
+              setPendingDialog({
+                kind: 'update_google_config',
+                enabled: googleEnabled,
+                clientId: googleClientId.trim(),
+                clientSecret: googleClientSecret.trim() || undefined,
+                title: 'Update Google Sign-In Settings',
+                description: googleEnabled
+                  ? 'Enable Google Sign-In using allowlisted user accounts + Step-Up 2FA.'
+                  : 'Save disabled Google Sign-In configuration.',
+                confirmLabel: 'Save Google Settings',
+              });
+            }}
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: 12,
+              alignItems: 'end',
+            }}
+          >
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 8 }}>
+              <input
+                type="checkbox"
+                checked={googleEnabled}
+                onChange={(e) => setGoogleEnabled(e.target.checked)}
+              />
+              <span>Enable Google Sign-In</span>
+            </label>
+
+            <div className="dktx-field">
+              <label htmlFor="google-client-id" className="dktx-label">
+                Google OAuth Client ID
+              </label>
+              <input
+                id="google-client-id"
+                type="text"
+                className="dktx-input"
+                placeholder="1234567890-abc.apps.googleusercontent.com"
+                value={googleClientId}
+                onChange={(e) => setGoogleClientId(e.target.value)}
+              />
+            </div>
+
+            <SafeSecretInput
+              id="google-client-secret"
+              label={
+                googleConfig?.hasClientSecret
+                  ? 'Google Client Secret (stored encrypted — leave blank to keep)'
+                  : 'Google Client Secret'
+              }
+              value={googleClientSecret}
+              onChange={setGoogleClientSecret}
+              placeholder={googleConfig?.hasClientSecret ? '•••••••• (unchanged)' : 'GOCSPX-...'}
+              securityHint="Encrypted with AES-256-GCM at rest"
+            />
+
+            <button type="submit" className="dktx-btn dktx-btn-primary">
+              Save Google Settings (2FA)
+            </button>
+          </form>
+        </section>
+      )}
+
       {/* Paired Windows Helper Devices (Admin) */}
       {canDevices && (
         <section className="dktx-card" aria-label="Paired Windows Helper Devices">
@@ -946,10 +1103,11 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
               }
               setStepUpError(null);
               setPendingDialog({
-                kind: 'create_user',
+                kind: 'create_user_google',
                 loginName: cleanLogin,
                 password: newUserPassword,
                 role: newUserRole,
+                googleEmail: newUserGoogleEmail.trim() || undefined,
                 title: `Create User "${cleanLogin}"`,
                 description: `Create new ${newUserRole} account "${cleanLogin}".`,
                 confirmLabel: 'Create User',
@@ -1002,6 +1160,20 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
               </select>
             </div>
 
+            <div className="dktx-field">
+              <label htmlFor="new-user-google" className="dktx-label">
+                Google Email (optional allowlist)
+              </label>
+              <input
+                id="new-user-google"
+                type="email"
+                className="dktx-input"
+                placeholder="owner@example.com"
+                value={newUserGoogleEmail}
+                onChange={(e) => setNewUserGoogleEmail(e.target.value)}
+              />
+            </div>
+
             <button type="submit" className="dktx-btn dktx-btn-primary">
               + Create User (2FA)
             </button>
@@ -1014,6 +1186,7 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
                   <th>User</th>
                   <th>Role</th>
                   <th>2FA</th>
+                  <th>Google Allowlist</th>
                   <th>Status</th>
                   <th>Last Login</th>
                   <th>Actions</th>
@@ -1060,6 +1233,96 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
                       <span className={u.totpEnabled || u.passkeyCount > 0 ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-warn'}>
                         {u.totpEnabled ? 'TOTP' : 'No TOTP'} · {u.passkeyCount} passkey(s)
                       </span>
+                    </td>
+                    <td>
+                      {editingGoogleUserId === u.id ? (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <input
+                            type="email"
+                            className="dktx-input"
+                            style={{ width: 190, padding: '4px 8px' }}
+                            placeholder="user@example.com"
+                            value={editingGoogleEmail}
+                            onChange={(e) => setEditingGoogleEmail(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                            onClick={() => {
+                              setStepUpError(null);
+                              setPendingDialog({
+                                kind: 'update_user',
+                                userId: u.id,
+                                loginName: u.loginName,
+                                googleEmail: editingGoogleEmail.trim() || null,
+                                title: `Bind Google Email for "${u.loginName}"`,
+                                description: editingGoogleEmail.trim()
+                                  ? `Allowlist Google account "${editingGoogleEmail.trim()}" (pins Google subject on first login).`
+                                  : `Unlink Google Sign-In from "${u.loginName}".`,
+                                confirmLabel: 'Update Google Binding',
+                              });
+                            }}
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                            onClick={() => {
+                              setEditingGoogleUserId(null);
+                              setEditingGoogleEmail('');
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          {u.googleEmail ? (
+                            <span
+                              className={
+                                u.hasGoogleLinked
+                                  ? 'dktx-badge dktx-badge-ok'
+                                  : 'dktx-badge dktx-badge-info'
+                              }
+                            >
+                              {u.hasGoogleLinked ? 'Pinned' : 'Pre-bound'}: {u.googleEmail}
+                            </span>
+                          ) : (
+                            <span className="dktx-hint">Not linked</span>
+                          )}
+                          <button
+                            type="button"
+                            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                            onClick={() => {
+                              setEditingGoogleUserId(u.id);
+                              setEditingGoogleEmail(u.googleEmail ?? '');
+                            }}
+                          >
+                            {u.googleEmail ? 'Edit' : 'Bind'}
+                          </button>
+                          {(u.googleEmail || u.hasGoogleLinked) && (
+                            <button
+                              type="button"
+                              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                              onClick={() => {
+                                setStepUpError(null);
+                                setPendingDialog({
+                                  kind: 'update_user',
+                                  userId: u.id,
+                                  loginName: u.loginName,
+                                  clearGoogle: true,
+                                  title: `Unlink Google Sign-In for "${u.loginName}"`,
+                                  description: `Remove Google allowlist binding and rotate active sessions for "${u.loginName}".`,
+                                  confirmLabel: 'Unlink Google',
+                                });
+                              }}
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <span className={u.isDisabled ? 'dktx-badge dktx-badge-danger' : 'dktx-badge dktx-badge-ok'}>

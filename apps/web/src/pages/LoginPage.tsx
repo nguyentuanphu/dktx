@@ -1,7 +1,21 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
-import type { UserProfile } from '@dktx/shared';
+import type { GoogleAuthConfigSummary, UserProfile } from '@dktx/shared';
 import { ApiError, api, type TotpSetupResponse } from '../api/client';
+
+const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
+  oauth_denied: 'Google Sign-In was cancelled or denied.',
+  not_configured: 'Google Sign-In is not enabled or missing Client ID.',
+  invalid_state: 'Google Sign-In state validation failed. Please retry.',
+  state_expired: 'Google Sign-In session expired. Please try again.',
+  token_invalid: 'Could not verify the Google ID token.',
+  not_allowlisted:
+    'Your Google account is not on the dktx allowlist. Ask an Administrator to bind your Google email.',
+  sub_mismatch:
+    'Google account ID mismatch detected against the pinned allowlist entry.',
+  account_locked: 'Account is temporarily locked due to repeated failed attempts.',
+  user_disabled: 'Your dktx user account is disabled.',
+};
 
 export interface LoginPageProps {
   bootstrapRequired?: boolean;
@@ -37,7 +51,46 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
   const [bootstrapTotp, setBootstrapTotp] = useState<TotpSetupResponse | null>(null);
   const [bootstrapVerifyCode, setBootstrapVerifyCode] = useState('');
 
+  const [googleConfig, setGoogleConfig] = useState<GoogleAuthConfigSummary | null>(null);
+  const [googleMfaPending, setGoogleMfaPending] = useState(false);
+  const [googleMfaTotp, setGoogleMfaTotp] = useState('');
+
   const passkeySupported = browserSupportsWebAuthn();
+
+  useEffect(() => {
+    if (bootstrapRequired) return;
+    let active = true;
+
+    if (typeof window !== 'undefined' && window.location.search) {
+      const qs = new URLSearchParams(window.location.search);
+      const errCode = qs.get('google_error');
+      const mfaFlag = qs.get('google_mfa');
+      if (errCode) {
+        setError(
+          GOOGLE_ERROR_MESSAGES[errCode] ??
+            'Google Sign-In failed. Please use your password + 2FA or retry.',
+        );
+      } else if (mfaFlag === 'required') {
+        setGoogleMfaPending(true);
+      }
+      if (errCode || mfaFlag) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    }
+
+    void api
+      .getGoogleAuthConfig()
+      .then((cfg) => {
+        if (active) setGoogleConfig(cfg);
+      })
+      .catch(() => {
+        // Non-fatal: login form works normally without Google config
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [bootstrapRequired]);
 
   const handleBootstrap = async (event: FormEvent) => {
     event.preventDefault();
@@ -166,6 +219,29 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
       onAuthenticated(user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Passkey authentication cancelled or failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGoogleMfaSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const clean = googleMfaTotp.replace(/\D/g, '').slice(0, 6);
+    if (clean.length !== 6) {
+      setError('Enter the 6-digit TOTP code to finish Google Sign-In.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const user = await api.completeGoogleMfa({
+        totpCode: clean,
+        deviceLabel: deviceLabel.trim() || defaultDeviceLabel(),
+      });
+      setGoogleMfaPending(false);
+      onAuthenticated(user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid TOTP verification code.');
     } finally {
       setBusy(false);
     }
@@ -335,6 +411,47 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
               {busy ? 'Creating Administrator…' : 'Initialize Control Plane'}
             </button>
           </form>
+        ) : googleMfaPending ? (
+          <form onSubmit={(e) => void handleGoogleMfaSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 0 }}>
+              Google identity verified against allowlist. Enter your 6-digit TOTP code to complete login.
+            </div>
+            <div className="dktx-field">
+              <label htmlFor="google-mfa-totp" className="dktx-label">
+                6-digit TOTP code
+              </label>
+              <input
+                id="google-mfa-totp"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                autoComplete="one-time-code"
+                className="dktx-input dktx-totp-input"
+                placeholder="000000"
+                value={googleMfaTotp}
+                onChange={(e) => setGoogleMfaTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                disabled={busy}
+                autoFocus
+                required
+              />
+            </div>
+            <button type="submit" className="dktx-btn dktx-btn-primary" disabled={busy}>
+              {busy ? 'Verifying…' : 'Verify & Complete Google Sign-In'}
+            </button>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-ghost"
+              disabled={busy}
+              onClick={() => {
+                setGoogleMfaPending(false);
+                setGoogleMfaTotp('');
+                setError(null);
+              }}
+            >
+              Use Password / Passkey instead
+            </button>
+          </form>
         ) : (
           <>
             <form onSubmit={(e) => void handlePasswordLogin(e)} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
@@ -407,6 +524,23 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                 {busy ? 'Signing in…' : 'Sign in'}
               </button>
             </form>
+
+            {googleConfig?.enabled && (
+              <>
+                <div className="dktx-divider">or</div>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary"
+                  disabled={busy}
+                  onClick={() => {
+                    window.location.assign('/api/auth/google/start');
+                  }}
+                >
+                  <span aria-hidden="true">G</span>
+                  <span>Continue with Google (Allowlisted)</span>
+                </button>
+              </>
+            )}
 
             {passkeySupported && (
               <>

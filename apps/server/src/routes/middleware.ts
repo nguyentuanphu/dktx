@@ -65,6 +65,8 @@ export function toUserProfile(user: UserAuthRecord): UserProfile {
     role: user.role,
     totpEnabled: user.totpEnabled,
     passkeyCount: user.passkeyCount,
+    googleEmail: user.googleEmail ?? null,
+    hasGoogleLinked: Boolean(user.googleSub ?? user.hasGoogleLinked),
     createdAt: user.createdAt,
     lastLoginAt: user.lastLoginAt,
     isDisabled: user.isDisabled,
@@ -157,7 +159,7 @@ export function setSessionCookie(
   if (isHttpsRequest(req, config)) {
     parts.push('Secure');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function clearSessionCookie(
@@ -175,7 +177,39 @@ export function clearSessionCookie(
   if (isHttpsRequest(req, config)) {
     parts.push('Secure');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+export function setTransientCookie(
+  req: Request,
+  res: Response,
+  config: ServerConfig,
+  name: string,
+  value: string,
+  maxAgeSeconds: number,
+  path = '/',
+): void {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    `Path=${path}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+  ];
+  if (isHttpsRequest(req, config)) {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+export function clearTransientCookie(
+  req: Request,
+  res: Response,
+  config: ServerConfig,
+  name: string,
+  path = '/',
+): void {
+  setTransientCookie(req, res, config, name, '', 0, path);
 }
 
 function userStampKey(userId: string): string {

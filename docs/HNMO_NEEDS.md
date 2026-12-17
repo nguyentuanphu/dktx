@@ -29,3 +29,8 @@ Today (`1.0.7`), HNMO's Bridge (`/api/control/*`) only trusts loopback requests 
      - `GET/POST /api/control/v2/update` (check/apply host updates with changelog/notes).
      - `GET /api/control/v2/backups/{fileName}` (HTTP `Range` streaming download) and `POST /api/control/v2/restore` (requiring second-factor / typed confirmation parity).
    - Publish a shared JSON schema / fixture contract test checked in both `HNMO` CI and `dktx` CI so API shape drift is caught automatically.
+
+5. **Google Sign-In Integration Alignment in HNMO 1.0.8 AdminPanel**
+   - Since host administrators register via Google Sign-In in HNMO AdminPanel and `dktx` acts as the unified Fleet Manager web app over Tailscale:
+   - Keep HNMO AdminPanel's independent session & pinned Google `sub` allowlist (requiring TOTP / Passkey step-up for destructive AdminPanel actions).
+   - Support Tailscale MagicDNS HTTPS callback URIs (`https://<hnmo-host>.<tailnet>.ts.net/...`) alongside loopback/public origins so Google OAuth works cleanly with zero open admin ports when `dktx` opens the `Open Admin Panel` link.

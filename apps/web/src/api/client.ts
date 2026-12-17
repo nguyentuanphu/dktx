@@ -12,6 +12,8 @@ import {
   type AlertRuleConfig,
   type AuditLogEntry,
   type DashboardSummary,
+  type GoogleAuthConfigSummary,
+  type GoogleAuthConfigUpdateInput,
   type HelperKeyMetadata,
   type HelperRdpLaunchRequest,
   type HelperSshConnectRequest,
@@ -99,6 +101,7 @@ export interface LoginResponse {
   user: UserProfile | null;
   requiresTwoFactor?: boolean;
   methods?: Array<'totp' | 'passkey'>;
+  pendingToken?: string;
 }
 
 export interface PasskeySummary {
@@ -395,6 +398,67 @@ export function createApiClient(options: ApiClientOptions = {}) {
       await request('/api/auth/logout', { method: 'POST' });
     },
 
+    async getGoogleAuthConfig(): Promise<GoogleAuthConfigSummary> {
+      const { data } = await request<GoogleAuthConfigSummary>('/api/auth/google/config');
+      return data;
+    },
+
+    async updateGoogleAuthConfig(
+      input: GoogleAuthConfigUpdateInput & { stepUp: StepUpProof },
+    ): Promise<GoogleAuthConfigSummary> {
+      const { data } = await request<GoogleAuthConfigSummary>('/api/auth/google/config', {
+        method: 'PUT',
+        body: input,
+      });
+      return data;
+    },
+
+    async completeGoogleMfa(input: {
+      totpCode?: string;
+      recoveryCode?: string;
+      pendingToken?: string;
+      deviceLabel?: string;
+    }): Promise<UserProfile> {
+      const { data } = await request<unknown>('/api/auth/google/mfa', {
+        method: 'POST',
+        body: input,
+      });
+      const rec = asRecord(data);
+      return isUserProfileLike(rec?.user) ? rec.user : (data as UserProfile);
+    },
+
+    async loginWithGoogleToken(input: {
+      idToken: string;
+      totpCode?: string;
+      recoveryCode?: string;
+      deviceLabel?: string;
+    }): Promise<LoginResponse> {
+      const { data } = await request<unknown>('/api/auth/google/token', {
+        method: 'POST',
+        body: input,
+      });
+      const rec = asRecord(data);
+      const user = isUserProfileLike(rec?.user) ? rec.user : null;
+      return {
+        authenticated: Boolean(rec?.authenticated ?? user !== null),
+        user,
+        requiresTwoFactor: Boolean(rec?.requiresTwoFactor),
+        methods: Array.isArray(rec?.methods)
+          ? (rec.methods as Array<'totp' | 'passkey'>)
+          : undefined,
+        pendingToken: typeof rec?.pendingToken === 'string' ? rec.pendingToken : undefined,
+      };
+    },
+
+    async unlinkOwnGoogle(stepUp: StepUpProof): Promise<UserProfile> {
+      const { data } = await request<unknown>('/api/auth/google/link', {
+        method: 'DELETE',
+        body: { stepUp },
+      });
+      const rec = asRecord(data);
+      return isUserProfileLike(rec?.user) ? rec.user : (data as UserProfile);
+    },
+
     async getWebAuthnLoginOptions(loginName?: string): Promise<PublicKeyCredentialRequestOptionsJSON> {
       const { data } = await request<unknown>('/api/auth/webauthn/login/options', {
         method: 'POST',
@@ -511,6 +575,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
       loginName: string;
       password: string;
       role: Role;
+      googleEmail?: string;
       stepUp: StepUpProof;
     }): Promise<UserProfile> {
       const { data } = await request<unknown>('/api/users', {
@@ -527,6 +592,9 @@ export function createApiClient(options: ApiClientOptions = {}) {
         role?: Role;
         isDisabled?: boolean;
         password?: string;
+        googleEmail?: string | null;
+        googleSub?: string | null;
+        clearGoogle?: boolean;
         stepUp: StepUpProof;
       },
     ): Promise<UserProfile> {

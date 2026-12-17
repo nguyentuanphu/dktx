@@ -38,6 +38,8 @@ export function initSchema(db: DatabaseSync): void {
       totp_secret_enc TEXT,
       totp_last_step INTEGER NOT NULL DEFAULT -1,
       recovery_codes_json TEXT NOT NULL DEFAULT '[]',
+      google_sub TEXT,
+      google_email TEXT,
       failed_login_count INTEGER NOT NULL DEFAULT 0,
       locked_until TEXT,
       is_disabled INTEGER NOT NULL DEFAULT 0,
@@ -306,6 +308,24 @@ export function initSchema(db: DatabaseSync): void {
       is_encrypted INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     );
+  `);
+
+  const userCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  if (!userCols.has('google_sub')) {
+    db.exec('ALTER TABLE users ADD COLUMN google_sub TEXT;');
+  }
+  if (!userCols.has('google_email')) {
+    db.exec('ALTER TABLE users ADD COLUMN google_email TEXT;');
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub
+      ON users(google_sub) WHERE google_sub IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_email
+      ON users(lower(google_email)) WHERE google_email IS NOT NULL;
   `);
 }
 
