@@ -98,28 +98,49 @@ If you prefer self-hosted WireGuard instead of Tailscale:
 
 ## Step 4: Configure & Run the `dktx` Control Plane (`apps/server`)
 
-On the chosen host running the single `dktx` control plane (**existing Linux Oracle VPS** with Node.js `>=24.0.0` — zero 3rd VPS required, and nothing extra needed on the Windows VPS):
+`apps/server` is cross-platform Node 24 TypeScript and runs natively on **either a Linux VPS or a Windows Server VPS** (with `apps/web/dist` served statically over private Tailscale HTTPS, and zero extra agents needed on the managed VPSs). By owner decision (`17 Dec 2026`), deploy **one** instance on your existing **Linux Oracle VPS** (or use the Windows Server VPS instructions below if ever moved).
 
-1. Build production artifacts:
+1. Build production artifacts with **Node.js `>=24.0.0`** (keep devDependencies installed during build, then optionally prune):
    ```bash
-   npm ci --omit=dev
+   npm ci
    npm run build
    ```
-   *(Or build on a workstation / CI and deploy built `dist/` outputs alongside `node_modules`.)*
-2. Create a dedicated runtime data directory outside the git repository with strict permissions:
+
+### Linux VPS Setup (`systemd` + `/var/lib/dktx`)
+
+1. Create a dedicated runtime data directory outside the git repository with strict permissions:
    ```bash
    sudo mkdir -p /var/lib/dktx
    sudo chmod 700 /var/lib/dktx
    ```
-3. Store runtime environment settings outside git (for example `/etc/dktx/dktx.env` with `chmod 600`), keeping `HOST=127.0.0.1` so `apps/server` only accepts traffic from your local reverse proxy:
-   - Bind `HOST=127.0.0.1` and `PORT=3001` (matching your reverse proxy upstream).
-   - Set your WebAuthn & OAuth origin settings to match your private Tailscale HTTPS domain:
-     - `DKTX_RP_ID=<dktx-host>.<your-tailnet>.ts.net`
-     - `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
-     - `DKTX_COOKIE_SECURE=true`
-   - Set `DKTX_DATA_DIR=/var/lib/dktx` (and optional `DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key`, never committed to git).
-   - Configure VAPID keys if using Web Push notifications.
-4. Run `node apps/server/dist/src/index.js` under a dedicated service user via `systemd` with `Restart=on-failure`.
+2. Store runtime environment settings outside git (for example `/etc/dktx/dktx.env` with `chmod 600`), keeping `HOST=127.0.0.1` so `apps/server` only accepts traffic from your local reverse proxy:
+   - `HOST=127.0.0.1`
+   - `PORT=3001`
+   - `DKTX_RP_ID=<dktx-host>.<your-tailnet>.ts.net`
+   - `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
+   - `DKTX_COOKIE_SECURE=true`
+   - `DKTX_DATA_DIR=/var/lib/dktx` (and optional `DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key`, automatically `chmod 0600`)
+   - VAPID keys (optional Web Push) and Google OAuth env vars (or enter via Admin UI `SafeSecretInput`)
+3. Run `npm start` (executes `node apps/server/dist/src/index.js`) under a dedicated service user via `systemd` with `Restart=on-failure`.
+
+### Windows Server VPS Alternative (PowerShell + NTFS ACLs + Task Scheduler / Service)
+
+If running the `dktx` Control Plane on a Windows Server VPS (with Node.js `>=24.0.0`):
+
+1. Create a dedicated data directory outside the repo and restrict NTFS permissions to `SYSTEM`, `Administrators`, and your service user:
+   ```powershell
+   New-Item -ItemType Directory -Force -Path 'C:\ProgramData\dktx' | Out-Null
+   icacls 'C:\ProgramData\dktx' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+   ```
+   *(Note: when `apps/server` generates `master.key`, `CryptoVault` also automatically strips inherited ACLs on `master.key` via `icacls`, and handles Windows `SIGBREAK` / `SIGINT` clean SQLite shutdown.)*
+2. Set environment variables in Machine / service scope (never inside git):
+   - `HOST=127.0.0.1`
+   - `PORT=3001`
+   - `DKTX_RP_ID=<dktx-host>.<your-tailnet>.ts.net`
+   - `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
+   - `DKTX_COOKIE_SECURE=true`
+   - `DKTX_DATA_DIR=C:\ProgramData\dktx`
+3. Start with `npm start` (or `node apps\server\dist\src\index.js` via Scheduled Task at startup / Windows service wrapper) behind Caddy for Windows (`tailscale cert` / Tailscale Caddy integration bound strictly to your Tailscale IP), and keep Windows Firewall inbound port `443` scoped strictly to `100.64.0.0/10`.
 
 ---
 

@@ -36,6 +36,9 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  if (process.platform === 'win32') {
+    process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+  }
 }
 
 main().catch((err) => {

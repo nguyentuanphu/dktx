@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   createCipheriv,
   createDecipheriv,
@@ -10,6 +11,7 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
+import { userInfo } from 'node:os';
 import { dirname } from 'node:path';
 
 const KEY_BYTES = 32;
@@ -80,6 +82,36 @@ function redactValue(val: unknown, seen: WeakSet<object>): unknown {
   return out;
 }
 
+/**
+ * Restricts secret file access to the current owner (POSIX `0o600` or best-effort
+ * NTFS ACL inheritance removal on Windows Server).
+ */
+export function restrictSecretFilePermissions(filePath: string): void {
+  if (process.platform !== 'win32') {
+    chmodSync(filePath, 0o600);
+    return;
+  }
+
+  try {
+    const username = userInfo().username?.trim();
+    const account =
+      process.env.USERDOMAIN && username
+        ? `${process.env.USERDOMAIN}\\${username}`
+        : username;
+    const grants = ['*S-1-5-18:(F)', '*S-1-5-32-544:(F)'];
+    if (account) {
+      grants.push(`${account}:(F)`);
+    }
+    execFileSync(
+      'icacls',
+      [filePath, '/inheritance:r', '/grant:r', ...grants],
+      { stdio: 'ignore', windowsHide: true, timeout: 5_000 },
+    );
+  } catch {
+    // Best-effort under restricted sandboxes; documented manual ACL steps still apply.
+  }
+}
+
 export interface LoadOrCreateVaultOptions {
   masterKeyEnv?: string;
   masterKeyPath: string;
@@ -102,7 +134,7 @@ export class CryptoVault {
   /**
    * Loads the 32-byte master key from `masterKeyEnv` (or `process.env.DKTX_MASTER_KEY`
    * if `masterKeyEnv` is omitted), or reads/generates the key file at `masterKeyPath`
-   * with `0o600` permissions on POSIX platforms.
+   * with owner-only permissions (`0o600` on POSIX, restricted NTFS ACLs on Windows).
    */
   static loadOrCreate(options: LoadOrCreateVaultOptions): CryptoVault {
     const rawEnv = Object.hasOwn(options, 'masterKeyEnv')
@@ -129,9 +161,7 @@ export class CryptoVault {
         mode: 0o600,
         flag: 'wx',
       });
-      if (process.platform !== 'win32') {
-        chmodSync(masterKeyPath, 0o600);
-      }
+      restrictSecretFilePermissions(masterKeyPath);
       return new CryptoVault(generated);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {

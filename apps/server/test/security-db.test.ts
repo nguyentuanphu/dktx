@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -248,6 +249,10 @@ describe('security/cryptoVault.ts', () => {
     if (process.platform !== 'win32') {
       const mode = statSync(keyPath).mode & 0o777;
       assert.equal(mode, 0o600);
+    } else {
+      const aclText = execFileSync('icacls', [keyPath], { encoding: 'utf8' });
+      assert.equal(aclText.includes('BUILTIN\\Users'), false);
+      assert.equal(aclText.includes('Everyone'), false);
     }
 
     const reloadedVault = CryptoVault.loadOrCreate({

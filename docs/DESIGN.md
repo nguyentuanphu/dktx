@@ -284,10 +284,10 @@ Every push and pull request runs automated checks before merge:
    - Fails immediately if any tracked file contains PEM private key headers, real OCI OCIDs, `.env` secrets, non-documentation IP literals, local workstation paths (drive-letter or user home directory paths), or forbidden cross-repo HNMO imports/paths.
 2. **Workspace Typecheck (`npm run typecheck`):**
    - Runs `tsc --noEmit` across `packages/shared`, `apps/server`, and `apps/web`.
-3. **Production Build (`npm run build`):**
-   - Compiles `@dktx/shared`, `@dktx/server`, and bundles `@dktx/web` via Vite.
+3. **Workspaces Test Matrix (`ubuntu-latest` and `windows-latest`):**
+   - `node-workspace` (`npm run hygiene`, `typecheck`, `build`, `test`) and `windows-helper` (`.NET 10` build & tests) both execute on **both `ubuntu-latest` (Linux) and `windows-latest` (Windows Server)** on every push and pull request.
 4. **Automated Test Suite (`npm run test`):**
-   - Executes unit and integration tests using Node 24's built-in test runner (`node --test`) across `packages/shared`, `apps/server`, and `apps/web` (covering RBAC/step-up rules, private-mesh validation, TOTP anti-replay, audit log hash chain, safety-lock auto-revert, and OCI signer/mock sync).
+   - Executes unit and integration tests using Node 24's built-in test runner (`node --test`) across `packages/shared`, `apps/server`, and `apps/web` (covering RBAC/step-up rules, private-mesh validation, TOTP anti-replay, audit log hash chain, safety-lock auto-revert, Google Sign-In PKCE/sub allowlist, and OCI signer/mock sync) on both Linux and Windows, enforcing owner-only secret file permissions (`0o600` on POSIX and inherited-ACL stripping via `icacls` on Windows).
 5. **Windows Helper Verification (`.NET 10`):**
    - Builds and tests `apps/windows-helper` with the .NET 10 SDK when present in CI.
 
