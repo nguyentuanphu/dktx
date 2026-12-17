@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign as edSign } from 'node:crypto';
-import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -24,7 +24,12 @@ import { createApp, type DktxAppContext } from '../src/app.js';
 import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode } from '../src/security/auth.js';
-import { applyLinuxServerUpdate, computeKeyId, HVR_MANIFEST_SIGN_DOMAIN } from '../src/services/hvrUpdater.js';
+import {
+  applyLinuxServerUpdate,
+  computeKeyId,
+  HVR_MANIFEST_SIGN_DOMAIN,
+  verifyHvrRemoteRelease,
+} from '../src/services/hvrUpdater.js';
 import { SlidingRateLimiter } from '../src/security/rateLimit.js';
 import { HnmoBridgeClient } from '../src/services/hnmoBridge.js';
 
@@ -306,6 +311,58 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     });
     assert.equal(badOrigin.status, 403);
 
+    // Item 4 failing-first: foreign Host (via raw node:http so Host is not stripped) & DNS-rebinding Origin must fail 403
+    const boundPort = Number(new URL(baseUrl).port);
+    const foreignHostRes = await new Promise<{ statusCode: number }>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: boundPort,
+          path: '/api/auth/me',
+          method: 'GET',
+          headers: { Host: 'attacker.rebind.invalid:3410' },
+        },
+        (res) => {
+          res.resume();
+          resolve({ statusCode: res.statusCode ?? 0 });
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(foreignHostRes.statusCode, 403);
+
+    const rebindHostOrigin = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      includeCsrf: false,
+      headers: {
+        Origin: 'http://attacker.rebind.invalid:3410',
+      },
+      body: { loginName: 'admin', password: 'TestAdminPass!2026' },
+    });
+    assert.equal(rebindHostOrigin.status, 403);
+
+    // Item 4 failing-first: bootstrap without or with wrong one-time setup token must be refused
+    const noTokenBoot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      body: { loginName: 'rootadmin', password: 'TestAdminPass!2026' },
+    });
+    assert.equal(noTokenBoot.status, 403);
+
+    const wrongTokenBoot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      body: {
+        loginName: 'rootadmin',
+        password: 'TestAdminPass!2026',
+        setupToken: 'wrong-one-time-token',
+      },
+    });
+    assert.equal(wrongTokenBoot.status, 403);
+
+    assert.equal(existsSync(ctx.config.setupTokenPath), true);
+    const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+    assert.ok(setupToken.length >= 24);
+
     admin1Jar = new CookieJar();
     const bootstrapRes = await apiRequest<{
       user: UserProfile;
@@ -318,9 +375,11 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
         loginName: 'rootadmin',
         password: 'TestAdminPass!2026',
         deviceLabel: 'Bootstrap Browser',
+        setupToken,
       },
     });
     assert.equal(bootstrapRes.status, 201, bootstrapRes.rawText);
+    assert.equal(existsSync(ctx.config.setupTokenPath), false);
     assert.equal(bootstrapRes.data.user.role, 'Administrator');
     assert.ok(bootstrapRes.data.totpSetup.secret.length >= 16);
 
@@ -1274,8 +1333,9 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
           res.end(JSON.stringify({ error: 'invalid_client' }));
           return;
         }
-        const idToken = code === 'code-admin-pkce' ? 'tok-admin-pkce' : 'tok-unknown';
-        if (code === 'code-admin-pkce') {
+        let idToken = 'tok-unknown';
+        if (code === 'code-admin-pkce' || code === 'code-replay-tok') {
+          idToken = 'tok-admin-pkce';
           mockTokenMap.set('tok-admin-pkce', {
             sub: 'google-sub-admin-1',
             aud: 'mock-google-client-id.apps.googleusercontent.com',
@@ -1283,6 +1343,72 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
             email_verified: true,
             iss: 'https://accounts.google.com',
             exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: lastAuthNonce || undefined,
+          });
+        } else if (code === 'code-stranger') {
+          idToken = 'tok-stranger';
+          mockTokenMap.set('tok-stranger', {
+            sub: 'google-sub-stranger-999',
+            aud: 'mock-google-client-id.apps.googleusercontent.com',
+            email: 'stranger@example.com',
+            email_verified: true,
+            iss: 'https://accounts.google.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: lastAuthNonce || undefined,
+          });
+        } else if (code === 'code-op-first') {
+          idToken = 'tok-op-first';
+          mockTokenMap.set('tok-op-first', {
+            sub: 'google-sub-op-1',
+            aud: 'mock-google-client-id.apps.googleusercontent.com',
+            email: 'operator-google@example.com',
+            email_verified: true,
+            iss: 'https://accounts.google.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: lastAuthNonce || undefined,
+          });
+        } else if (code === 'code-op-impersonator') {
+          idToken = 'tok-op-impersonator';
+          mockTokenMap.set('tok-op-impersonator', {
+            sub: 'google-sub-attacker-2',
+            aud: 'mock-google-client-id.apps.googleusercontent.com',
+            email: 'operator-google@example.com',
+            email_verified: true,
+            iss: 'https://accounts.google.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: lastAuthNonce || undefined,
+          });
+        } else if (code === 'code-bad-nonce') {
+          idToken = 'tok-bad-nonce';
+          mockTokenMap.set('tok-bad-nonce', {
+            sub: 'google-sub-admin-1',
+            aud: 'mock-google-client-id.apps.googleusercontent.com',
+            email: 'owner-admin@example.com',
+            email_verified: true,
+            iss: 'https://accounts.google.com',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: 'stale-or-foreign-nonce',
+          });
+        } else if (code === 'code-no-iss') {
+          idToken = 'tok-no-iss';
+          mockTokenMap.set('tok-no-iss', {
+            sub: 'google-sub-admin-1',
+            aud: 'mock-google-client-id.apps.googleusercontent.com',
+            email: 'owner-admin@example.com',
+            email_verified: true,
+            iss: undefined as unknown as string,
+            exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: lastAuthNonce || undefined,
+          });
+        } else if (code === 'code-no-exp') {
+          idToken = 'tok-no-exp';
+          mockTokenMap.set('tok-no-exp', {
+            sub: 'google-sub-admin-1',
+            aud: 'mock-google-client-id.apps.googleusercontent.com',
+            email: 'owner-admin@example.com',
+            email_verified: true,
+            iss: 'https://accounts.google.com',
+            exp: undefined as unknown as number,
             nonce: lastAuthNonce || undefined,
           });
         }
@@ -1339,6 +1465,7 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
 
     // Bootstrap first Administrator with TOTP enabled
     adminJar = new CookieJar();
+    const googleSetupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
     const bootRes = await apiRequest<{
       user: UserProfile;
       totpSetup: { secret: string };
@@ -1348,9 +1475,10 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       body: {
         loginName: 'owneradmin',
         password: 'StrongOwnerPass!2026',
+        setupToken: googleSetupToken,
       },
     });
-    assert.equal(bootRes.status, 201);
+    assert.equal(bootRes.status, 201, bootRes.rawText);
     adminWallet = new TotpWallet(bootRes.data.totpSetup.secret);
     const verifyRes = await apiRequest(baseUrl, '/api/auth/totp/verify', {
       method: 'POST',
@@ -1458,22 +1586,52 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
     assert.equal(rawRow.is_encrypted, 1);
     assert.notEqual(rawRow.value, 'mock-google-secret-xyz');
 
-    // 3. Reject unknown Google account (never auto-provisions)
-    mockTokenMap.set('tok-stranger', {
-      sub: 'google-sub-stranger-999',
-      aud: 'mock-google-client-id.apps.googleusercontent.com',
-      email: 'stranger@example.com',
-      email_verified: true,
-      iss: 'https://accounts.google.com',
-      exp: Math.floor(Date.now() / 1000) + 600,
-    });
-    const strangerRes = await apiRequest(baseUrl, '/api/auth/google/token', {
+    // Item 3: direct ID-token endpoint (/api/auth/google/token) must be removed (404)
+    const directTokenRes = await apiRequest(baseUrl, '/api/auth/google/token', {
       method: 'POST',
       body: { idToken: 'tok-stranger' },
     });
-    assert.equal(strangerRes.status, 403);
+    assert.equal(directTokenRes.status, 404);
 
-    // 4. Create pre-bound Operator user with Google email (pins sub on first verified login)
+    async function runPkceCallback(code: string): Promise<{ location: string; jar: CookieJar }> {
+      const jar = new CookieJar();
+      const sRes = await fetch(`${baseUrl}/api/auth/google/start`, {
+        method: 'GET',
+        redirect: 'manual',
+      });
+      assert.equal(sRes.status, 302);
+      const sCookies =
+        typeof (sRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (sRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      jar.capture(sCookies);
+      const sLoc = new URL(sRes.headers.get('location')!);
+      const sState = sLoc.searchParams.get('state')!;
+      lastAuthNonce = sLoc.searchParams.get('nonce')!;
+      assert.ok(sState && lastAuthNonce);
+
+      const cbRes = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(sState)}`,
+        {
+          method: 'GET',
+          headers: { Cookie: jar.header() },
+          redirect: 'manual',
+        },
+      );
+      assert.equal(cbRes.status, 302);
+      const cCookies =
+        typeof (cbRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (cbRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      jar.capture(cCookies);
+      return { location: cbRes.headers.get('location')!, jar };
+    }
+
+    // 3. Reject unknown Google account via PKCE callback (never auto-provisions)
+    const strangerFlow = await runPkceCallback('code-stranger');
+    assert.equal(strangerFlow.location, '/?google_error=not_allowlisted');
+
+    // 4. Create pre-bound Operator user with Google email (pins sub on first verified PKCE login)
     const cfgAdmin = await makeAdminWithTotp(secAdmin.jar, secAdmin.wallet, 'cfgadmin');
     const createOp = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/users', {
       method: 'POST',
@@ -1490,43 +1648,43 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
     assert.equal(createOp.data.user.googleEmail, 'operator-google@example.com');
     assert.equal(createOp.data.user.hasGoogleLinked, false);
 
-    mockTokenMap.set('tok-op-first', {
-      sub: 'google-sub-op-1',
-      aud: 'mock-google-client-id.apps.googleusercontent.com',
-      email: 'operator-google@example.com',
-      email_verified: true,
-      iss: 'https://accounts.google.com',
-      exp: Math.floor(Date.now() / 1000) + 600,
+    // Operator logs into TOTP once and completes PKCE + nonce Google login + MFA
+    const opLoginRes = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { loginName: 'googleop', password: 'OperatorPass!2026' },
     });
-    const opJar = new CookieJar();
-    const opLoginRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
+    const opCookieJar = new CookieJar();
+    opCookieJar.capture(opLoginRes.setCookies);
+    const opTotpSetup = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar: opCookieJar,
+    });
+    const opWallet = new TotpWallet(opTotpSetup.data.secret);
+    await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar: opCookieJar,
+      body: { code: opWallet.nextCode() },
+    });
+
+    const opPkce = await runPkceCallback('code-op-first');
+    assert.equal(opPkce.location, '/?google_mfa=required');
+    const opMfaRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
       baseUrl,
-      '/api/auth/google/token',
+      '/api/auth/google/mfa',
       {
         method: 'POST',
-        jar: opJar,
-        body: { idToken: 'tok-op-first' },
+        jar: opPkce.jar,
+        body: { totpCode: opWallet.nextCode() },
       },
     );
-    assert.equal(opLoginRes.status, 200);
-    assert.equal(opLoginRes.data.authenticated, true);
-    assert.equal(opLoginRes.data.user.loginName, 'googleop');
-    assert.equal(opLoginRes.data.user.hasGoogleLinked, true);
+    assert.equal(opMfaRes.status, 200);
+    assert.equal(opMfaRes.data.authenticated, true);
+    assert.equal(opMfaRes.data.user.loginName, 'googleop');
+    assert.equal(opMfaRes.data.user.hasGoogleLinked, true);
 
     // 5. Reject different Google sub even if email matches pinned user (anti-impersonation)
-    mockTokenMap.set('tok-op-impersonator', {
-      sub: 'google-sub-attacker-2',
-      aud: 'mock-google-client-id.apps.googleusercontent.com',
-      email: 'operator-google@example.com',
-      email_verified: true,
-      iss: 'https://accounts.google.com',
-      exp: Math.floor(Date.now() / 1000) + 600,
-    });
-    const spoofRes = await apiRequest(baseUrl, '/api/auth/google/token', {
-      method: 'POST',
-      body: { idToken: 'tok-op-impersonator' },
-    });
-    assert.equal(spoofRes.status, 403);
+    const spoofFlow = await runPkceCallback('code-op-impersonator');
+    assert.equal(spoofFlow.location, '/?google_error=sub_mismatch');
 
     // 6. Bind Administrator to owner-admin@example.com and run full PKCE /start -> /callback -> /mfa
     const bindAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'bindadmin');
@@ -1599,6 +1757,31 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
     const meBeforeMfa = await apiRequest(baseUrl, '/api/auth/me', { jar: browserJar });
     assert.equal(meBeforeMfa.status, 401);
 
+    // Item 3: tokens missing iss or exp, mismatched nonce, and replayed id_token must all be refused
+    for (const badCode of ['code-no-iss', 'code-no-exp', 'code-bad-nonce', 'code-replay-tok']) {
+      const fJar = new CookieJar();
+      const sRes = await fetch(`${baseUrl}/api/auth/google/start`, { method: 'GET', redirect: 'manual' });
+      assert.equal(sRes.status, 302);
+      const sCookies =
+        typeof (sRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (sRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      fJar.capture(sCookies);
+      const sLoc = new URL(sRes.headers.get('location')!);
+      const fState = sLoc.searchParams.get('state')!;
+      lastAuthNonce = sLoc.searchParams.get('nonce')!;
+      const fCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=${badCode}&state=${encodeURIComponent(fState)}`,
+        {
+          method: 'GET',
+          headers: { Cookie: fJar.header() },
+          redirect: 'manual',
+        },
+      );
+      assert.equal(fCb.status, 302);
+      assert.equal(fCb.headers.get('location'), '/?google_error=token_invalid', `Expected rejection for ${badCode}`);
+    }
+
     // Step C: Complete 2nd factor at /api/auth/google/mfa
     const mfaRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
       baseUrl,
@@ -1666,16 +1849,21 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
     adminJar = new CookieJar();
+    const setupSeedToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
     const bootRes = await apiRequest<{ totpSetup: { secret: string } }>(
       baseUrl,
       '/api/auth/bootstrap',
       {
         method: 'POST',
         jar: adminJar,
-        body: { loginName: 'setupadmin', password: 'StrongSetupPass!2026' },
+        body: {
+          loginName: 'setupadmin',
+          password: 'StrongSetupPass!2026',
+          setupToken: setupSeedToken,
+        },
       },
     );
-    assert.equal(bootRes.status, 201);
+    assert.equal(bootRes.status, 201, bootRes.rawText);
     adminWallet = new TotpWallet(bootRes.data.totpSetup.secret);
     const verifyRes = await apiRequest(baseUrl, '/api/auth/totp/verify', {
       method: 'POST',
@@ -1756,49 +1944,130 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     const targetInst = seededInstances.find((i) => i.osType === 'windows') ?? seededInstances[0];
     assert.ok(targetInst);
 
+    const makeSetupAdmin = async (
+      creatorJar: CookieJar,
+      creatorWallet: TotpWallet,
+      loginName: string,
+    ): Promise<{ jar: CookieJar; wallet: TotpWallet }> => {
+      const cRes = await apiRequest(baseUrl, '/api/users', {
+        method: 'POST',
+        jar: creatorJar,
+        body: {
+          loginName,
+          password: 'SetupAdminPass!2026',
+          role: 'Administrator',
+          stepUp: { totpCode: creatorWallet.nextCode() },
+        },
+      });
+      assert.equal(cRes.status, 201, cRes.rawText);
+      const j = new CookieJar();
+      const lRes = await apiRequest(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        jar: j,
+        body: { loginName, password: 'SetupAdminPass!2026' },
+      });
+      assert.equal(lRes.status, 200);
+      const sRes = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+        method: 'POST',
+        jar: j,
+      });
+      assert.equal(sRes.status, 200);
+      const w = new TotpWallet(sRes.data.secret);
+      const vRes = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+        method: 'POST',
+        jar: j,
+        body: { code: w.nextCode() },
+      });
+      assert.equal(vRes.status, 200);
+      return { jar: j, wallet: w };
+    };
+
+    const sa1 = await makeSetupAdmin(adminJar, adminWallet, 'setupadm1');
+    const sa2 = await makeSetupAdmin(sa1.jar, sa1.wallet, 'setupadm2');
+    const sa3 = await makeSetupAdmin(sa2.jar, sa2.wallet, 'setupadm3');
+
     const badMatchRes = await apiRequest<{ error: string }>(
       baseUrl,
       '/api/setup/apply-discovery',
       {
         method: 'POST',
-        jar: adminJar,
+        jar: sa1.jar,
         body: {
           matches: [{ instanceId: targetInst.id, tailscaleIp: '198.51.100.44' }],
+          stepUp: { totpCode: sa1.wallet.nextCode(), typedConfirmation: 'apply-discovery' },
         },
       },
     );
     assert.equal(badMatchRes.status, 400);
+
+    // Operator role must be refused on apply-discovery (requires oci:account_write + Step-Up 2FA)
+    const createSetupOp = await apiRequest(baseUrl, '/api/users', {
+      method: 'POST',
+      jar: sa2.jar,
+      body: {
+        loginName: 'setupop',
+        password: 'SetupOpPass!2026',
+        role: 'Operator',
+        stepUp: { totpCode: sa2.wallet.nextCode() },
+      },
+    });
+    assert.equal(createSetupOp.status, 201);
+    const opJar = new CookieJar();
+    const opAuth = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      jar: opJar,
+      body: { loginName: 'setupop', password: 'SetupOpPass!2026' },
+    });
+    assert.equal(opAuth.status, 200);
+    const opApplyRes = await apiRequest(baseUrl, '/api/setup/apply-discovery', {
+      method: 'POST',
+      jar: opJar,
+      body: { matches: [{ instanceId: targetInst.id, tailscaleIp: '100.77.88.99' }] },
+    });
+    assert.equal(opApplyRes.status, 403);
+
+    const noStepUpDiscovery = await apiRequest(baseUrl, '/api/setup/apply-discovery', {
+      method: 'POST',
+      jar: sa3.jar,
+      body: { matches: [{ instanceId: targetInst.id, tailscaleIp: '100.77.88.99' }] },
+    });
+    assert.equal(noStepUpDiscovery.status, 428);
 
     const applyRes = await apiRequest<{ updatedCount: number; instances: VpsInstance[] }>(
       baseUrl,
       '/api/setup/apply-discovery',
       {
         method: 'POST',
-        jar: adminJar,
+        jar: sa3.jar,
         body: {
           matches: [
             {
               instanceId: targetInst.id,
               tailscaleIp: '100.77.88.99',
-              tailscaleHostname: 'win-hnmo.example-tailnet.ts.net',
+              tailscaleNodeId: 'node-win-hnmo-1',
             },
           ],
+          stepUp: {
+            totpCode: sa3.wallet.nextCode(),
+            typedConfirmation: 'apply-discovery',
+          },
         },
       },
     );
-    assert.equal(applyRes.status, 200);
+    assert.equal(applyRes.status, 200, applyRes.rawText);
     assert.equal(applyRes.data.updatedCount, 1);
     assert.equal(applyRes.data.instances[0]?.tailscaleIp, '100.77.88.99');
+    assert.equal(applyRes.data.instances[0]?.tailscaleNodeId, 'node-win-hnmo-1');
 
     // Verify auto-discovery peer matching & loopback-only HNMO AdminPanel tunnel detection with mocked probes.
     const mockServices: AppServices = {
-      config: ctx.config,
+      config: { ...ctx.config, tailnetSuffix: 'example-tailnet.ts.net' },
       repos: ctx.repos,
       vault: ctx.vault,
       alertEngine: ctx.alertEngine,
       syncWorker: ctx.syncWorker,
       safetyLocks: ctx.safetyLocks,
-      hnmoBridge: new HnmoBridgeClient(),
+      hnmoBridge: new HnmoBridgeClient({ allowedTailnetSuffix: 'example-tailnet.ts.net' }),
       sshTickets: ctx.sshTickets,
       loginLimiter: new SlidingRateLimiter(),
       stepUpLimiter: new SlidingRateLimiter(),
@@ -1815,6 +2084,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
           tailscaleIp: '100.64.0.1',
           peers: [
             {
+              nodeId: 'node-win-hnmo-1',
               hostName: 'win-hnmo-box',
               dnsName: 'win-hnmo-box.example-tailnet.ts.net',
               tailscaleIp: '100.77.88.99',
@@ -1869,8 +2139,70 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       );
       assert.ok(
         mockDiscover.data.suggestedInstanceMatches.some(
-          (m) => m.instanceId === targetInst.id && m.tailscaleIp === '100.77.88.99',
+          (m) =>
+            m.instanceId === targetInst.id &&
+            m.tailscaleIp === '100.77.88.99' &&
+            m.matchBasis === 'tailscale_node_id',
         ),
+      );
+
+      // Item 6: look-alike peer name ("win-hnmo-box") must NOT match instance when node ID, FQDN & IP are cleared
+      ctx.repos.instances.updateConnectionInfo(targetInst.id, {
+        tailscaleIp: null,
+        tailscaleHostname: null,
+        tailscaleNodeId: null,
+      });
+      const lookAlikeCheck = await apiRequest<AutoDiscoveryReport>(
+        mockUrl,
+        '/api/setup/auto-discover',
+        { method: 'POST', jar: adminJar },
+      );
+      assert.equal(lookAlikeCheck.status, 200);
+      assert.equal(
+        lookAlikeCheck.data.suggestedInstanceMatches.some(
+          (m) => m.instanceId === targetInst.id && m.peerHostName === 'win-hnmo-box',
+        ),
+        false,
+      );
+
+      // Foreign *.ts.net tailnet hostname is rejected on apply-discovery, whereas configured tailnet FQDN is accepted
+      const sa4 = await makeSetupAdmin(sa3.jar, sa3.wallet, 'setupadm4');
+      const foreignApply = await apiRequest(mockUrl, '/api/setup/apply-discovery', {
+        method: 'POST',
+        jar: sa4.jar,
+        body: {
+          matches: [
+            {
+              instanceId: targetInst.id,
+              tailscaleHostname: 'win-hnmo-box.foreign-tailnet.ts.net',
+            },
+          ],
+          stepUp: { totpCode: sa4.wallet.nextCode(), typedConfirmation: 'apply-discovery' },
+        },
+      });
+      assert.equal(foreignApply.status, 400);
+
+      const fqdnApply = await apiRequest<{ updatedCount: number; instances: VpsInstance[] }>(
+        mockUrl,
+        '/api/setup/apply-discovery',
+        {
+          method: 'POST',
+          jar: sa4.jar,
+          body: {
+            matches: [
+              {
+                instanceId: targetInst.id,
+                tailscaleHostname: 'win-hnmo-box.example-tailnet.ts.net',
+              },
+            ],
+            stepUp: { totpCode: sa4.wallet.nextCode(), typedConfirmation: 'apply-discovery' },
+          },
+        },
+      );
+      assert.equal(fqdnApply.status, 200);
+      assert.equal(
+        fqdnApply.data.instances[0]?.tailscaleHostname,
+        'win-hnmo-box.example-tailnet.ts.net',
       );
     } finally {
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
@@ -1973,6 +2305,38 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       await new Promise<void>((resolve) => updaterServer.close(() => resolve()));
     }
 
+    // Item 2: Fail closed when compiled placeholder HVR public key is active without override
+    const placeholderCheck = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      fetchImpl: (async () => new Response(null, { status: 404 })) as typeof fetch,
+    });
+    assert.equal(placeholderCheck.status.ok, false);
+    assert.match(placeholderCheck.status.statusMessage, /placeholder/i);
+
+    // Item 10: HVR_RELEASE_PUBLIC_KEY override logs explicit security warning when used
+    const prevOverride = process.env.HVR_RELEASE_PUBLIC_KEY;
+    const origWarn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(' '));
+    };
+    process.env.HVR_RELEASE_PUBLIC_KEY = pubPem;
+    try {
+      const overrideCheck = await verifyHvrRemoteRelease({
+        updateUrl: 'https://hub.example/api/hvr/latest',
+        fetchImpl: (async () => new Response(null, { status: 404 })) as typeof fetch,
+      });
+      assert.equal(overrideCheck.status.ok, true);
+      assert.ok(warnings.some((w) => w.includes('HVR_RELEASE_PUBLIC_KEY') && w.includes('WARNING')));
+    } finally {
+      console.warn = origWarn;
+      if (prevOverride === undefined) {
+        delete process.env.HVR_RELEASE_PUBLIC_KEY;
+      } else {
+        process.env.HVR_RELEASE_PUBLIC_KEY = prevOverride;
+      }
+    }
+
     const noStepUpApply = await apiRequest(baseUrl, '/api/setup/update-apply', {
       method: 'POST',
       jar: adminJar,
@@ -1998,8 +2362,11 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
 
         mkdirSync(join(srcDir, 'apps', 'server', 'dist', 'src'), { recursive: true });
         mkdirSync(join(srcDir, 'apps', 'web', 'dist'), { recursive: true });
+        mkdirSync(join(srcDir, 'node_modules', '@dktx', 'shared'), { recursive: true });
         writeFileSync(join(srcDir, 'package.json'), '{"name":"hvr-test","version":"99.2.0"}\n');
-        writeFileSync(join(srcDir, 'package-lock.json'), '{"lockfileVersion":3}\n');
+        const srcLockContent = '{"lockfileVersion":3}\n';
+        writeFileSync(join(srcDir, 'package-lock.json'), srcLockContent);
+        const lockfileSha256 = createHash('sha256').update(srcLockContent).digest('hex');
         writeFileSync(join(srcDir, 'version.json'), JSON.stringify({ version: '99.2.0', commit: 'new999' }));
         writeFileSync(join(srcDir, 'apps', 'server', 'package.json'), '{"name":"@dktx/server"}\n');
         writeFileSync(join(srcDir, 'apps', 'server', 'dist', 'src', 'index.js'), '// updated\n');
@@ -2019,6 +2386,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
             releaseDate: '2026-12-17',
             commit: 'new999',
             keyId,
+            lockfileSha256,
             notes: { en: 'Linux updater test' },
             assets: {
               windowsExe: { file: 'HVR.exe', sha256: 'a'.repeat(64), size: 10 },

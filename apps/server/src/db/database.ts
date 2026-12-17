@@ -140,6 +140,7 @@ export function initSchema(db: DatabaseSync): void {
       os_type TEXT NOT NULL CHECK (os_type IN ('linux', 'windows', 'unknown')) DEFAULT 'unknown',
       os_name TEXT NOT NULL DEFAULT '',
       lifecycle_state TEXT NOT NULL DEFAULT 'UNKNOWN',
+      tailscale_node_id TEXT,
       tailscale_ip TEXT,
       tailscale_hostname TEXT,
       private_ip TEXT,
@@ -327,6 +328,15 @@ export function initSchema(db: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_email
       ON users(lower(google_email)) WHERE google_email IS NOT NULL;
   `);
+
+  const instanceCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(instances)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  if (!instanceCols.has('tailscale_node_id')) {
+    db.exec('ALTER TABLE instances ADD COLUMN tailscale_node_id TEXT;');
+  }
 }
 
 /**

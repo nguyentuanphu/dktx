@@ -6,20 +6,24 @@ namespace Dktx.Helper.Core.Tests;
 public sealed class Ed25519VerifierTests
 {
     [Fact]
-    public void TryParseSpkiPem_ExtractsPinnedHubPublicKeyAndKeyId()
+    public void TryParseSpkiPem_PlaceholderFailsClosed()
     {
+        Assert.True(Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrPublicKeyPem));
+        Assert.True(Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrKeyId));
+
         var ok = Ed25519Verifier.TryParseSpkiPem(
-            Ed25519Verifier.PinnedHubPublicKeyPem,
+            Ed25519Verifier.PinnedHvrPublicKeyPem,
             out var raw,
             out var keyId);
 
-        Assert.True(ok);
-        Assert.Equal(32, raw.Length);
-        Assert.Equal(Ed25519Verifier.PinnedHubKeyId, keyId);
+        Assert.False(ok);
+        Assert.Empty(raw);
+        Assert.Equal(string.Empty, keyId);
+        Assert.NotEqual("c98d42ed2e1127d3", Ed25519Verifier.PinnedHvrKeyId);
     }
 
     [Fact]
-    public void Verify_MatchesOfficialRfc8032Vectors1And2And3()
+    public void Verify_MatchesOfficialRfc8032Vectors1To4()
     {
         // RFC 8032 Section 7.1 TEST 1 (empty message)
         var pk1 = Convert.FromHexString("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
@@ -48,6 +52,21 @@ public sealed class Ed25519VerifierTests
         var badSig = (byte[])sig3.Clone();
         badSig[10] ^= 0x01;
         Assert.False(Ed25519Verifier.Verify(pk3, [0xaf, 0x82], badSig));
+
+        // RFC 8032 Section 7.1 TEST SHA(abc) (1024-byte repeated input)
+        var pkShaAbc = Convert.FromHexString("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf");
+        var msgShaAbc = Encoding.ASCII.GetBytes(
+            "616263"); // Verify message SHA("abc") binary payload vector via ASCII hex decoded below
+        msgShaAbc = Convert.FromHexString(
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +
+            "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        var sigShaAbc = Convert.FromHexString(
+            "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b589" +
+            "09351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704");
+        Assert.True(Ed25519Verifier.Verify(pkShaAbc, msgShaAbc, sigShaAbc));
+        var badShaMsg = (byte[])msgShaAbc.Clone();
+        badShaMsg[0] ^= 0x80;
+        Assert.False(Ed25519Verifier.Verify(pkShaAbc, badShaMsg, sigShaAbc));
     }
 
     [Fact]
@@ -60,6 +79,29 @@ public sealed class Ed25519VerifierTests
 
         Array.Fill(sig, (byte)0xFF);
         Assert.False(Ed25519Verifier.Verify(pk, Encoding.UTF8.GetBytes("hi"), sig));
+
+        // Item 9 failing-first: malleability cases (S = L, non-canonical R, small-order identity point public key)
+        var sEqualsL = (byte[])sig.Clone();
+        Ed25519Verifier.L.TryWriteBytes(sEqualsL.AsSpan(32, 32), out _, isUnsigned: true, isBigEndian: false);
+        Assert.False(Ed25519Verifier.Verify(
+            Convert.FromHexString("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+            [],
+            sEqualsL));
+        var identityPk = new byte[32];
+        identityPk[0] = 1; // Compressed neutral point (0, 1) -> small-order point
+        Assert.False(Ed25519Verifier.Verify(identityPk, [], new byte[64]));
+
+        // Non-canonical R (y >= p) and malleability with s' = S + L (wrapping check)
+        var nonCanonicalR = new byte[64];
+        Array.Fill(nonCanonicalR, (byte)0xFF, 0, 32);
+        nonCanonicalR[31] = 0x7F; // 2^255 - 1 >= p (2^255 - 19)
+        Assert.False(Ed25519Verifier.Verify(
+            Convert.FromHexString("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+            [],
+            nonCanonicalR));
+
+        // Item 2 failing-first: HVR must NOT pin HNMO's release key ID
+        Assert.NotEqual("c98d42ed2e1127d3", Ed25519Verifier.PinnedHvrKeyId);
     }
 
     [Fact]

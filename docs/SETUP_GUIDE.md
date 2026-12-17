@@ -33,12 +33,12 @@ Nothing in Part A modifies Oracle Cloud or any remote VPS.
 
 Right-click the **`HVR`** tray icon -> **Open Dashboard** (or let `HVR.exe` open it automatically):
 
-1. Create your initial **`Administrator`** account + strong password (`>= 12` chars, 3+ character classes).
+1. Start HVR and obtain the one-time **Bootstrap Setup Token** generated at first start (printed to the local console/logs and saved mode `0600` in `bootstrap.token`), then create your initial **`Administrator`** account + strong password (`>= 12` chars, 3+ character classes). The token is invalidated immediately after use.
 2. Enroll **TOTP** (scan or copy secret into Google Authenticator / 1Password / Bitwarden) and optionally register a Windows Hello **Passkey**. *(Save backup recovery info safely.)*
 3. Open the **Setup & Guide** tab (built straight into the app):
    - Click **⚡ Scan Network & Auto-Detect**:
      - Detects **local HNMO Admin Panel** (`127.0.0.1:8095–8097`) and **Bridge** (`127.0.0.1:8080`) on your PC.
-     - Lists online **Tailscale peers** and automatically matches them to your Oracle VPS cards (**✓ Apply All Tailscale IPs in 1 Click**).
+     - Lists online **Tailscale peers** and suggests matches strictly by exact identity (Tailscale node ID or full hostname + tailnet suffix). Review each match and approve with **Administrator Step-Up 2FA** + typed confirmation (`apply-discovery`).
      - Detects remote HNMO Bridges and loopback-only Admin Panels on your VPSs and provides a **⚡ Connect via HVR SSH Tunnel** button that opens remote `127.0.0.1:8095` right in your browser over encrypted SSH.
    - Click **▶ Load 2 Demo Accounts in 1 Click** (Step 2) if you want to safely test multi-account quotas, power actions, 120-second firewall rollback safety locks, and audit log verification before adding real Oracle keys.
 
@@ -58,7 +58,7 @@ Per the `17 Dec 2026` design, **only ONE HVR Control Plane runs on your existing
 
 ### 1. One-Click Remote Deploy From Your Windows PC (Easiest)
 
-Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your project folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It bundles the app, uploads it to `/opt/dktx`, installs **Node.js 24 LTS** + **Caddy**, configures `/var/lib/dktx` (`0700`) + `/etc/dktx/dktx.env` (`0600`), detects your `*.ts.net` domain, enables `systemd`, and prints your ready `https://*.ts.net` URL.
+Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your project folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It packs the bundle, verifies its SHA-256 in a private `mktemp -d` staging folder, unpacks as the non-root `dktx` service user into `/opt/dktx`, installs **Node.js 24 LTS** (pinned binary checksum verification, zero `curl | bash`) + **Caddy**, stores `/etc/dktx/keys/master.key` (`0600`) kept apart from `/var/lib/dktx` (`0700`) so backing up the data directory alone does not include the master key, renews Tailscale certs via a root systemd timer without granting Caddy Tailscale operator privileges, and prints your ready `https://*.ts.net` URL and first-run `bootstrap.token` path.
 
 *Or run directly on the Linux VPS inside the project folder:* `sudo bash scripts/install-linux-vps.sh`
 
@@ -78,16 +78,19 @@ Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then
    sudo chmod 700 /var/lib/dktx /etc/dktx
    ```
 
-2. Check your Linux VPS Tailscale MagicDNS hostname (`tailscale status`), then create `/etc/dktx/dktx.env` (`chmod 600`):
+2. Check your Linux VPS Tailscale MagicDNS hostname (`tailscale status`), create `/etc/dktx/keys` (`chown dktx:dktx`, `chmod 700`) **kept apart from the data folder** `/var/lib/dktx` (so backing up or copying `/var/lib/dktx` alone does not include `master.key`), and create `/etc/dktx/dktx.env` (`chmod 600`):
    ```dotenv
    HOST=127.0.0.1
    PORT=3001
    NODE_ENV=production
    DKTX_DATA_DIR=/var/lib/dktx
-   DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key
+   DKTX_MASTER_KEY_PATH=/etc/dktx/keys/master.key
+   DKTX_SETUP_TOKEN_PATH=/etc/dktx/keys/bootstrap.token
    DKTX_RP_ID=<linux-vps>.<your-tailnet>.ts.net
    DKTX_RP_ORIGIN=https://<linux-vps>.<your-tailnet>.ts.net
    DKTX_COOKIE_SECURE=true
+   # Admin-only override (never set in standard installs; logs a warning when active):
+   # HVR_RELEASE_PUBLIC_KEY=
    # Optional Web Push (generate with: npx web-push generate-vapid-keys):
    # DKTX_VAPID_PUBLIC_KEY=...
    # DKTX_VAPID_PRIVATE_KEY=...

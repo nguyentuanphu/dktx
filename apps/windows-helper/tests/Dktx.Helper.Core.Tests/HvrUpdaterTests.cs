@@ -1,9 +1,10 @@
 using System.IO.Compression;
 using System.Net;
-using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
 using Xunit;
 
 namespace Dktx.Helper.Core.Tests;
@@ -12,26 +13,16 @@ public sealed class HvrUpdaterTests
 {
     private sealed class TestEd25519KeyPair
     {
-        private readonly byte[] _scalarBytes;
-        private readonly byte[] _prefix;
-        private readonly byte[] _pubBytes;
+        private readonly Ed25519PrivateKeyParameters _privateKey;
 
         public TestEd25519KeyPair(byte[] seed32)
         {
-            var h = SHA512.HashData(seed32);
-            _scalarBytes = h[..32];
-            _scalarBytes[0] &= 248;
-            _scalarBytes[31] &= 63;
-            _scalarBytes[31] |= 64;
-            _prefix = h[32..64];
-
-            var a = Ed25519Verifier.DecodeLittleEndian(_scalarBytes);
-            var ptA = Ed25519Verifier.ScalarMult(a, Ed25519Verifier.BasePoint);
-            _pubBytes = Ed25519Verifier.EncodePoint(ptA);
+            _privateKey = new Ed25519PrivateKeyParameters(seed32, 0);
+            var pubBytes = _privateKey.GeneratePublicKey().GetEncoded();
 
             var der = new byte[Ed25519Verifier.SpkiHeader.Length + 32];
             Ed25519Verifier.SpkiHeader.CopyTo(der, 0);
-            _pubBytes.CopyTo(der, Ed25519Verifier.SpkiHeader.Length);
+            pubBytes.CopyTo(der, Ed25519Verifier.SpkiHeader.Length);
             PublicPem = $"-----BEGIN PUBLIC KEY-----\n{Convert.ToBase64String(der)}\n-----END PUBLIC KEY-----";
             KeyId = Convert.ToHexStringLower(SHA256.HashData(der).AsSpan(0, 8));
         }
@@ -41,20 +32,10 @@ public sealed class HvrUpdaterTests
 
         public byte[] Sign(byte[] message)
         {
-            var rHash = SHA512.HashData([.. _prefix, .. message]);
-            var r = Ed25519Verifier.DecodeLittleEndian(rHash) % Ed25519Verifier.L;
-            var ptR = Ed25519Verifier.ScalarMult(r, Ed25519Verifier.BasePoint);
-            var encR = Ed25519Verifier.EncodePoint(ptR);
-
-            var hHash = SHA512.HashData([.. encR, .. _pubBytes, .. message]);
-            var k = Ed25519Verifier.DecodeLittleEndian(hHash) % Ed25519Verifier.L;
-            var a = Ed25519Verifier.DecodeLittleEndian(_scalarBytes);
-            var s = (r + k * a) % Ed25519Verifier.L;
-
-            var sig = new byte[64];
-            encR.CopyTo(sig, 0);
-            s.TryWriteBytes(sig.AsSpan(32, 32), out _, isUnsigned: true, isBigEndian: false);
-            return sig;
+            var signer = new Ed25519Signer();
+            signer.Init(true, _privateKey);
+            signer.BlockUpdate(message, 0, message.Length);
+            return signer.GenerateSignature();
         }
     }
 
@@ -78,19 +59,24 @@ public sealed class HvrUpdaterTests
     {
         var signer = new TestEd25519KeyPair(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
 
-        byte[] BuildZip(string entryPath, string content)
+        byte[] BuildZip(params (string EntryPath, string Content)[] entries)
         {
             using var ms = new MemoryStream();
             using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
             {
-                var entry = zip.CreateEntry(entryPath);
-                using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
-                writer.Write(content);
+                foreach (var (entryPath, content) in entries)
+                {
+                    var entry = zip.CreateEntry(entryPath);
+                    using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+                    writer.Write(content);
+                }
             }
             return ms.ToArray();
         }
 
-        var goodZipBytes = BuildZip("HVR.exe", "fake-exe-payload");
+        const string lockContent = "{\"lockfileVersion\":3,\"name\":\"dktx\"}";
+        var lockSha256 = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(lockContent)));
+        var goodZipBytes = BuildZip(("HVR.exe", "fake-exe-payload"), ("package-lock.json", lockContent));
         var zipHash = Convert.ToHexStringLower(SHA256.HashData(goodZipBytes));
 
         var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -102,6 +88,7 @@ public sealed class HvrUpdaterTests
             releaseDate = "2026-12-17",
             commit = "abcdef12",
             keyId = signer.KeyId,
+            lockfileSha256 = lockSha256,
             notes = new { en = "Bug fix", vi = "Sua loi" },
             assets = new
             {
@@ -156,7 +143,15 @@ public sealed class HvrUpdaterTests
             };
         }));
 
-        // 1. Verified update detected when running 0.2.0
+        // 1. Fail closed when using compiled placeholder public key
+        var placeholderCheck = await HvrUpdater.CheckForUpdateAsync(
+            "0.2.0",
+            http,
+            "https://hub.example/api/hvr/latest");
+        Assert.False(placeholderCheck.Ok);
+        Assert.Contains("placeholder", placeholderCheck.StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Verified update detected when running 0.2.0 against trusted key
         var check = await HvrUpdater.CheckForUpdateAsync(
             "0.2.0",
             http,
@@ -167,15 +162,17 @@ public sealed class HvrUpdaterTests
         Assert.True(check.ManifestVerified);
         Assert.True(check.UpdateAvailable);
         Assert.Equal("0.2.15", check.LatestVersion);
+        Assert.Equal(lockSha256, check.ExpectedLockfileSha256);
 
-        // 2. Rejects tampered signature against pinned hub public key
-        var tamperedCheck = await HvrUpdater.CheckForUpdateAsync(
+        // 3. Rejects key ID mismatch when a different signer key is provided
+        var otherSigner = new TestEd25519KeyPair(Enumerable.Repeat((byte)0x5A, 32).ToArray());
+        var wrongKeyCheck = await HvrUpdater.CheckForUpdateAsync(
             "0.2.0",
             http,
             "https://hub.example/api/hvr/latest",
-            Ed25519Verifier.PinnedHubPublicKeyPem);
-        Assert.False(tamperedCheck.Ok);
-        Assert.False(tamperedCheck.ManifestVerified);
+            otherSigner.PublicPem);
+        Assert.False(wrongKeyCheck.Ok);
+        Assert.False(wrongKeyCheck.ManifestVerified);
 
         // 3. Valid archive downloads and extracts cleanly
         var stageDir = Path.Combine(Path.GetTempPath(), $"hvr-upd-test-{Guid.NewGuid():N}");
@@ -191,8 +188,21 @@ public sealed class HvrUpdaterTests
             Assert.False(badHash.Ok);
             Assert.Contains("SHA-256", badHash.Error ?? string.Empty);
 
+            // 4b. Mismatched package-lock.json vs signed lockfileSha256 is refused
+            var tamperedLockZip = BuildZip(("HVR.exe", "fake-exe-payload"), ("package-lock.json", "{\"lockfileVersion\":99}"));
+            var tamperedLockHash = Convert.ToHexStringLower(SHA256.HashData(tamperedLockZip));
+            var badLockResult = check with
+            {
+                ExpectedZipSha256 = tamperedLockHash,
+                ExpectedZipSize = tamperedLockZip.Length,
+            };
+            serveZip = tamperedLockZip;
+            var lockMismatch = await HvrUpdater.DownloadAndStageBundleAsync(badLockResult, stageDir, http);
+            Assert.False(lockMismatch.Ok);
+            Assert.Contains("lockfileSha256", lockMismatch.Error ?? string.Empty);
+
             // 5. ZipSlip traversal entry is blocked
-            var evilZip = BuildZip("../../evil.exe", "bad");
+            var evilZip = BuildZip(("../../evil.exe", "bad"));
             var evilHash = Convert.ToHexStringLower(SHA256.HashData(evilZip));
             var evilManifest = JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -258,7 +268,8 @@ public sealed class HvrUpdaterTests
             workspaceDir: @"C:\Apps\HVR");
 
         Assert.Contains("$wsDst = 'C:\\Apps\\HVR'", bundleScript);
-        Assert.Contains("ci --omit=dev --no-audit --no-fund", bundleScript);
-        Assert.Contains("apps\\web\\src\\App.tsx", bundleScript);
+        Assert.DoesNotContain("npm ci", bundleScript);
+        Assert.Contains("Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules", bundleScript);
+        Assert.Contains("refusing unverified package install", bundleScript);
     }
 }

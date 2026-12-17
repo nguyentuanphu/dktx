@@ -106,33 +106,38 @@ If you prefer self-hosted WireGuard instead of Tailscale:
    npm run build
    ```
 
-### Linux VPS Setup (`systemd` + `/var/lib/dktx`)
+### Linux VPS Setup (`systemd` + `/var/lib/dktx` + `/etc/dktx/keys/master.key`)
 
-1. Create a dedicated runtime data directory outside the git repository with strict permissions:
+1. Create a dedicated runtime data directory outside the git repository AND a separate key directory `/etc/dktx/keys` kept apart from the data folder (so backing up or copying `/var/lib/dktx` alone does not include `master.key`):
    ```bash
-   sudo mkdir -p /var/lib/dktx
-   sudo chmod 700 /var/lib/dktx
+   sudo mkdir -p /var/lib/dktx /etc/dktx/keys
+   sudo chown -R dktx:dktx /var/lib/dktx /etc/dktx/keys
+   sudo chmod 700 /var/lib/dktx /etc/dktx/keys
    ```
-2. Store runtime environment settings outside git (for example `/etc/dktx/dktx.env` with `chmod 600`), keeping `HOST=127.0.0.1` so `apps/server` only accepts traffic from your local reverse proxy:
+2. Store runtime environment settings outside git (`/etc/dktx/dktx.env`, `chmod 600` owned by `root:root`), keeping `HOST=127.0.0.1` so `apps/server` only accepts traffic from your local reverse proxy:
    - `HOST=127.0.0.1`
    - `PORT=3001`
    - `DKTX_RP_ID=<dktx-host>.<your-tailnet>.ts.net`
    - `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
    - `DKTX_COOKIE_SECURE=true`
-   - `DKTX_DATA_DIR=/var/lib/dktx` (and optional `DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key`, automatically `chmod 0600`)
+   - `DKTX_DATA_DIR=/var/lib/dktx`
+   - `DKTX_MASTER_KEY_PATH=/etc/dktx/keys/master.key` (mode `0600`, kept outside `DKTX_DATA_DIR`)
+   - `DKTX_SETUP_TOKEN_PATH=/etc/dktx/keys/bootstrap.token` (single-use first-run setup token, `0600`, deleted after `/api/auth/bootstrap`)
    - VAPID keys (optional Web Push) and Google OAuth env vars (or enter via Admin UI `SafeSecretInput`)
+   - **Admin-only key rotation override (optional, leave unset normally):** `HVR_RELEASE_PUBLIC_KEY` (overrides the pinned HVR Ed25519 key and logs a startup/check security warning)
 3. Run `npm start` (executes `node apps/server/dist/src/index.js`) under a dedicated service user via `systemd` with `Restart=on-failure`.
 
 ### Windows Server VPS Alternative (PowerShell + NTFS ACLs + Task Scheduler / Service)
 
 If running the `dktx` Control Plane on a Windows Server VPS (with Node.js `>=24.0.0`):
 
-1. Create a dedicated data directory outside the repo and restrict NTFS permissions to `SYSTEM`, `Administrators`, and your service user:
+1. Create a dedicated data directory outside the repo AND a separate key directory (`C:\ProgramData\dktx-keys`), restricting NTFS permissions to `SYSTEM` and `Administrators`:
    ```powershell
-   New-Item -ItemType Directory -Force -Path 'C:\ProgramData\dktx' | Out-Null
+   New-Item -ItemType Directory -Force -Path 'C:\ProgramData\dktx', 'C:\ProgramData\dktx-keys' | Out-Null
    icacls 'C:\ProgramData\dktx' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+   icacls 'C:\ProgramData\dktx-keys' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
    ```
-   *(Note: when `apps/server` generates `master.key`, `CryptoVault` also automatically strips inherited ACLs on `master.key` via `icacls`, and handles Windows `SIGBREAK` / `SIGINT` clean SQLite shutdown.)*
+   *(Note: when `apps/server` generates `master.key` in `C:\ProgramData\dktx-keys\master.key`, it is kept apart from the data folder `C:\ProgramData\dktx` so backups of the data folder alone do not include `master.key`. `CryptoVault` also strips inherited ACLs on `master.key` via `icacls` and handles Windows `SIGBREAK` / `SIGINT` clean SQLite shutdown.)*
 2. Set environment variables in Machine / service scope (never inside git):
    - `HOST=127.0.0.1`
    - `PORT=3001`
@@ -140,6 +145,8 @@ If running the `dktx` Control Plane on a Windows Server VPS (with Node.js `>=24.
    - `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
    - `DKTX_COOKIE_SECURE=true`
    - `DKTX_DATA_DIR=C:\ProgramData\dktx`
+   - `DKTX_MASTER_KEY_PATH=C:\ProgramData\dktx-keys\master.key`
+   - `DKTX_SETUP_TOKEN_PATH=C:\ProgramData\dktx-keys\bootstrap.token`
 3. Start with `npm start` (or `node apps\server\dist\src\index.js` via Scheduled Task at startup / Windows service wrapper) behind Caddy for Windows (`tailscale cert` / Tailscale Caddy integration bound strictly to your Tailscale IP), and keep Windows Firewall inbound port `443` scoped strictly to `100.64.0.0/10`.
 
 ---
@@ -148,13 +155,14 @@ If running the `dktx` Control Plane on a Windows Server VPS (with Node.js `>=24.
 
 Browsers require a **Secure Context (`https://`)** for **WebAuthn Passkeys** (`@simplewebauthn/browser`), **PWA installation**, and **Web Push** service workers.
 
-### Option A: Caddy (Simplest — Automatic Tailscale Certs)
+### Option A: Caddy (with Root-Renewed `tailscale cert` — Zero Operator Privileges)
 
-When Caddy runs on the same Tailscale node and is permitted to talk to `tailscaled`, Caddy can obtain and renew `*.ts.net` TLS certificates automatically. Bind Caddy strictly to your Tailscale IP (`<tailscale-ip>`) so port `443` never listens on public interfaces:
+Generate the `*.ts.net` TLS cert as `root` via `tailscale cert` (renewed daily by a systemd timer without granting Caddy Tailscale operator privileges), make the private key readable only by `root:caddy` (`0640`), and bind Caddy strictly to your Tailscale IP (`<tailscale-ip>`) so port `443` never listens on public interfaces:
 
 ```caddyfile
 https://<dktx-host>.<your-tailnet>.ts.net {
   bind <tailscale-ip>
+  tls /etc/caddy/certs/<dktx-host>.<your-tailnet>.ts.net.crt /etc/caddy/certs/<dktx-host>.<your-tailnet>.ts.net.key
 
   header {
     Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -230,7 +238,7 @@ Google OAuth **rejects** raw Tailscale IP addresses (`100.64.x.y`), so HTTPS via
    ```text
    https://<dktx-host>.<your-tailnet>.ts.net/api/auth/google/callback
    ```
-3. In `dktx` (`Audit & Security -> Google Sign-In Settings`), enter your Client ID and encrypted Client Secret via `SafeSecretInput`, enable Google Sign-In, and bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login).
+3. In `dktx` (`Audit & Security -> Google Sign-In Settings`), enter your Client ID and encrypted Client Secret via `SafeSecretInput`, enable Google Sign-In, and bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login). Note: the single-use Google `id_token`/`jti` replay cache is held in process memory and resets on server restart (protected additionally by short token lifetimes, per-session OAuth `nonce`, and mandatory second-factor TOTP/Passkey MFA).
 4. Set `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net` in `/etc/dktx/dktx.env` so `dktx` constructs the exact Tailscale redirect URI for Google OAuth, Passkeys, and Web Push.
 
 ---

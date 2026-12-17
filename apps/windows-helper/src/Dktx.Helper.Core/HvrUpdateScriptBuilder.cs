@@ -44,8 +44,16 @@ $exeDst = {QuotePs(targetExe)}
 $wsDst = {workspaceLiteral}
 Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force
 if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 'apps\server\package.json'))) {{
-  $prevLock = Join-Path $wsDst 'package-lock.json'
-  $prevHash = if (Test-Path $prevLock) {{ (Get-FileHash -Path $prevLock -Algorithm SHA256).Hash }} else {{ '' }}
+  $stagedLock = Join-Path $staged 'package-lock.json'
+  $dstLock = Join-Path $wsDst 'package-lock.json'
+  $stagedNodeModules = Join-Path $staged 'node_modules'
+  if (-not (Test-Path $stagedNodeModules)) {{
+    $prevHash = if (Test-Path $dstLock) {{ (Get-FileHash -Path $dstLock -Algorithm SHA256).Hash }} else {{ '' }}
+    $newHash = if (Test-Path $stagedLock) {{ (Get-FileHash -Path $stagedLock -Algorithm SHA256).Hash }} else {{ '' }}
+    if ([string]::IsNullOrWhiteSpace($prevHash) -or $prevHash -ne $newHash -or -not (Test-Path (Join-Path $wsDst 'node_modules'))) {{
+      throw 'Updated bundle does not contain pre-packaged node_modules and lockfile differs; refusing unverified package install.'
+    }}
+  }}
   foreach ($rel in @('version.json', 'VERSION', 'package.json', 'package-lock.json', 'README.md', 'Start-Dktx-Local.cmd', 'Start-Dktx-Local.ps1', 'Deploy-To-Linux-Vps.cmd', 'Deploy-To-Linux-Vps.ps1')) {{
     $srcFile = Join-Path $staged $rel
     if (Test-Path $srcFile) {{
@@ -71,21 +79,12 @@ if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 
       Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
     }}
   }}
-  $newHash = if (Test-Path $prevLock) {{ (Get-FileHash -Path $prevLock -Algorithm SHA256).Hash }} else {{ '' }}
-  if ((-not (Test-Path (Join-Path $wsDst 'node_modules')) -or ($prevHash -ne $newHash)) -and (Get-Command npm -ErrorAction SilentlyContinue)) {{
-    $isSourceRepo = Test-Path (Join-Path $wsDst 'apps\web\src\App.tsx')
-    $npmArgs = if ($isSourceRepo) {{ 'ci --no-audit --no-fund' }} else {{ 'ci --omit=dev --no-audit --no-fund' }}
-    Push-Location $wsDst
-    $prevPref = $ErrorActionPreference
-    try {{
-      $ErrorActionPreference = 'Continue'
-      & cmd.exe /d /s /c ""npm $npmArgs"" | Out-Null
-    }} catch {{
-      # Fall back silently; LocalServerManager will retry dependency install on startup if needed.
-    }} finally {{
-      $ErrorActionPreference = $prevPref
-      Pop-Location
+  if (Test-Path $stagedNodeModules) {{
+    $dstNodeModules = Join-Path $wsDst 'node_modules'
+    if (Test-Path $dstNodeModules) {{
+      Remove-Item -Path $dstNodeModules -Recurse -Force
     }}
+    Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules -Recurse -Force
   }}
 }}
 Start-Process -FilePath $exeDst | Out-Null

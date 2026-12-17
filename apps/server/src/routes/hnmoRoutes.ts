@@ -101,7 +101,10 @@ export function createHnmoRouter(services: AppServices): Router {
 
     const bridgeBaseUrl =
       typeof body.bridgeBaseUrl === 'string' ? body.bridgeBaseUrl.trim() : '';
-    const validation = validatePrivateBridgeUrl(bridgeBaseUrl, true);
+    const validation = validatePrivateBridgeUrl(bridgeBaseUrl, {
+      allowLoopback: true,
+      allowedTailnetSuffix: services.config.tailnetSuffix,
+    });
     if (!validation.valid) {
       res.status(400).json({
         error: validation.reason ?? 'Invalid private HNMO Bridge URL.',
@@ -128,6 +131,7 @@ export function createHnmoRouter(services: AppServices): Router {
         bridgeBaseUrl,
         hostToken,
         enabled,
+        allowedTailnetSuffix: services.config.tailnetSuffix,
       });
 
       services.repos.audit.log({

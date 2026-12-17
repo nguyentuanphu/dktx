@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   canPerform,
+  extractTailnetSuffix,
   validatePrivateBridgeUrl,
   type AccountUsageReport,
   type DashboardSummary,
@@ -143,6 +144,9 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
   const [syncStatusMsg, setSyncStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const [tailnetSuffix, setTailnetSuffix] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? extractTailnetSuffix(window.location.hostname) : null,
+  );
 
   // Fleet filters
   const [search, setSearch] = useState('');
@@ -164,8 +168,18 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
     }
     setError(null);
     try {
-      const data = await api.getDashboard();
+      const [data, setup] = await Promise.all([
+        api.getDashboard(),
+        api.getSetupStatus().catch(() => null),
+      ]);
       setDashboard(data);
+      if (setup) {
+        const discoveredSuffix =
+          setup.tailnetSuffix ?? extractTailnetSuffix(setup.tailscale.dnsName);
+        if (discoveredSuffix) {
+          setTailnetSuffix(discoveredSuffix);
+        }
+      }
       setLastRefreshedAt(new Date().toISOString());
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load dashboard summary.');
@@ -1068,7 +1082,11 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                           ? `http://${bestIp.ip}:${st.ports.admin}/`
                           : null);
                       const adminUrlSafe =
-                        adminCandidate && validatePrivateBridgeUrl(adminCandidate, true).valid
+                        adminCandidate &&
+                        validatePrivateBridgeUrl(adminCandidate, {
+                          allowLoopback: true,
+                          allowedTailnetSuffix: tailnetSuffix,
+                        }).valid
                           ? adminCandidate
                           : null;
                       return (

@@ -37,6 +37,7 @@ function defaultDeviceLabel(): string {
  * and passwordless / 2FA WebAuthn Passkey login.
  */
 export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginPageProps) {
+  const [setupToken, setSetupToken] = useState('');
   const [loginName, setLoginName] = useState(bootstrapRequired ? 'admin' : '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -96,6 +97,11 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     event.preventDefault();
     setError(null);
 
+    const trimmedToken = setupToken.trim();
+    if (!trimmedToken) {
+      setError('One-time setup token is required (check the local startup console or bootstrap.token file).');
+      return;
+    }
     const trimmedName = loginName.trim();
     if (trimmedName.length < 3) {
       setError('Admin login name must be at least 3 characters.');
@@ -122,6 +128,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     setBusy(true);
     try {
       const result = await api.bootstrapAdmin({
+        setupToken: trimmedToken,
         loginName: trimmedName,
         password,
         deviceLabel: deviceLabel.trim() || defaultDeviceLabel(),
@@ -345,6 +352,22 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
         {bootstrapRequired ? (
           <form onSubmit={(e) => void handleBootstrap(e)} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            <div className="dktx-field">
+              <label htmlFor="boot-setup-token" className="dktx-label">
+                One-time setup token (from host startup log / 0600 bootstrap.token)
+              </label>
+              <input
+                id="boot-setup-token"
+                type="password"
+                className="dktx-input"
+                autoComplete="one-time-code"
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                disabled={busy}
+                required
+              />
+            </div>
+
             <div className="dktx-field">
               <label htmlFor="boot-login" className="dktx-label">
                 Administrator login name

@@ -29,6 +29,7 @@ public sealed record HvrReleaseManifest(
     [property: JsonPropertyName("releaseDate")] string ReleaseDate,
     [property: JsonPropertyName("commit")] string Commit,
     [property: JsonPropertyName("keyId")] string KeyId,
+    [property: JsonPropertyName("lockfileSha256")] string? LockfileSha256,
     [property: JsonPropertyName("notes")] HvrManifestNotes? Notes,
     [property: JsonPropertyName("assets")] HvrManifestAssets Assets);
 
@@ -46,7 +47,8 @@ public sealed record HvrUpdateCheckResult(
     string? DownloadExeUrl,
     string? ExpectedZipSha256,
     long ExpectedZipSize,
-    string? StatusMessage);
+    string StatusMessage,
+    string? ExpectedLockfileSha256 = null);
 
 public sealed record HvrStagedBundleResult(
     bool Ok,
@@ -61,7 +63,8 @@ public sealed record HvrStagedBundleResult(
 /// </summary>
 public static partial class HvrUpdater
 {
-    public const string DefaultFeedUrl = "https://hnmo.au/api/hvr/latest";
+    public const string DefaultHubOrigin = "https://hnmo.au";
+    public const string DefaultFeedUrl = $"{DefaultHubOrigin}/api/hvr/latest";
     public const string ManifestSignDomain = "HNMO-HVR-MANIFEST-V1\n";
     private const int MaxManifestBytes = 512 * 1024;
     private const int MaxSignatureBytes = 8 * 1024;
@@ -153,18 +156,31 @@ public static partial class HvrUpdater
         CancellationToken ct = default)
     {
         var targetFeed = string.IsNullOrWhiteSpace(feedUrl) ? DefaultFeedUrl : feedUrl.Trim();
-        var pubPem = string.IsNullOrWhiteSpace(trustedPublicKeyPem)
-            ? Ed25519Verifier.PinnedHubPublicKeyPem
-            : trustedPublicKeyPem;
+        var usingCompiledPin = string.IsNullOrWhiteSpace(trustedPublicKeyPem);
+        var pubPem = usingCompiledPin
+            ? Ed25519Verifier.PinnedHvrPublicKeyPem
+            : trustedPublicKeyPem!;
 
         if (!IsSafeRemoteUrl(targetFeed, allowLoopbackForTests))
         {
             return Failure(currentVersion, "Update feed URL must use HTTPS.");
         }
 
+        if (Ed25519Verifier.IsPlaceholderPublicKey(pubPem) ||
+            (usingCompiledPin && Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrKeyId)))
+        {
+            return Failure(currentVersion, "Pinned HVR Ed25519 release public key is not configured yet (placeholder). Automatic updates are disabled.");
+        }
+
         if (!Ed25519Verifier.TryParseSpkiPem(pubPem, out var pubRaw, out var expectedKeyId))
         {
             return Failure(currentVersion, "Pinned Ed25519 release public key is invalid.");
+        }
+
+        if (usingCompiledPin &&
+            !string.Equals(expectedKeyId, Ed25519Verifier.PinnedHvrKeyId, StringComparison.OrdinalIgnoreCase))
+        {
+            return Failure(currentVersion, "Pinned HVR Ed25519 key ID mismatch.");
         }
 
         LatestFeedDto? feed;
@@ -206,6 +222,12 @@ public static partial class HvrUpdater
         if (feed is null || !TryParseSemVer(feed.TagName, out _))
         {
             return Failure(currentVersion, "Update feed returned an invalid version payload.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(feed.KeyId) &&
+            !string.Equals(feed.KeyId, expectedKeyId, StringComparison.OrdinalIgnoreCase))
+        {
+            return Failure(currentVersion, "Update feed key ID does not match the pinned HVR signing key.");
         }
 
         if (!IsSafeRemoteUrl(feed.ManifestUrl, allowLoopbackForTests) ||
@@ -294,6 +316,8 @@ public static partial class HvrUpdater
             !string.Equals(manifest.Channel, "official", StringComparison.Ordinal) ||
             !string.Equals(manifest.Version, feed.TagName, StringComparison.Ordinal) ||
             !string.Equals(manifest.KeyId, expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(manifest.LockfileSha256) ||
+            !Sha256Regex().IsMatch(manifest.LockfileSha256) ||
             manifest.Assets?.WindowsZip is null ||
             !Sha256Regex().IsMatch(manifest.Assets.WindowsZip.Sha256) ||
             manifest.Assets.WindowsZip.Size <= 0)
@@ -322,6 +346,7 @@ public static partial class HvrUpdater
             DownloadExeUrl: IsSafeRemoteUrl(feed.Downloads?.WindowsExe, allowLoopbackForTests) ? feed.Downloads?.WindowsExe : null,
             ExpectedZipSha256: manifest.Assets.WindowsZip.Sha256.ToLowerInvariant(),
             ExpectedZipSize: manifest.Assets.WindowsZip.Size,
+            ExpectedLockfileSha256: manifest.LockfileSha256.ToLowerInvariant(),
             StatusMessage: updateAvailable
                 ? $"Verified update v{manifest.Version} available (current v{currentVersion})."
                 : $"Already running the latest HVR release (v{currentVersion}).");
@@ -441,6 +466,28 @@ public static partial class HvrUpdater
                 return new HvrStagedBundleResult(false, null, null, "Extracted update package does not contain HVR.exe.");
             }
 
+            if (!string.IsNullOrWhiteSpace(check.ExpectedLockfileSha256))
+            {
+                var stagedLock = Path.Combine(stagedRoot, "package-lock.json");
+                if (!File.Exists(stagedLock))
+                {
+                    TryDeleteDir(versionDir);
+                    return new HvrStagedBundleResult(false, null, null, "Extracted update package does not contain package-lock.json.");
+                }
+
+                string actualLockHash;
+                await using (var lockStream = File.OpenRead(stagedLock))
+                {
+                    actualLockHash = Convert.ToHexStringLower(await SHA256.HashDataAsync(lockStream, ct).ConfigureAwait(false));
+                }
+
+                if (!string.Equals(actualLockHash, check.ExpectedLockfileSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteDir(versionDir);
+                    return new HvrStagedBundleResult(false, null, null, "Extracted package-lock.json does not match signed lockfileSha256.");
+                }
+            }
+
             return new HvrStagedBundleResult(true, stagedRoot, stagedExe, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -465,7 +512,8 @@ public static partial class HvrUpdater
             DownloadExeUrl: null,
             ExpectedZipSha256: null,
             ExpectedZipSize: 0,
-            StatusMessage: message);
+            StatusMessage: message,
+            ExpectedLockfileSha256: null);
 
     private static async Task<byte[]> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
     {
@@ -508,6 +556,7 @@ public static partial class HvrUpdater
 
     private sealed record LatestFeedDto(
         [property: JsonPropertyName("tag_name")] string? TagName,
+        [property: JsonPropertyName("key_id")] string? KeyId,
         [property: JsonPropertyName("manifest_url")] string? ManifestUrl,
         [property: JsonPropertyName("signature_url")] string? SignatureUrl,
         [property: JsonPropertyName("downloads")] FeedDownloadsDto? Downloads);

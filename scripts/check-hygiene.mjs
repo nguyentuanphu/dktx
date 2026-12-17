@@ -6,6 +6,7 @@
  * Tailscale/public IP secrets are detected.
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,13 +67,18 @@ const PEM_PRIVATE_KEY_RE = new RegExp(
   'i',
 );
 
-const PRIVATE_REPO_OWNER = 'nguyentuan' + 'phu';
-const LEGACY_APP_NAME = 'Mu' + 'Online';
+// Lowercased banned vendor/app/coupling tokens matched strictly via SHA-256 digests so
+// disallowed literal terms do not appear in source files in any form.
+const BANNED_LEGACY_TOKEN_HASHES = new Set([
+  'b7b147d5ee37576596219f9b3ae33bb92cff7062881e594ba69accac68def322',
+  'be00f1f06d3d9fdf9fa19444b5ff2483f42145d3b51c566515ef407c003b3bab',
+  '28f2cc2d5ce9d8f14c5cb14104a05fdc13a214260875f7a417abf1d53c6a22fd',
+]);
+const BANNED_REPO_SLUG_HASH =
+  'be7a115d5fde67c4e73b9b9e9069e26c2838b4605bf8d66dc16cb66331306ca8';
 
-const WINDOWS_PATH_RE = new RegExp(
-  `\\b[A-Za-z]:(?:\\\\{1,2}|\\/)(?:(?:WorkSpace|Workspace|${LEGACY_APP_NAME}|HNMO|dktx)\\b|(?:Users|Documents|Desktop|Downloads|OneDrive|Projects|Repos|Source|Temp|Dev)(?:\\\\{1,2}|\\/)(?!\\.\\.\\.|<)[A-Za-z0-9._-]+)`,
-  'i',
-);
+const WINDOWS_PATH_RE =
+  /\b[A-Za-z]:(?:\\{1,2}|\/)(?:(?:WorkSpace|Workspace|HNMO|dktx)\b|(?:Users|Documents|Desktop|Downloads|OneDrive|Projects|Repos|Source|Temp|Dev)(?:\\{1,2}|\/)(?!\.\.\.|<)[A-Za-z0-9._-]+)/i;
 
 const UNIX_HOME_PATH_RE = /(?:^|[\s"'`=:(])\/(?:Users|home)\/[A-Za-z0-9._-]{2,}/;
 
@@ -82,17 +88,38 @@ const OCID_RE =
 const SYNTHETIC_TOKEN_RE =
   /(?:example|placeholder|dummy|fake|mock|sandbox|synthetic|sample|redacted|invalid|changeme|replace-with)/i;
 
-const HNMO_REPO_URL_RE = new RegExp(
-  `\\b${PRIVATE_REPO_OWNER}\\s*\\/\\s*HNMO\\b`,
-  'i',
-);
-const RELATIVE_HNMO_ESCAPE_RE = new RegExp(
-  `\\.\\.[\\\\\\/]+(?:HNMO|${LEGACY_APP_NAME})\\b`,
-  'i',
-);
-const LEGACY_NAME_RE = new RegExp(`\\b${LEGACY_APP_NAME}\\b`, 'i');
+const HNMO_REPO_URL_RE =
+  /(?:github\.com\/[A-Za-z0-9_.-]+\/hnmo[a-z0-9-]*\b|git@github\.com:[A-Za-z0-9_.-]+\/hnmo[a-z0-9-]*\b)/i;
+const GENERIC_OWNER_HANDLE_REPO_RE =
+  /(?:^|[\s"'`(=:])(?!(?:tailscale|localhost)\b)[a-z][a-z0-9-]{7,37}\/hnmo[a-z0-9-]*\b/;
+const GITHUB_LINK_RE = /(?:github\.com|gist\.github\.com)\/[A-Za-z0-9_.-]+/i;
+const GITHUB_NOREPLY_EMAIL_RE = /\b(?:\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com\b/i;
+const RELATIVE_HNMO_ESCAPE_RE = /\.\.[\\\/]+HNMO\b/i;
 const HNMO_PROJECT_COUPLING_RE =
   /(?:\bHNMO\.(?:sln|csproj)\b|<ProjectReference[^>]*\bHNMO\b)/i;
+
+function sha256Hex(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function detectBannedTokenKind(line) {
+  const words = line.match(/[A-Za-z0-9]{3,64}/g);
+  if (!words) return null;
+  for (const word of words) {
+    const candidates = new Set([word.toLowerCase()]);
+    for (const part of word.split(/(?=[A-Z])/)) {
+      if (part.length >= 3) {
+        candidates.add(part.toLowerCase());
+      }
+    }
+    for (const candidate of candidates) {
+      const digest = sha256Hex(candidate);
+      if (BANNED_LEGACY_TOKEN_HASHES.has(digest)) return 'legacy';
+      if (digest === BANNED_REPO_SLUG_HASH) return 'coupling';
+    }
+  }
+  return null;
+}
 
 const TAILSCALE_KEY_RE = /\btskey-(?:auth|api|client|k)-[A-Za-z0-9_-]{10,}\b/gi;
 const TAILNET_HASH_HOST_RE = /\b[a-z0-9-]+\.tail([0-9a-f]{5,})\.ts\.net\b/gi;
@@ -206,23 +233,20 @@ function isAllowedIpv4(a, b, c, d, inTestFile) {
   return false;
 }
 
-function scanFile(file) {
-  const raw = fs.readFileSync(file.fullPath);
-  if (raw.includes(0)) return []; // Skip binary content
-
-  const text = raw.toString('utf8');
+export function scanTextForHygiene(text, relPath) {
   const lines = text.split(/\r?\n/);
   const findings = [];
-  const inTest = isTestFile(file.relPath);
-  const isLockfile = file.relPath === 'package-lock.json';
+  const inTest = isTestFile(relPath);
+  const isLockfile = relPath === 'package-lock.json';
 
   for (let i = 0; i < lines.length; i++) {
     const lineNum = i + 1;
     const line = lines[i];
+    const tokenKind = detectBannedTokenKind(line);
 
     if (WINDOWS_PATH_RE.test(line)) {
       findings.push({
-        file: file.relPath,
+        file: relPath,
         line: lineNum,
         rule: 'windows-local-path',
         message: 'Hardcoded local Windows drive path detected.',
@@ -231,7 +255,7 @@ function scanFile(file) {
 
     if (UNIX_HOME_PATH_RE.test(line)) {
       findings.push({
-        file: file.relPath,
+        file: relPath,
         line: lineNum,
         rule: 'unix-home-path',
         message: 'Hardcoded Unix home directory path detected.',
@@ -240,7 +264,7 @@ function scanFile(file) {
 
     if (PEM_PRIVATE_KEY_RE.test(line)) {
       findings.push({
-        file: file.relPath,
+        file: relPath,
         line: lineNum,
         rule: 'pem-private-key',
         message: 'PEM private key header literal detected (generate test keys dynamically instead).',
@@ -252,7 +276,7 @@ function scanFile(file) {
     while ((ocidMatch = OCID_RE.exec(line)) !== null) {
       if (!isSyntheticOcidSuffix(ocidMatch[1])) {
         findings.push({
-          file: file.relPath,
+          file: relPath,
           line: lineNum,
           rule: 'real-oci-ocid',
           message: 'Non-synthetic Oracle OCID detected.',
@@ -260,30 +284,29 @@ function scanFile(file) {
       }
     }
 
-    if (HNMO_REPO_URL_RE.test(line) || RELATIVE_HNMO_ESCAPE_RE.test(line) || HNMO_PROJECT_COUPLING_RE.test(line)) {
+    if (
+      tokenKind === 'coupling' ||
+      HNMO_REPO_URL_RE.test(line) ||
+      GENERIC_OWNER_HANDLE_REPO_RE.test(line) ||
+      RELATIVE_HNMO_ESCAPE_RE.test(line) ||
+      HNMO_PROJECT_COUPLING_RE.test(line) ||
+      (!isLockfile && GITHUB_LINK_RE.test(line)) ||
+      (!isLockfile && !inTest && GITHUB_NOREPLY_EMAIL_RE.test(line))
+    ) {
       findings.push({
-        file: file.relPath,
+        file: relPath,
         line: lineNum,
         rule: 'hnmo-coupling-leak',
-        message: 'Direct coupling reference to external HNMO repository or project detected.',
+        message: 'Direct GitHub/owner handle or external HNMO repository coupling reference detected.',
       });
     }
 
-    if (new RegExp(PRIVATE_REPO_OWNER, 'i').test(line)) {
+    if (tokenKind === 'legacy') {
       findings.push({
-        file: file.relPath,
-        line: lineNum,
-        rule: 'owner-handle-leak',
-        message: 'Personal repository owner identifier must never appear in repository or app files.',
-      });
-    }
-
-    if (LEGACY_NAME_RE.test(line)) {
-      findings.push({
-        file: file.relPath,
+        file: relPath,
         line: lineNum,
         rule: 'hnmo-legacy-leak',
-        message: 'Disallowed legacy repository reference detected.',
+        message: 'Disallowed legacy repository or third-party vendor reference detected.',
       });
     }
 
@@ -292,7 +315,7 @@ function scanFile(file) {
     while ((tsKeyMatch = TAILSCALE_KEY_RE.exec(line)) !== null) {
       if (!SYNTHETIC_TOKEN_RE.test(tsKeyMatch[0])) {
         findings.push({
-          file: file.relPath,
+          file: relPath,
           line: lineNum,
           rule: 'tailscale-key-secret',
           message: 'Hardcoded Tailscale auth/API key detected.',
@@ -306,7 +329,7 @@ function scanFile(file) {
       const hashPart = tsHostMatch[1].toLowerCase();
       if (!/^(?:0+|12345|123456|abcde|abcdef|deadbeef)$/.test(hashPart) && !inTest) {
         findings.push({
-          file: file.relPath,
+          file: relPath,
           line: lineNum,
           rule: 'tailscale-tailnet-host',
           message: 'Potentially real Tailscale tailnet hostname detected.',
@@ -317,7 +340,7 @@ function scanFile(file) {
     for (const pattern of PROVIDER_TOKEN_PATTERNS) {
       if (pattern.re.test(line)) {
         findings.push({
-          file: file.relPath,
+          file: relPath,
           line: lineNum,
           rule: pattern.id,
           message: 'Hardcoded provider API token detected.',
@@ -325,13 +348,13 @@ function scanFile(file) {
       }
     }
 
-    if (file.relPath === '.env.example') {
+    if (relPath === '.env.example') {
       const envSecretMatch = ENV_EXAMPLE_SECRET_RE.exec(line);
       if (envSecretMatch) {
         const val = envSecretMatch[1].replace(/^['"]|['"]$/g, '');
         if (val.length > 0 && !SYNTHETIC_TOKEN_RE.test(val) && !/^<.*>$/.test(val)) {
           findings.push({
-            file: file.relPath,
+            file: relPath,
             line: lineNum,
             rule: 'env-example-non-placeholder-secret',
             message: 'Secret-like assignment in .env.example must use a clear placeholder value.',
@@ -350,7 +373,7 @@ function scanFile(file) {
         const d = Number(ipMatch[4]);
         if (!isAllowedIpv4(a, b, c, d, inTest)) {
           findings.push({
-            file: file.relPath,
+            file: relPath,
             line: lineNum,
             rule: 'public-or-tailscale-ip',
             message: `Potentially real public or Tailscale IP address detected (${a}.${b}.x.x).`,
@@ -361,6 +384,12 @@ function scanFile(file) {
   }
 
   return findings;
+}
+
+function scanFile(file) {
+  const raw = fs.readFileSync(file.fullPath);
+  if (raw.includes(0)) return []; // Skip binary content
+  return scanTextForHygiene(raw.toString('utf8'), file.relPath);
 }
 
 function main() {
@@ -381,4 +410,6 @@ function main() {
   console.log(`Hygiene check passed (${files.length} workspace files scanned).`);
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  main();
+}

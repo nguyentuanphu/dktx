@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { extractTailnetSuffix, normalizeTailnetSuffix } from '@dktx/shared';
 
 export interface ServerConfig {
   host: string;
@@ -6,9 +7,12 @@ export interface ServerConfig {
   dataDir: string;
   dbPath: string;
   masterKeyPath: string;
+  setupTokenPath: string;
   rpId: string;
   rpName: string;
   rpOrigin: string;
+  allowedOrigins: string[];
+  tailnetSuffix: string | null;
   sessionIdleMs: number;
   sessionAbsoluteMs: number;
   syncIntervalMs: number;
@@ -68,6 +72,11 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     readOptionalEnv(process.env.DKTX_MASTER_KEY_PATH) ??
     path.join(dataDir, 'master.key');
 
+  const setupTokenPath =
+    overrides.setupTokenPath ??
+    readOptionalEnv(process.env.DKTX_SETUP_TOKEN_PATH) ??
+    path.join(dataDir, 'bootstrap.token');
+
   const rpId =
     overrides.rpId ?? readOptionalEnv(process.env.DKTX_RP_ID) ?? 'localhost';
   const rpName =
@@ -77,6 +86,22 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
 
   const envRpOrigin = readOptionalEnv(process.env.DKTX_RP_ORIGIN);
   const rpOrigin = overrides.rpOrigin ?? envRpOrigin ?? `http://${rpId}:${port}`;
+
+  const rawAllowedOrigins = readOptionalEnv(process.env.DKTX_ALLOWED_ORIGINS);
+  const allowedOrigins =
+    overrides.allowedOrigins ??
+    (rawAllowedOrigins
+      ? rawAllowedOrigins
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : []);
+
+  const explicitTailnet = readOptionalEnv(process.env.DKTX_TAILNET_SUFFIX);
+  const tailnetSuffix =
+    overrides.tailnetSuffix !== undefined
+      ? normalizeTailnetSuffix(overrides.tailnetSuffix)
+      : normalizeTailnetSuffix(explicitTailnet) ?? extractTailnetSuffix(rpId);
 
   const sessionIdleMs =
     overrides.sessionIdleMs ??
@@ -159,9 +184,12 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     dataDir,
     dbPath,
     masterKeyPath,
+    setupTokenPath,
     rpId,
     rpName,
     rpOrigin,
+    allowedOrigins,
+    tailnetSuffix,
     sessionIdleMs,
     sessionAbsoluteMs,
     syncIntervalMs,

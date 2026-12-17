@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   canPerform,
+  DEFAULT_HVR_LINUX_DOWNLOAD_URL,
+  DEFAULT_HVR_UPDATE_FEED_URL,
   type AutoDiscoveryReport,
   type DiscoveredHnmoEndpoint,
   type HvrUpdateStatus,
@@ -53,6 +55,19 @@ type PendingWizardDialog =
       description: string;
       confirmLabel: string;
       requiredTargetName: string;
+    }
+  | {
+      kind: 'apply_discovery';
+      matches: Array<{
+        instanceId: string;
+        tailscaleIp?: string | null;
+        tailscaleHostname?: string | null;
+        tailscaleNodeId?: string | null;
+      }>;
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName: string;
     };
 
 function statusBadge(done: boolean, doneLabel = 'Ready', pendingLabel = 'To do') {
@@ -76,13 +91,14 @@ export function SetupGuidePage({
   onFleetChanged,
 }: SetupGuidePageProps) {
   const isAdmin = canPerform(user.role, 'oci:account_write');
-  const canApplyMatches = canPerform(user.role, 'instance:power');
+  const canApplyMatches = canPerform(user.role, 'oci:account_write');
   const canPair = canPerform(user.role, 'devices:manage');
 
   const [setupStatus, setSetupStatus] = useState<SetupChecklistStatus | null>(null);
   const [helperStatus, setHelperStatus] = useState<HelperBridgeStatus | null>(null);
   const [localHnmo, setLocalHnmo] = useState<LocalHnmoDetection | null>(null);
   const [discovery, setDiscovery] = useState<AutoDiscoveryReport | null>(null);
+  const [selectedMatchIds, setSelectedMatchIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [discovering, setDiscovering] = useState(false);
   const [applyingMatches, setApplyingMatches] = useState(false);
@@ -113,6 +129,7 @@ export function SetupGuidePage({
           helperBridge.detectLocalHnmo().catch(() => null),
         ]);
         setDiscovery(report);
+        setSelectedMatchIds(report.suggestedInstanceMatches.map((m) => m.instanceId));
         if (helperLocal) {
           setLocalHnmo(helperLocal);
         }
@@ -203,31 +220,34 @@ export function SetupGuidePage({
     }
   };
 
-  const handleApplyMatches = async () => {
+  const handleApplyMatches = () => {
     if (!discovery || discovery.suggestedInstanceMatches.length === 0 || !canApplyMatches) return;
-    setApplyingMatches(true);
-    try {
-      const res = await api.applyDiscoveryMatches(
-        discovery.suggestedInstanceMatches.map((m) => ({
-          instanceId: m.instanceId,
-          tailscaleIp: m.tailscaleIp,
-          tailscaleHostname: m.tailscaleHostname,
-        })),
-      );
-      onFleetChanged?.();
+    const chosen = discovery.suggestedInstanceMatches.filter((m) =>
+      selectedMatchIds.includes(m.instanceId),
+    );
+    if (chosen.length === 0) {
       setBanner({
-        kind: 'success',
-        text: `Updated Tailscale address for ${res.updatedCount} VPS instance(s). SSH, RDP, and HNMO links can now auto-fill immediately.`,
+        kind: 'info',
+        text: 'Select at least one verified Tailscale match to apply.',
       });
-      await runDiscovery(true);
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        text: err instanceof ApiError ? err.message : 'Failed to apply Tailscale VPS matches.',
-      });
-    } finally {
-      setApplyingMatches(false);
+      return;
     }
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'apply_discovery',
+      matches: chosen.map((m) => ({
+        instanceId: m.instanceId,
+        tailscaleIp: m.tailscaleIp,
+        tailscaleHostname: m.tailscaleHostname,
+        tailscaleNodeId: m.peerNodeId ?? null,
+      })),
+      title: `Approve & Apply ${chosen.length} Tailscale Match(es)`,
+      description: `Review each machine identity carefully before binding private mesh addresses: ${chosen
+        .map((m) => `${m.displayName} <- ${m.peerHostName} (${m.tailscaleIp}, via ${m.matchBasis})`)
+        .join('; ')}.`,
+      confirmLabel: 'Verify 2FA & Apply Matches',
+      requiredTargetName: 'apply-discovery',
+    });
   };
 
   const handleOpenAdminTunnel = async (ep: DiscoveredHnmoEndpoint) => {
@@ -343,6 +363,19 @@ export function SetupGuidePage({
         });
         if (res.restarted) {
           waitForRestartAndReload();
+        }
+      } else if (pendingDialog.kind === 'apply_discovery') {
+        setApplyingMatches(true);
+        try {
+          const res = await api.applyDiscoveryMatches(pendingDialog.matches, proof);
+          onFleetChanged?.();
+          setBanner({
+            kind: 'success',
+            text: `Updated verified Tailscale identity for ${res.updatedCount} VPS instance(s).`,
+          });
+          await runDiscovery(true);
+        } finally {
+          setApplyingMatches(false);
         }
       }
       setPendingDialog(null);
@@ -490,7 +523,7 @@ export function SetupGuidePage({
           <div>
             <h2 className="dktx-card-title">HVR Software Updates (Ed25519 Verified Auto-Update)</h2>
             <div className="dktx-hint">
-              Checks your Cloudflare R2 release feed (<code className="dktx-code">hnmo.au/api/hvr/latest</code>) and verifies Ed25519 signatures + SHA-256 checksums before updating.
+              Checks your Cloudflare R2 release feed (<code className="dktx-code">{DEFAULT_HVR_UPDATE_FEED_URL}</code>) and verifies Ed25519 signatures + SHA-256 checksums before updating.
             </div>
           </div>
           {updateStatus?.updateAvailable ? (
@@ -598,7 +631,7 @@ export function SetupGuidePage({
           {updateStatus?.updateAvailable && updateStatus.platform === 'linux' && !updateStatus.canSelfUpdateServer && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <code className="dktx-code">
-                curl -fsSL https://hnmo.au/download/hvr?asset=linux -o /tmp/hvr.tar.gz &amp;&amp; sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz &amp;&amp; sudo systemctl restart dktx
+                curl -fsSL {DEFAULT_HVR_LINUX_DOWNLOAD_URL} -o /tmp/hvr.tar.gz &amp;&amp; sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz &amp;&amp; sudo systemctl restart dktx
               </code>
               <button
                 type="button"
@@ -606,7 +639,7 @@ export function SetupGuidePage({
                 onClick={() =>
                   void copyText(
                     'linuxUpd',
-                    'curl -fsSL https://hnmo.au/download/hvr?asset=linux -o /tmp/hvr.tar.gz && sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz && sudo systemctl restart dktx',
+                    `curl -fsSL ${DEFAULT_HVR_LINUX_DOWNLOAD_URL} -o /tmp/hvr.tar.gz && sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz && sudo systemctl restart dktx`,
                   )
                 }
               >
@@ -694,28 +727,53 @@ export function SetupGuidePage({
                   Suggested Tailscale ↔ Oracle VPS Matches ({discovery.suggestedInstanceMatches.length})
                 </div>
                 <div className="dktx-hint" style={{ fontSize: 12 }}>
-                  Matched automatically by instance name &amp; Tailscale host name so SSH, RDP &amp; HNMO know the private IP.
+                  Matched strictly by exact Tailscale node ID, full hostname + tailnet suffix, or verified IP. Review and approve with Administrator 2FA.
                 </div>
               </div>
               {canApplyMatches && (
                 <button
                   type="button"
                   className="dktx-btn dktx-btn-primary dktx-btn-sm"
-                  disabled={applyingMatches}
-                  onClick={() => void handleApplyMatches()}
+                  disabled={applyingMatches || selectedMatchIds.length === 0}
+                  onClick={handleApplyMatches}
                 >
-                  {applyingMatches ? 'Applying…' : '✓ Apply All Tailscale IPs in 1 Click'}
+                  {applyingMatches
+                    ? 'Applying…'
+                    : `✓ Approve & Apply Selected (${selectedMatchIds.length})`}
                 </button>
               )}
             </div>
-            <ul style={{ margin: '10px 0 0', paddingLeft: 18, fontSize: 13 }}>
-              {discovery.suggestedInstanceMatches.map((m) => (
-                <li key={m.instanceId}>
-                  <strong>{m.displayName}</strong> ← Tailscale peer <code>{m.peerHostName}</code> (
-                  <code className="dktx-code">{m.tailscaleIp}</code>
-                  {m.tailscaleHostname ? ` / ${m.tailscaleHostname}` : ''})
-                </li>
-              ))}
+            <ul style={{ margin: '10px 0 0', paddingLeft: 0, listStyle: 'none', fontSize: 13, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {discovery.suggestedInstanceMatches.map((m) => {
+                const checked = selectedMatchIds.includes(m.instanceId);
+                return (
+                  <li key={m.instanceId}>
+                    <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!canApplyMatches}
+                        onChange={(e) => {
+                          setSelectedMatchIds((prev) =>
+                            e.target.checked
+                              ? prev.includes(m.instanceId)
+                                ? prev
+                                : [...prev, m.instanceId]
+                              : prev.filter((id) => id !== m.instanceId),
+                          );
+                        }}
+                      />
+                      <span>
+                        <strong>{m.displayName}</strong> ← Tailscale peer <code>{m.peerHostName}</code> (
+                        <code className="dktx-code">{m.tailscaleIp}</code>
+                        {m.tailscaleHostname ? ` / ${m.tailscaleHostname}` : ''}
+                        {m.peerNodeId ? ` · node ${m.peerNodeId}` : ''}) ·{' '}
+                        <span className="dktx-badge dktx-badge-info">{m.matchBasis}</span>
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
@@ -1129,7 +1187,9 @@ export function SetupGuidePage({
         description={pendingDialog?.description}
         confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Continue'}
         requiredTargetName={
-          pendingDialog?.kind === 'seed_sandbox' || pendingDialog?.kind === 'apply_linux_update'
+          pendingDialog?.kind === 'seed_sandbox' ||
+          pendingDialog?.kind === 'apply_linux_update' ||
+          pendingDialog?.kind === 'apply_discovery'
             ? pendingDialog.requiredTargetName
             : undefined
         }

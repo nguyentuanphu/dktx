@@ -150,6 +150,7 @@ export interface UpsertInstanceInput {
   lifecycleState: VpsLifecycleState;
   tailscaleIp?: string | null;
   tailscaleHostname?: string | null;
+  tailscaleNodeId?: string | null;
   privateIp?: string | null;
   publicIp?: string | null;
   sshPort?: number;
@@ -1294,6 +1295,7 @@ export class InstancesRepository {
       lifecycleState: String(row.lifecycle_state) as VpsLifecycleState,
       tailscaleIp: asNullableString(row.tailscale_ip),
       tailscaleHostname: asNullableString(row.tailscale_hostname),
+      tailscaleNodeId: asNullableString(row.tailscale_node_id),
       privateIp: asNullableString(row.private_ip),
       publicIp: asNullableString(row.public_ip),
       sshPort: Number(row.ssh_port),
@@ -1332,6 +1334,7 @@ export class InstancesRepository {
             os_type = ?, os_name = ?, lifecycle_state = ?,
             tailscale_ip = COALESCE(?, tailscale_ip),
             tailscale_hostname = COALESCE(?, tailscale_hostname),
+            tailscale_node_id = COALESCE(?, tailscale_node_id),
             private_ip = ?, public_ip = ?,
             is_always_free_candidate = ?, windows_license_notice = ?,
             idle_risk_json = ?, last_seen_at = ?, updated_at = ?
@@ -1350,6 +1353,7 @@ export class InstancesRepository {
           input.lifecycleState,
           input.tailscaleIp ?? null,
           input.tailscaleHostname ?? null,
+          input.tailscaleNodeId ?? null,
           input.privateIp ?? null,
           input.publicIp ?? null,
           input.isAlwaysFreeCandidate !== undefined
@@ -1383,12 +1387,12 @@ export class InstancesRepository {
           id, oracle_account_id, compartment_id, compartment_name, region,
           oci_instance_id, display_name, shape, ocpus, memory_gb,
           os_type, os_name, lifecycle_state,
-          tailscale_ip, tailscale_hostname, private_ip, public_ip,
+          tailscale_ip, tailscale_hostname, tailscale_node_id, private_ip, public_ip,
           ssh_port, ssh_username, rdp_port, rdp_username,
           is_always_free_candidate, windows_license_notice,
           tls_check_url, tls_cert_expires_at, idle_risk_json,
           last_seen_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1406,6 +1410,7 @@ export class InstancesRepository {
         input.lifecycleState,
         input.tailscaleIp ?? null,
         input.tailscaleHostname ?? null,
+        input.tailscaleNodeId ?? null,
         input.privateIp ?? null,
         input.publicIp ?? null,
         input.sshPort ?? 22,
@@ -1484,6 +1489,7 @@ export class InstancesRepository {
     patch: Partial<{
       tailscaleIp: string | null;
       tailscaleHostname: string | null;
+      tailscaleNodeId: string | null;
       sshPort: number;
       sshUsername: string;
       rdpPort: number;
@@ -1502,6 +1508,10 @@ export class InstancesRepository {
     if (patch.tailscaleHostname !== undefined) {
       sets.push('tailscale_hostname = ?');
       params.push(patch.tailscaleHostname);
+    }
+    if (patch.tailscaleNodeId !== undefined) {
+      sets.push('tailscale_node_id = ?');
+      params.push(patch.tailscaleNodeId);
     }
     if (patch.sshPort !== undefined) {
       sets.push('ssh_port = ?');
@@ -2187,8 +2197,12 @@ export class HnmoLinksRepository {
     bridgeBaseUrl: string;
     hostToken?: string;
     enabled?: boolean;
+    allowedTailnetSuffix?: string | null;
   }): HnmoLinkSummary {
-    const validation = validatePrivateBridgeUrl(input.bridgeBaseUrl, true);
+    const validation = validatePrivateBridgeUrl(input.bridgeBaseUrl, {
+      allowLoopback: true,
+      allowedTailnetSuffix: input.allowedTailnetSuffix ?? null,
+    });
     if (!validation.valid) {
       throw new Error(
         validation.reason ?? 'Invalid private HNMO Bridge base URL.',

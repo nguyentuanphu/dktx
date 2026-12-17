@@ -39,6 +39,7 @@ function makeInstance(overrides: Partial<VpsInstance> = {}): VpsInstance {
     lifecycleState: 'RUNNING',
     tailscaleIp: '100.64.0.10',
     tailscaleHostname: 'app-arm-01.tailnet.ts.net',
+    tailscaleNodeId: null,
     privateIp: '10.0.0.10',
     publicIp: '198.51.100.10',
     sshPort: 22,

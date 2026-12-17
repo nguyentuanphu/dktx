@@ -58,13 +58,34 @@ try {
   & tar --exclude='./node_modules' --exclude='./*/node_modules' --exclude='./*/*/node_modules' --exclude='./.git' --exclude='./data' --exclude='./dist' --exclude='./dist-test' --exclude='*.sqlite*' --exclude='.env' -czf $bundlePath .
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  $expectedSha = (Get-FileHash -Path $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
   $remoteTarget = "$SshUser@$VpsHost"
-  Write-Host "Uploading bundle to $remoteTarget over Tailscale SSH..." -ForegroundColor Yellow
-  & scp -P $SshPort $bundlePath "${remoteTarget}:/tmp/dktx-deploy.tar.gz"
+
+  Write-Host "Creating private remote staging directory on $remoteTarget..." -ForegroundColor Yellow
+  $remoteStageDir = (& ssh -p $SshPort $remoteTarget 'mktemp -d /tmp/dktx-deploy-XXXXXX').Trim()
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($remoteStageDir) -or $remoteStageDir -notmatch '^/tmp/dktx-deploy-[A-Za-z0-9]+$') {
+    throw "Failed to create secure remote staging directory via mktemp -d (got '$remoteStageDir')."
+  }
+
+  $remoteArchive = "$remoteStageDir/dktx-deploy.tar.gz"
+  Write-Host "Uploading bundle to $remoteTarget ($remoteStageDir) over Tailscale SSH..." -ForegroundColor Yellow
+  & scp -P $SshPort $bundlePath "${remoteTarget}:${remoteArchive}"
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  Write-Host "Running automated installer on $VpsHost (may ask once for SSH / sudo confirmation)..." -ForegroundColor Green
-  $remoteCmd = 'sudo mkdir -p /opt/dktx && sudo tar -C /opt/dktx -xzf /tmp/dktx-deploy.tar.gz && rm -f /tmp/dktx-deploy.tar.gz && sudo bash /opt/dktx/scripts/install-linux-vps.sh'
+  Write-Host "Verifying SHA-256 and unpacking as service user 'dktx' on $VpsHost..." -ForegroundColor Green
+  $remoteCmd = @(
+    "set -euo pipefail",
+    "trap 'rm -rf ""$remoteStageDir""' EXIT",
+    "printf '%s  %s\n' '$expectedSha' '$remoteArchive' | sha256sum -c -",
+    "chmod 0755 '$remoteStageDir'",
+    "chmod 0644 '$remoteArchive'",
+    "if ! id -u dktx >/dev/null 2>&1; then sudo useradd --system --no-create-home --shell /usr/sbin/nologin dktx; fi",
+    "sudo mkdir -p /opt/dktx",
+    "sudo chown -R dktx:dktx /opt/dktx",
+    "sudo -u dktx tar -C /opt/dktx -xzf '$remoteArchive' --no-same-owner --no-same-permissions",
+    "rm -rf '$remoteStageDir'",
+    "sudo bash /opt/dktx/scripts/install-linux-vps.sh"
+  ) -join '; '
   & ssh -t -p $SshPort $remoteTarget $remoteCmd
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

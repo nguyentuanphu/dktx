@@ -142,7 +142,13 @@ describe('tailscale helpers', () => {
     it('accepts valid Tailscale, WireGuard RFC1918, and allowed loopback URLs', () => {
       assert.deepEqual(validatePrivateBridgeUrl('https://100.64.0.5:8443'), { valid: true });
       assert.deepEqual(validatePrivateBridgeUrl('http://100.64.0.5:5000'), { valid: true });
-      assert.deepEqual(validatePrivateBridgeUrl('https://hnmo-node.example.ts.net/api'), { valid: true });
+      assert.deepEqual(
+        validatePrivateBridgeUrl('https://hnmo-node.example.ts.net/api', {
+          allowLoopback: true,
+          allowedTailnetSuffix: 'example.ts.net',
+        }),
+        { valid: true },
+      );
       assert.deepEqual(validatePrivateBridgeUrl('https://10.8.0.2:8080'), { valid: true });
       assert.deepEqual(validatePrivateBridgeUrl('http://192.168.10.20:5000'), { valid: true });
       assert.deepEqual(validatePrivateBridgeUrl('http://127.0.0.1:5000'), { valid: true });
@@ -176,6 +182,16 @@ describe('tailscale helpers', () => {
 
       const loopbackDisabled = validatePrivateBridgeUrl('http://127.0.0.1:5000', false);
       assert.equal(loopbackDisabled.valid, false);
+
+      // Item 8: arbitrary *.ts.net domains must be rejected when tailnet suffix is unconfigured or foreign.
+      const unconfiguredTs = validatePrivateBridgeUrl('https://rogue-node.other-tailnet.ts.net');
+      assert.equal(unconfiguredTs.valid, false);
+
+      const foreignTs = validatePrivateBridgeUrl('https://rogue-node.other-tailnet.ts.net', {
+        allowLoopback: true,
+        allowedTailnetSuffix: 'example.ts.net',
+      });
+      assert.equal(foreignTs.valid, false);
     });
   });
 });

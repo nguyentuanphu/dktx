@@ -5,17 +5,22 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { HvrUpdateStatus } from '@dktx/shared';
+import {
+  DEFAULT_HVR_LINUX_DOWNLOAD_URL,
+  DEFAULT_HVR_UPDATE_FEED_URL,
+  type HvrUpdateStatus,
+} from '@dktx/shared';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_HVR_UPDATE_URL = 'https://hnmo.au/api/hvr/latest';
 export const HVR_MANIFEST_SIGN_DOMAIN = 'HNMO-HVR-MANIFEST-V1\n';
-export const PINNED_HUB_KEY_ID = 'c98d42ed2e1127d3';
-export const PINNED_HUB_PUBLIC_KEY_PEM =
+export const PINNED_HVR_KEY_ID = 'PLACEHOLDER-HVR-KEY-ID';
+export const PINNED_HVR_PUBLIC_KEY_PEM =
   '-----BEGIN PUBLIC KEY-----\n' +
-  'MCowBQYDK2VwAyEAu7y+sRIV51zCl+kWL0ffJhnJA+f6ixPmHUHQlFOvKCw=\n' +
+  'PLACEHOLDER_SET_REAL_HVR_ED25519_PUBLIC_KEY_FROM_HUB\n' +
   '-----END PUBLIC KEY-----';
+
+const PLACEHOLDER_KEY_MARKER = 'PLACEHOLDER';
 
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_SIG_BYTES = 8 * 1024;
@@ -23,6 +28,9 @@ const MAX_ARCHIVE_BYTES = 250 * 1024 * 1024;
 
 export interface HvrUpdaterOptions {
   updateUrl?: string;
+  /**
+   * Optional public key PEM override (intended for tests or admin-only `HVR_RELEASE_PUBLIC_KEY` env override).
+   */
   trustedPublicKeyPem?: string;
   allowLoopbackForTests?: boolean;
   workspaceRoot?: string;
@@ -37,6 +45,7 @@ interface HvrManifestDoc {
   releaseDate: string;
   commit: string;
   keyId: string;
+  lockfileSha256?: string;
   notes?: { en?: string; vi?: string };
   assets: {
     windowsExe?: { file: string; sha256: string; size: number };
@@ -176,11 +185,17 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
   const feedUrl =
     options.updateUrl?.trim() ||
     (process.env.HVR_UPDATE_URL || '').trim() ||
-    DEFAULT_HVR_UPDATE_URL;
-  const pubPem =
-    options.trustedPublicKeyPem?.trim() ||
-    (process.env.HVR_RELEASE_PUBLIC_KEY || '').trim() ||
-    PINNED_HUB_PUBLIC_KEY_PEM;
+    DEFAULT_HVR_UPDATE_FEED_URL;
+  // Admin-only override: HVR_RELEASE_PUBLIC_KEY is strictly for host-local key rotation or testing.
+  const envPublicKeyOverride = (process.env.HVR_RELEASE_PUBLIC_KEY || '').trim();
+  const explicitOverride = options.trustedPublicKeyPem?.trim() || envPublicKeyOverride;
+  if (!options.trustedPublicKeyPem?.trim() && envPublicKeyOverride) {
+    console.warn(
+      '[hvr-updater] SECURITY WARNING: Admin-only HVR_RELEASE_PUBLIC_KEY environment override is active; overriding pinned HVR public key.',
+    );
+  }
+  const usingCompiledPin = !explicitOverride;
+  const pubPem = explicitOverride || PINNED_HVR_PUBLIC_KEY_PEM;
 
   const { version: currentVersion } = getInstalledHvrVersion(options.workspaceRoot);
   const root = findWorkspaceRoot(options.workspaceRoot);
@@ -210,6 +225,15 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     return makeFailure('Update feed URL must use HTTPS.');
   }
 
+  if (
+    pubPem.includes(PLACEHOLDER_KEY_MARKER) ||
+    (usingCompiledPin && PINNED_HVR_KEY_ID.includes(PLACEHOLDER_KEY_MARKER))
+  ) {
+    return makeFailure(
+      'Pinned HVR Ed25519 release public key is a placeholder. Updates fail closed until the owner configures the dedicated HVR public key.',
+    );
+  }
+
   let expectedKeyId: string;
   try {
     expectedKeyId = computeKeyId(pubPem);
@@ -217,9 +241,16 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     return makeFailure('Configured Ed25519 release public key is invalid.');
   }
 
+  if (usingCompiledPin && expectedKeyId.toLowerCase() !== PINNED_HVR_KEY_ID.toLowerCase()) {
+    return makeFailure('Pinned HVR Ed25519 key ID mismatch.');
+  }
+
   let feedRes: Response;
   try {
-    feedRes = await fetchFn(feedUrl, { signal: AbortSignal.timeout(8000) });
+    feedRes = await fetchFn(feedUrl, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    });
   } catch (err) {
     return makeFailure(
       `Unable to contact HVR update feed: ${err instanceof Error ? err.message : String(err)}`,
@@ -253,6 +284,7 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
 
   const feed = (await feedRes.json().catch(() => null)) as {
     tag_name?: string;
+    key_id?: string;
     published_at?: string;
     manifest_url?: string;
     signature_url?: string;
@@ -268,6 +300,14 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
   }
 
   if (
+    typeof feed.key_id === 'string' &&
+    feed.key_id.trim() &&
+    feed.key_id.trim().toLowerCase() !== expectedKeyId.toLowerCase()
+  ) {
+    return makeFailure('Update feed key ID does not match the pinned HVR signing key.');
+  }
+
+  if (
     !isSafeUpdateUrl(feed.manifest_url, allowLoopback) ||
     !isSafeUpdateUrl(feed.signature_url, allowLoopback)
   ) {
@@ -278,8 +318,8 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
   let sigBytes: Buffer;
   try {
     const [manRes, sigRes] = await Promise.all([
-      fetchFn(feed.manifest_url!, { signal: AbortSignal.timeout(8000) }),
-      fetchFn(feed.signature_url!, { signal: AbortSignal.timeout(8000) }),
+      fetchFn(feed.manifest_url!, { redirect: 'error', signal: AbortSignal.timeout(8000) }),
+      fetchFn(feed.signature_url!, { redirect: 'error', signal: AbortSignal.timeout(8000) }),
     ]);
     if (!manRes.ok || !sigRes.ok) {
       return makeFailure(
@@ -390,8 +430,7 @@ export async function applyLinuxServerUpdate(
   if (!root || !isDirectoryWritable(root)) {
     return {
       ok: false,
-      message:
-        'Install directory is read-only under systemd hardening. Run on the VPS: curl -fsSL https://hnmo.au/download/hvr?asset=linux -o /tmp/hvr.tar.gz && sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz && sudo systemctl restart dktx',
+      message: `Install directory is read-only under systemd hardening. Run on the VPS: curl -fsSL ${DEFAULT_HVR_LINUX_DOWNLOAD_URL} -o /tmp/hvr.tar.gz && sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz && sudo systemctl restart dktx`,
     };
   }
 
@@ -403,6 +442,17 @@ export async function applyLinuxServerUpdate(
     return { ok: true, message: check.status.statusMessage };
   }
 
+  const expectedLockHash =
+    typeof check.manifest.lockfileSha256 === 'string'
+      ? check.manifest.lockfileSha256.trim().toLowerCase()
+      : '';
+  if (!/^[0-9a-f]{64}$/.test(expectedLockHash)) {
+    return {
+      ok: false,
+      message: 'Signed manifest is missing lockfileSha256 supply-chain pin. Refusing update.',
+    };
+  }
+
   const linuxUrl = check.status.downloads?.linuxTar;
   const linuxAsset = check.manifest.assets?.linuxTar;
   if (!linuxUrl || !linuxAsset || linuxAsset.size <= 0 || linuxAsset.size > MAX_ARCHIVE_BYTES) {
@@ -410,7 +460,10 @@ export async function applyLinuxServerUpdate(
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
-  const tarRes = await fetchFn(linuxUrl, { signal: AbortSignal.timeout(120_000) });
+  const tarRes = await fetchFn(linuxUrl, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(120_000),
+  });
   if (!tarRes.ok) {
     return { ok: false, message: `Linux bundle download failed (HTTP ${tarRes.status}).` };
   }
@@ -425,25 +478,44 @@ export async function applyLinuxServerUpdate(
 
   const workDir = fs.mkdtempSync(path.join(tmpdir(), 'hvr-linux-upd-'));
   const tarFile = path.join(workDir, 'HVR-linux-control-plane.tar.gz');
+  const extractDir = path.join(workDir, 'staged');
   try {
+    fs.mkdirSync(extractDir, { recursive: true });
     fs.writeFileSync(tarFile, bytes);
+    await execFileAsync('tar', ['-xzf', tarFile, '-C', extractDir], { timeout: 60_000 });
+
+    const stagedLockPath = path.join(extractDir, 'package-lock.json');
+    if (!fs.existsSync(stagedLockPath)) {
+      return {
+        ok: false,
+        message: 'Extracted Linux bundle is missing package-lock.json. Refusing update.',
+      };
+    }
+    const stagedLockHash = createHash('sha256')
+      .update(fs.readFileSync(stagedLockPath))
+      .digest('hex');
+    if (stagedLockHash !== expectedLockHash) {
+      return {
+        ok: false,
+        message: 'Extracted package-lock.json hash does not match signed lockfileSha256. Refusing update.',
+      };
+    }
+
     const lockPath = path.join(root, 'package-lock.json');
     const prevLockHash = fs.existsSync(lockPath)
       ? createHash('sha256').update(fs.readFileSync(lockPath)).digest('hex')
       : '';
-
-    await execFileAsync('tar', ['-xzf', tarFile, '-C', root], { timeout: 60_000 });
-
-    const nextLockHash = fs.existsSync(lockPath)
-      ? createHash('sha256').update(fs.readFileSync(lockPath)).digest('hex')
-      : '';
-    if (prevLockHash !== nextLockHash || !fs.existsSync(path.join(root, 'node_modules'))) {
-      const isSourceCheckout = fs.existsSync(path.join(root, 'apps', 'web', 'src', 'App.tsx'));
-      const npmArgs = isSourceCheckout
-        ? ['ci', '--no-audit', '--no-fund']
-        : ['ci', '--omit=dev', '--no-audit', '--no-fund'];
-      await execFileAsync('npm', npmArgs, { cwd: root, timeout: 180_000 });
+    const hasBundledNodeModules = fs.existsSync(path.join(extractDir, 'node_modules'));
+    if (!hasBundledNodeModules && prevLockHash !== stagedLockHash) {
+      return {
+        ok: false,
+        message:
+          'Lockfile changed since install and bundle does not contain pre-packaged node_modules. Refusing unverified post-update npm install.',
+      };
     }
+
+    // Apply pre-verified extraction cleanly into workspace root (no npm ci post-verification).
+    fs.cpSync(extractDir, root, { recursive: true, force: true });
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }

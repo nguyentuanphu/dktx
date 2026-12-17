@@ -543,7 +543,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             HvrVersionInfo.CurrentVersion,
             _httpClient,
             _config.GetUpdateFeedUrl(),
-            Ed25519Verifier.PinnedHubPublicKeyPem,
+            trustedPublicKeyPem: null,
             allowLoopbackForTests: false,
             ct);
 
@@ -638,7 +638,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         var workspaceRoot = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
-        var scriptPath = Path.Combine(Path.GetTempPath(), $"hvr-apply-{Guid.NewGuid():N}.ps1");
+        var installDir = Path.GetDirectoryName(currentExe);
+        var scriptDir = ResolveWritableApplyScriptDirectory(installDir, updatesRoot);
+        var scriptPath = Path.Combine(scriptDir, $".hvr-apply-{Guid.NewGuid():N}.ps1");
         var scriptContent = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
             Environment.ProcessId,
             staged.StagedDirectory,
@@ -646,10 +648,13 @@ public sealed class TrayApplicationContext : ApplicationContext
             workspaceRoot);
         await File.WriteAllTextAsync(scriptPath, scriptContent, Encoding.UTF8, ct).ConfigureAwait(false);
 
+        // Note: This dynamic per-PID/per-path apply script cannot carry a static CI Authenticode signature
+        // without shipping an active signing key onto endpoints; it is written strictly into the user-owned
+        // install directory (never %TEMP%) only after Ed25519 manifest + SHA-256 verification succeeded.
         var psi = new ProcessStartInfo
         {
             FileName = "powershell.exe",
-            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
             UseShellExecute = false,
             CreateNoWindow = true,
         };
@@ -669,6 +674,27 @@ public sealed class TrayApplicationContext : ApplicationContext
         }, CancellationToken.None);
 
         return (true, $"Installing verified v{check.LatestVersion} and restarting HVR ({origin})...", check.LatestVersion);
+    }
+
+    private static string ResolveWritableApplyScriptDirectory(string? installDir, string updatesRoot)
+    {
+        if (!string.IsNullOrWhiteSpace(installDir) && Directory.Exists(installDir))
+        {
+            try
+            {
+                var probe = Path.Combine(installDir, $".hvr-write-probe-{Guid.NewGuid():N}");
+                File.WriteAllText(probe, string.Empty);
+                File.Delete(probe);
+                return installDir;
+            }
+            catch
+            {
+                // Fall back to user-protected LocalAppData\HVR-Remote\updates when installDir is read-only.
+            }
+        }
+
+        Directory.CreateDirectory(updatesRoot);
+        return updatesRoot;
     }
 
     private void QuitApplication()

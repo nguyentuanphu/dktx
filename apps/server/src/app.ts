@@ -13,6 +13,7 @@ import { loadConfig, type ServerConfig } from './config.js';
 import { openDatabase } from './db/database.js';
 import { DktxRepositories } from './db/repositories.js';
 import { CryptoVault } from './security/cryptoVault.js';
+import { ensureBootstrapSetupToken } from './security/setupToken.js';
 import { SlidingRateLimiter } from './security/rateLimit.js';
 import { AlertEngine } from './services/alertEngine.js';
 import { HnmoBridgeClient } from './services/hnmoBridge.js';
@@ -33,6 +34,8 @@ import { createInstanceRouter } from './routes/instanceRoutes.js';
 import {
   csrfProtection,
   getAllowedOrigins,
+  hostValidationMiddleware,
+  isHostHeaderAllowed,
   securityHeadersMiddleware,
   type AppServices,
 } from './routes/middleware.js';
@@ -78,8 +81,11 @@ export function createApp(
   const db = openDatabase(config.dbPath);
   const vault = CryptoVault.loadOrCreate({ masterKeyPath: config.masterKeyPath });
   const repos = new DktxRepositories(db, vault);
+  ensureBootstrapSetupToken(config.setupTokenPath, repos.users.countUsers());
   const alertEngine = new AlertEngine(repos, config);
-  const hnmoBridge = new HnmoBridgeClient();
+  const hnmoBridge = new HnmoBridgeClient({
+    allowedTailnetSuffix: config.tailnetSuffix,
+  });
   const syncWorker = new SyncWorker(
     repos,
     alertEngine,
@@ -140,7 +146,17 @@ export function createApp(
   app.disable('x-powered-by');
   app.set('trust proxy', false);
 
+  let serverRef: http.Server | null = null;
+  const getBoundPort = (): number | undefined => {
+    const addr = serverRef?.address();
+    if (addr && typeof addr === 'object' && addr.port > 0) {
+      return addr.port;
+    }
+    return config.port > 0 ? config.port : undefined;
+  };
+
   app.use(securityHeadersMiddleware());
+  app.use(hostValidationMiddleware(config, getBoundPort));
   app.use(express.json({ limit: '512kb' }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -163,7 +179,7 @@ export function createApp(
     });
   });
 
-  app.use('/api', csrfProtection(config));
+  app.use('/api', csrfProtection(config, getBoundPort));
 
   app.use('/api/auth', createAuthRouter(services));
   app.use('/api', createUsersDevicesRouter(services));
@@ -205,10 +221,17 @@ export function createApp(
   });
 
   const server = http.createServer(app);
+  serverRef = server;
   const wss = new WebSocketServer({ noServer: true });
   attachSshTunnelWebSocket(wss, sshTickets, repos.audit);
 
   server.on('upgrade', (req, socket, head) => {
+    if (!isHostHeaderAllowed(req.headers.host, config, getBoundPort())) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     let pathname = '';
     try {
       const parsed = new URL(req.url ?? '/', 'http://localhost');
@@ -232,7 +255,7 @@ export function createApp(
       } catch {
         origin = '';
       }
-      const allowed = getAllowedOrigins(req as unknown as Request, config);
+      const allowed = getAllowedOrigins(config, getBoundPort());
       if (!origin || !allowed.includes(origin)) {
         socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();

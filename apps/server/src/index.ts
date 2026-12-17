@@ -1,5 +1,9 @@
+import { appendFileSync } from 'node:fs';
+import path from 'node:path';
 import { createApp } from './app.js';
 import { loadConfig } from './config.js';
+import { restrictSecretFilePermissions } from './security/cryptoVault.js';
+import { ensureBootstrapSetupToken } from './security/setupToken.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -20,6 +24,20 @@ async function main(): Promise<void> {
     `[dktx] Control plane listening on http://${config.host}:${config.port} (RP=${config.rpId}, origin=${config.rpOrigin}, safetyLocksRecovered=${recovery.armed}/${recovery.reverted})`,
   );
   console.log(`[dktx] Open web console at: ${config.rpOrigin}`);
+
+  if (ctx.repos.users.countUsers() === 0) {
+    const setupState = ensureBootstrapSetupToken(config.setupTokenPath, 0);
+    if (setupState.token) {
+      const msg = `[dktx] FIRST-RUN SETUP TOKEN (one-time, stored 0600 at ${config.setupTokenPath}): ${setupState.token}`;
+      console.log(msg);
+      const bootstrapLogPath = path.join(config.dataDir, 'bootstrap.log');
+      appendFileSync(bootstrapLogPath, `${new Date().toISOString()} ${msg}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      restrictSecretFilePermissions(bootstrapLogPath);
+    }
+  }
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {
