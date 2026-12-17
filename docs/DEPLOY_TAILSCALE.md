@@ -98,7 +98,7 @@ If you prefer self-hosted WireGuard instead of Tailscale:
 
 ## Step 4: Configure & Run the `dktx` Control Plane (`apps/server`)
 
-On the host running `dktx` (Linux VPS or always-on private node with Node.js `>=24.0.0`):
+On the chosen host running the single `dktx` control plane (**existing Linux Oracle VPS** with Node.js `>=24.0.0` — zero 3rd VPS required, and nothing extra needed on the Windows VPS):
 
 1. Build production artifacts:
    ```bash
@@ -113,10 +113,11 @@ On the host running `dktx` (Linux VPS or always-on private node with Node.js `>=
    ```
 3. Store runtime environment settings outside git (for example `/etc/dktx/dktx.env` with `chmod 600`), keeping `HOST=127.0.0.1` so `apps/server` only accepts traffic from your local reverse proxy:
    - Bind `HOST=127.0.0.1` and `PORT=3001` (matching your reverse proxy upstream).
-   - Set your WebAuthn Origin & RP ID to match your private Tailscale HTTPS domain:
-     - `RP_ID=<dktx-host>.<your-tailnet>.ts.net`
-     - `ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
-   - Configure persistent SQLite DB path inside `/var/lib/dktx` and a strong master encryption secret (never committed to git).
+   - Set your WebAuthn & OAuth origin settings to match your private Tailscale HTTPS domain:
+     - `DKTX_RP_ID=<dktx-host>.<your-tailnet>.ts.net`
+     - `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net`
+     - `DKTX_COOKIE_SECURE=true`
+   - Set `DKTX_DATA_DIR=/var/lib/dktx` (and optional `DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key`, never committed to git).
    - Configure VAPID keys if using Web Push notifications.
 4. Run `node apps/server/dist/src/index.js` under a dedicated service user via `systemd` with `Restart=on-failure`.
 

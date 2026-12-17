@@ -171,10 +171,10 @@ Because design documentation is written without connecting to your private produ
 
 In plain terms, the **Control Plane Server** (`apps/server`) is the small always-on backend brain of `dktx` (a Node.js HTTP/WebSocket service + embedded SQLite database). Without an always-on backend, a browser PWA alone cannot hold encrypted OCI API keys, poll OCI usage/metrics every minute, trigger 120-second commit-confirmed auto-rollbacks, or send phone Web Push notifications when your VPS goes down.
 
-Because `dktx` runs purely on your **private network (Tailscale / WireGuard)** with zero public management ports, you have three clean hosting choices:
-1. **Recommended (zero extra VM, resilient if the Windows VPS restarts):** Run `apps/server` on your existing **Linux Oracle VPS** behind Caddy/Nginx listening only on your Tailscale IP (`127.0.0.1:3001` proxied to `https://<linux-node>.<tailnet>.ts.net`).
-2. **Independent dedicated monitor node:** Run `apps/server` on a separate small `VM.Standard.E2.1.Micro` Always Free Linux VM, so `dktx` stays online even while restarting either game VPS.
-3. **Always-on home mini-PC / workstation on Tailscale:** Keeps OCI keys completely off Oracle VMs, at the cost of alerts pausing if your home internet or PC is turned off.
+Because `dktx` runs purely on your **private network (Tailscale / WireGuard)** with zero public management ports, you only need **one** `dktx` Control Plane instance (no extra agent on the other VPS):
+1. **Selected by Owner (`17 Dec 2026` — Zero Extra VM, Always-On 24/7):** Run the single `apps/server` instance on your **existing Linux Oracle VPS** behind Caddy/Nginx listening only on your Tailscale IP (`127.0.0.1:3001` proxied to `https://<linux-node>.<tailnet>.ts.net`). Both Linux and Windows VPSs remain completely independent for Tailscale SSH/RDP and HNMO AdminPanel.
+2. **Alternative (dedicated monitor node, adds OS maintenance):** Run `apps/server` on a separate small `VM.Standard.E2.1.Micro` Always Free Linux VM *(not chosen so we avoid maintaining or risking charges on a 3rd VM)*.
+3. **Alternative (home PC on Tailscale):** Keeps OCI keys on your home PC, at the cost of alerts pausing when your PC sleeps.
 
 ### 3.1b Unified Fleet Manager & Google Sign-In Integration (Owner Decision `17 Dec 2026`)
 
@@ -298,12 +298,12 @@ Every push and pull request runs automated checks before merge:
 ### Recorded Decisions (`17 Dec 2026`)
 - **Unified Fleet Manager + Google Sign-In (`A1`):** Confirmed — `dktx` IS the single Fleet Manager web app; both `dktx` and HNMO `1.0.8` AdminPanel enable Google Sign-In (fail-closed pinned Google `sub` allowlist + TOTP/Passkey step-up), while HNMO keeps its own independent login session over Tailscale.
 - **Private Mesh & HTTPS (`A2`):** Confirmed — Tailscale MagicDNS (`*.ts.net` + `tailscale cert` / Caddy TLS) so Google OAuth, WebAuthn Passkeys, and Web Push work without opening internet management ports.
+- **Control Plane Hosting (`A3`):** Confirmed — Host the **single** `dktx` Control Plane (`apps/server`) on the **existing Linux Oracle VPS** over Tailscale (`*.ts.net`) for 24/7 phone access and Web Push alerts without adding a 3rd VPS (avoiding extra maintenance or potential Always Free / PAYG overrun). Each VPS continues operating independently (own Tailscale SSH/RDP + HNMO AdminPanel).
 - **Account Quota Defaults (`A4`):** Unconfirmed live — initialize safely with `sandbox_mock` / Phase 1 Read-Only and configurable A1 caps (`1,500`/`9,000` vs `3,000`/`18,000`) verified post-connection inside the app.
 - **Rollout Mode (`A5`):** Operator controls (`privilegeMode: 'operator'`) will be loaded once ready **with** mandatory Step-Up 2FA + typed instance name confirmation (still blocked behind explicit written owner approval per live VM step; always test `sandbox_mock` + disposable VM first).
 - **Telemetry & Mesh Prerequisites (`A6`):** Oracle Cloud Agent monitoring plugin + Tailscale are installed or enableable on both Linux and Windows VPSs.
 
-### Remaining Open Questions Only the Owner Can Confirm
+### Remaining Open Questions Only the Owner Can Confirm (Post-Connection)
 
-1. **Where to Host `dktx` Control Plane (`apps/server`):** Among Option 1 (existing Linux Oracle VPS), Option 2 (dedicated `VM.Standard.E2.1.Micro`), or Option 3 (home PC on Tailscale), which node should host `apps/server`?
-2. **Real Live Tenancy Checks (post-connection):** Confirm exact A1 quota (`1500`/`9000` vs `3000`/`18000`), Windows license tier (PAYG vs BYOL), actual compartment hierarchy, and current boot-volume/backup usage in the app.
-3. **Alert Thresholds & Backup Slot Budget:** Confirm whether `DEFAULT_ALERT_RULES` (90% CPU, 88% RAM, 85% disk, $5/day cost, 80% free-tier quota, 14-day cert expiry) fit your workload and how many of the 5 free backup slots to reserve for automated vs manual snapshots.
+1. **Real Live Tenancy Checks (post-connection):** Confirm exact A1 quota (`1500`/`9000` vs `3000`/`18000`), Windows license tier (PAYG vs BYOL), actual compartment hierarchy, and current boot-volume/backup usage in the app.
+2. **Alert Thresholds & Backup Slot Budget:** Confirm whether `DEFAULT_ALERT_RULES` (90% CPU, 88% RAM, 85% disk, $5/day cost, 80% free-tier quota, 14-day cert expiry) fit your workload and how many of the 5 free backup slots to reserve for automated vs manual snapshots.
