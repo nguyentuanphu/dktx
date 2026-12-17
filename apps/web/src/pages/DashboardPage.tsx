@@ -531,13 +531,22 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                 Connect one or more Oracle Cloud tenancies (e.g. Personal Linux + Work Windows, or a
                 disposable Sandbox Mock account) to monitor Always Free quotas, idle reclamation risk, and spend.
               </p>
-              <button
-                type="button"
-                className="dktx-btn dktx-btn-primary"
-                onClick={() => navigateTab('accounts')}
-              >
-                + Add Oracle Account
-              </button>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-primary"
+                  onClick={() => navigateTab('guide')}
+                >
+                  ✨ Open Built-In Setup Wizard (1-Click Demo &amp; Guide)
+                </button>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary"
+                  onClick={() => navigateTab('accounts')}
+                >
+                  + Add Oracle Account
+                </button>
+              </div>
             </div>
           ) : (
             <>

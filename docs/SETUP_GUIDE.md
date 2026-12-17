@@ -16,11 +16,12 @@ Follow **Part A** first to safely test the entire UI, multi-account dashboard, S
 
 Nothing in Part A touches Oracle Cloud or any remote VPS.
 
-### 1. Clone, Build & Start the Control Plane + Web PWA
+### 1. Launch One-Click Local Console (Built-In Setup Wizard Opens Automatically)
+
+* **Fastest (Zero Commands):** Inside the `dktx` folder, **double-click `Start-Dktx-Local.cmd`** (or right-click `Start-Dktx-Local.ps1` -> **Run with PowerShell**). It checks Node 24, builds if needed, launches Windows Helper Tray, starts `apps/server`, and automatically opens **`http://localhost:3410`** in your browser.
+* **Or manually from PowerShell inside the `dktx` folder:**
 
 ```powershell
-git clone https://github.com/nguyentuanphu/dktx.git
-cd dktx
 npm ci
 npm run build
 npm start
@@ -68,14 +69,28 @@ Per the `17 Dec 2026` decision, **only ONE `dktx` Control Plane runs on your exi
 
 > **Note:** If you ever choose to run the Control Plane on a Windows Server VPS instead, follow the Windows Server section in [`docs/DEPLOY_TAILSCALE.md#windows-server-vps-alternative-powershell--ntfs-acls--task-scheduler--service`](./DEPLOY_TAILSCALE.md).
 
-### 1. Prepare Runtime Directory & Build on the Linux VPS
+### 1. Run the Automated VPS Installer (Recommended — Zero Manual Editing)
+
+Upload or unpack the `dktx` folder on your **Linux Oracle VPS** (or run inside your existing local checkout directory), then execute **one command**:
 
 ```bash
+sudo bash scripts/install-linux-vps.sh
+```
+
+That script automatically installs/builds the project into `/opt/dktx`, creates `/var/lib/dktx` (`chmod 700`) and `/etc/dktx/dktx.env` (`chmod 600`), reads your VPS's Tailscale `*.ts.net` name and `100.64.x.y` IP, starts `dktx.service` via `systemd`, configures Caddy privately on the Tailscale IP, and prints your ready URL.
+
+*(Windows Server VPS equivalent: run `.\scripts\install-windows-vps.ps1` as Administrator inside the `dktx` folder.)*
+
+---
+
+<details>
+<summary>Manual Step-by-Step Alternative (for custom setups)</summary>
+
+1. From inside your `dktx` project directory:
+```bash
 # Install Node.js >= 24.0.0 first, then:
-sudo git clone https://github.com/nguyentuanphu/dktx.git /opt/dktx
-cd /opt/dktx
-sudo npm ci
-sudo npm run build
+npm ci
+npm run build
 
 sudo mkdir -p /var/lib/dktx /etc/dktx
 sudo chmod 700 /var/lib/dktx /etc/dktx
@@ -117,4 +132,6 @@ DKTX_COOKIE_SECURE=true
    ```
    Then enable **Google Sign-In** in `dktx` **Audit & Security** via `SafeSecretInput` and bind your `Google Email` onto your allowlisted `Administrator` user.
 4. On your Windows PC, open **`Pairing Token & Origins...`** in `dktx Helper`: add `https://<linux-vps>.<your-tailnet>.ts.net` to Allowed Origins and Dashboard URL.
-5. In OCI Console for each Oracle account, create a dedicated `dktx-service` IAM user + RSA signing key + **Phase 1 Read-Only Policy** (from [`docs/DESIGN.md`](./docs/DESIGN.md#13-exact-phase-1-read-only-iam-policy-statements)), and add both accounts in `dktx` starting in **`Privilege Mode = read_only`** first. Upgrade to **`operator`** only after verifying inventory, Always Free quotas, and Oracle Cloud Agent metrics look right.
+5. In OCI Console for each Oracle account, create a dedicated `dktx-service` IAM user + RSA signing key + **Phase 1 Read-Only Policy** (or copy both directly from the built-in **Setup & Guide** tab inside `dktx`), and add both accounts starting in **`Privilege Mode = read_only`** first. Upgrade to **`operator`** only after verifying inventory, Always Free quotas, and Oracle Cloud Agent metrics look right.
+
+</details>

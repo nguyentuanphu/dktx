@@ -37,6 +37,7 @@ import {
   type AppServices,
 } from './routes/middleware.js';
 import { createSafetyAuditRouter } from './routes/safetyRoutes.js';
+import { createSetupRouter } from './routes/setupRoutes.js';
 
 export interface DktxAppContext {
   app: Express;
@@ -171,6 +172,7 @@ export function createApp(
   app.use('/api', createSafetyAuditRouter(services));
   app.use('/api', createAlertPushRouter(services));
   app.use('/api/hnmo', createHnmoRouter(services));
+  app.use('/api/setup', createSetupRouter(services));
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

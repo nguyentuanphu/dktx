@@ -13,13 +13,14 @@ import { DashboardPage } from './pages/DashboardPage';
 import { HnmoPage } from './pages/HnmoPage';
 import { InstanceDetailPage } from './pages/InstanceDetailPage';
 import { LoginPage } from './pages/LoginPage';
+import { SetupGuidePage } from './pages/SetupGuidePage';
 
 interface RouteState {
   tab: AppTab;
   instanceId: string | null;
 }
 
-const VALID_TABS: readonly AppTab[] = ['dashboard', 'accounts', 'hnmo', 'alerts', 'security'];
+const VALID_TABS: readonly AppTab[] = ['dashboard', 'accounts', 'hnmo', 'alerts', 'security', 'guide'];
 
 function parseRouteFromHash(rawHash: string): RouteState {
   const cleaned = rawHash.replace(/^#\/?/, '').trim();
@@ -57,6 +58,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   { id: 'hnmo', label: 'HNMO Game Fleet', shortLabel: 'HNMO', icon: '⚔' },
   { id: 'alerts', label: 'Alerts & Push', shortLabel: 'Alerts', icon: '🔔' },
   { id: 'security', label: 'Audit & Security', shortLabel: 'Security', icon: '🛡' },
+  { id: 'guide', label: 'Setup & Guide', shortLabel: 'Setup', icon: '✨' },
 ];
 
 export function App() {
@@ -393,6 +395,13 @@ export function App() {
             <HnmoPage user={user} instances={instances} />
           ) : route.tab === 'alerts' ? (
             <AlertsPage user={user} />
+          ) : route.tab === 'guide' ? (
+            <SetupGuidePage
+              user={user}
+              helperBridge={helperBridge}
+              onNavigate={navigateToTab}
+              onFleetChanged={() => void refreshFleet()}
+            />
           ) : (
             <AuditSecurityPage user={user} onUserUpdated={handleUserUpdated} />
           )}

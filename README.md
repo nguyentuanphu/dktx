@@ -20,21 +20,22 @@
 
 ---
 
-## Quick Start (Local PC `sandbox_mock` Test)
+## One-Click Start (Local PC `sandbox_mock` Test)
 
-Requires **Node.js `>=24.0.0`** (uses built-in `node:sqlite` & `node:test`) and **`.NET 10 SDK`** (for Windows Helper).
+Requires **Node.js `>=24.0.0`** (and optional **`.NET 10 SDK`** for Windows Helper Tray):
+
+- **Easiest on Windows PC:** Double-click **`Start-Dktx-Local.cmd`** (automatically installs dependencies if needed, builds, launches Windows Helper Tray if available, starts `dktx`, and opens the built-in setup wizard at `http://localhost:3410`).
+- **Or from any terminal inside the project directory:**
 
 ```bash
-git clone https://github.com/nguyentuanphu/dktx.git
-cd dktx
 npm ci
 npm run build
 npm start
 ```
 
-Open **`http://localhost:3410`** in your browser, create your bootstrap `Administrator`, enroll TOTP, and add **Sandbox Mock (`sandbox_mock`)** Oracle accounts in **Accounts**.
+Open **`http://localhost:3410`** in your browser — the **Built-in Setup & Guide** inside the app walks you through every step (including **1-click Demo Accounts**).
 
-To run the Windows Tray Helper alongside the local console (in a second terminal on Windows):
+To run the Windows Tray Helper standalone from terminal:
 
 ```bash
 npm run helper:run

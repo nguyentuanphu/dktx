@@ -269,6 +269,15 @@ function scanFile(file) {
       });
     }
 
+    if (new RegExp(PRIVATE_REPO_OWNER, 'i').test(line)) {
+      findings.push({
+        file: file.relPath,
+        line: lineNum,
+        rule: 'owner-handle-leak',
+        message: 'Personal repository owner identifier must never appear in repository or app files.',
+      });
+    }
+
     if (LEGACY_NAME_RE.test(line)) {
       findings.push({
         file: file.relPath,

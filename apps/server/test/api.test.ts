@@ -1631,3 +1631,99 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
     assert.equal(opClearRes.data.user.hasGoogleLinked, false);
   });
 });
+
+describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
+  let tmpDir: string;
+  let ctx: DktxAppContext;
+  let baseUrl: string;
+  let adminJar: CookieJar;
+  let adminWallet: TotpWallet;
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-setup-test-'));
+    ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost:3410',
+      cookieSecure: false,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    adminJar = new CookieJar();
+    const bootRes = await apiRequest<{ totpSetup: { secret: string } }>(
+      baseUrl,
+      '/api/auth/bootstrap',
+      {
+        method: 'POST',
+        jar: adminJar,
+        body: { loginName: 'setupadmin', password: 'StrongSetupPass!2026' },
+      },
+    );
+    assert.equal(bootRes.status, 201);
+    adminWallet = new TotpWallet(bootRes.data.totpSetup.secret);
+    const verifyRes = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar: adminJar,
+      body: { code: adminWallet.nextCode() },
+    });
+    assert.equal(verifyRes.status, 200);
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('reports live setup readiness and populates 1-click sandbox demo fleet strictly after Step-Up 2FA', async () => {
+    const unauth = await apiRequest(baseUrl, '/api/setup/status');
+    assert.equal(unauth.status, 401);
+
+    const beforeRes = await apiRequest<{
+      platform: string;
+      isLocalhost: boolean;
+      googleCallbackUri: string;
+      readiness: {
+        twoFactorEnabled: boolean;
+        oracleAccountsCount: number;
+        sandboxAccountsCount: number;
+      };
+    }>(baseUrl, '/api/setup/status', { jar: adminJar });
+    assert.equal(beforeRes.status, 200);
+    assert.equal(beforeRes.data.platform, process.platform);
+    assert.equal(beforeRes.data.isLocalhost, true);
+    assert.equal(beforeRes.data.googleCallbackUri, 'http://localhost:3410/api/auth/google/callback');
+    assert.equal(beforeRes.data.readiness.twoFactorEnabled, true);
+    assert.equal(beforeRes.data.readiness.oracleAccountsCount, 0);
+
+    const seedRes = await apiRequest<{ accounts: OracleAccountSummary[] }>(
+      baseUrl,
+      '/api/accounts/seed-sandbox',
+      {
+        method: 'POST',
+        jar: adminJar,
+        body: {
+          stepUp: {
+            typedConfirmation: 'sandbox',
+            totpCode: adminWallet.nextCode(),
+          },
+        },
+      },
+    );
+    assert.equal(seedRes.status, 201);
+    assert.equal(seedRes.data.accounts.length, 2);
+
+    const afterRes = await apiRequest<{
+      readiness: { oracleAccountsCount: number; sandboxAccountsCount: number };
+    }>(baseUrl, '/api/setup/status', { jar: adminJar });
+    assert.equal(afterRes.status, 200);
+    assert.equal(afterRes.data.readiness.oracleAccountsCount, 2);
+    assert.equal(afterRes.data.readiness.sandboxAccountsCount, 2);
+  });
+});

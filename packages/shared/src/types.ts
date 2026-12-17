@@ -248,6 +248,30 @@ export interface GoogleAuthConfigUpdateInput {
   clientSecret?: string;
 }
 
+export interface SetupChecklistStatus {
+  platform: string;
+  nodeVersion: string;
+  origin: string;
+  isHttps: boolean;
+  isLocalhost: boolean;
+  googleCallbackUri: string;
+  tailscale: {
+    installed: boolean;
+    running: boolean;
+    dnsName: string | null;
+    tailscaleIp: string | null;
+  };
+  readiness: {
+    twoFactorEnabled: boolean;
+    oracleAccountsCount: number;
+    realOracleAccountsCount: number;
+    sandboxAccountsCount: number;
+    pairedDevicesCount: number;
+    googleAuthEnabled: boolean;
+    hnmoLinksCount: number;
+  };
+}
+
 export interface SessionInfo {
   id: string;
   createdAt: string;

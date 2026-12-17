@@ -30,6 +30,7 @@ import {
   type SafetyLockKind,
   type SafetyLockRecord,
   type SessionInfo,
+  type SetupChecklistStatus,
   type StepUpProof,
   type UserProfile,
   type VolumeBackupSummary,
@@ -37,7 +38,7 @@ import {
   type VpsLifecycleState,
 } from '@dktx/shared';
 
-export type AppTab = 'dashboard' | 'accounts' | 'hnmo' | 'alerts' | 'security';
+export type AppTab = 'dashboard' | 'accounts' | 'hnmo' | 'alerts' | 'security' | 'guide';
 
 export interface DashboardPageProps {
   user: UserProfile;
@@ -683,6 +684,19 @@ export function createApiClient(options: ApiClientOptions = {}) {
         `/api/accounts/${encodeURIComponent(id)}/sync`,
         { method: 'POST' },
       );
+      return data;
+    },
+
+    async seedSandboxAccounts(stepUp: StepUpProof): Promise<{ accounts: OracleAccountSummary[] }> {
+      const { data } = await request<{ accounts: OracleAccountSummary[] }>(
+        '/api/accounts/seed-sandbox',
+        { method: 'POST', body: { stepUp } },
+      );
+      return data;
+    },
+
+    async getSetupStatus(): Promise<SetupChecklistStatus> {
+      const { data } = await request<SetupChecklistStatus>('/api/setup/status');
       return data;
     },
 
