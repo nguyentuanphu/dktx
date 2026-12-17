@@ -24,8 +24,10 @@
 
 Requires **Node.js `>=24.0.0`** (and optional **`.NET 10 SDK`** for Windows Helper Tray):
 
-- **Easiest on Windows PC:** Double-click **`Start-Dktx-Local.cmd`** (automatically installs dependencies if needed, builds, launches Windows Helper Tray if available, starts `dktx`, and opens the built-in setup wizard at `http://localhost:3410`).
-- **Or from any terminal inside the project directory:**
+- **Zero-download VPS option / One-click remote VPS deploy:**
+  - **Local PC only (`Start-Dktx-Local.cmd`):** Double-click on your Windows PC — **neither VPS** needs any file downloaded or installed.
+  - **24/7 Linux VPS deploy (`Deploy-To-Linux-Vps.cmd`):** Double-click on your Windows PC to automatically push & install `dktx` + Node 24 + Caddy + `*.ts.net` HTTPS onto your Linux VPS over Tailscale (the Windows VPS still needs zero `dktx` files!).
+- **Manual terminal option inside the project directory:**
 
 ```bash
 npm ci

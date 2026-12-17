@@ -65,21 +65,15 @@ Then pair it with your local console:
 
 ## Part B: Deploy on Your Linux Oracle VPS Over Tailscale (`*.ts.net`)
 
-Per the `17 Dec 2026` decision, **only ONE `dktx` Control Plane runs on your existing Linux Oracle VPS** — no 3rd VPS is needed, and the Windows VPS stays completely independent (managed remotely via OCI API + Tailscale RDP/SSH/HNMO). Full reference configs live in [`docs/DEPLOY_TAILSCALE.md`](./DEPLOY_TAILSCALE.md).
+Per the `17 Dec 2026` decision, **only ONE `dktx` Control Plane runs on your existing Linux Oracle VPS** — no 3rd VPS is needed, and the **Windows VPS needs zero `dktx` files downloaded** (managed remotely via OCI API + Tailscale RDP/SSH/HNMO). Full reference configs live in [`docs/DEPLOY_TAILSCALE.md`](./DEPLOY_TAILSCALE.md).
 
-> **Note:** If you ever choose to run the Control Plane on a Windows Server VPS instead, follow the Windows Server section in [`docs/DEPLOY_TAILSCALE.md#windows-server-vps-alternative-powershell--ntfs-acls--task-scheduler--service`](./DEPLOY_TAILSCALE.md).
+### 1. One-Click Remote Deploy From Your Windows PC (Easiest)
 
-### 1. Run the Automated VPS Installer (Recommended — Zero Manual Editing)
+Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your `dktx` folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It bundles the app, uploads it to `/opt/dktx`, automatically installs **Node.js 24 LTS** + **Caddy**, configures `/var/lib/dktx` (`0700`) + `/etc/dktx/dktx.env` (`0600`), detects your `*.ts.net` domain, enables `systemd`, and prints your ready `https://*.ts.net` URL.
 
-Upload or unpack the `dktx` folder on your **Linux Oracle VPS** (or run inside your existing local checkout directory), then execute **one command**:
+*Or run directly on the Linux VPS inside the `dktx` folder:* `sudo bash scripts/install-linux-vps.sh`
 
-```bash
-sudo bash scripts/install-linux-vps.sh
-```
-
-That script automatically installs/builds the project into `/opt/dktx`, creates `/var/lib/dktx` (`chmod 700`) and `/etc/dktx/dktx.env` (`chmod 600`), reads your VPS's Tailscale `*.ts.net` name and `100.64.x.y` IP, starts `dktx.service` via `systemd`, configures Caddy privately on the Tailscale IP, and prints your ready URL.
-
-*(Windows Server VPS equivalent: run `.\scripts\install-windows-vps.ps1` as Administrator inside the `dktx` folder.)*
+*(Windows Server VPS alternative: run `.\scripts\install-windows-vps.ps1` as Administrator inside the `dktx` folder.)*
 
 ---
 

@@ -423,11 +423,14 @@ export function SetupGuidePage({
 
         <details style={{ background: 'rgba(15,23,42,0.45)', padding: 12, borderRadius: 10, border: '1px solid rgba(148,163,184,0.16)' }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-            Moving from Local PC to Your VPS 24/7 (One-Command Auto-Installer)
+            Moving from Local PC to Your VPS 24/7 (One-Click Deploy — Zero Downloads Needed on Windows VPS)
           </summary>
           <div style={{ marginTop: 10, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div>
-              Run **one** command inside the <code>dktx</code> folder on your VPS (with Tailscale signed in and MagicDNS enabled). It detects your private <code>*.ts.net</code> domain automatically, sets up HTTPS behind your Tailscale IP with zero open internet ports, and configures auto-start:
+              <strong>Windows VPS:</strong> Needs <strong>zero</strong> dktx files (only Tailscale + built-in RDP + Oracle Cloud Agent).
+            </div>
+            <div>
+              <strong>Linux VPS (24/7 Control Plane):</strong> From your Windows PC <code>dktx</code> folder, double-click <code>Deploy-To-Linux-Vps.cmd</code> (uses your PC&apos;s OpenSSH over Tailscale to push, install Node 24 + Caddy + Tailscale HTTPS, and start automatically) — <strong>or</strong> run directly on the Linux VPS:
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <code className="dktx-code">sudo bash scripts/install-linux-vps.sh</code>
@@ -440,13 +443,13 @@ export function SetupGuidePage({
               </button>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <code className="dktx-code">.\scripts\install-windows-vps.ps1</code>
+              <code className="dktx-code">.\Deploy-To-Linux-Vps.cmd</code>
               <button
                 type="button"
                 className="dktx-btn dktx-btn-secondary dktx-btn-sm"
-                onClick={() => void copyText('winCmd', '.\\scripts\\install-windows-vps.ps1')}
+                onClick={() => void copyText('pcDeployCmd', '.\\Deploy-To-Linux-Vps.cmd')}
               >
-                {copiedKey === 'winCmd' ? '✓ Copied' : 'Copy Windows VPS Command'}
+                {copiedKey === 'pcDeployCmd' ? '✓ Copied' : 'Copy PC→VPS Deploy'}
               </button>
             </div>
           </div>
