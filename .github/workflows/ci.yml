@@ -73,7 +73,7 @@ jobs:
 
       - name: Publish Windows Helper Tray binary
         if: matrix.os == 'windows-latest'
-        run: dotnet publish apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj -c Release -r win-x64 --self-contained false --no-restore -o dist/windows-helper
+        run: dotnet publish apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj -c Release -r win-x64 --self-contained false -o dist/windows-helper
 
       - name: Upload Windows Helper artifact
         if: matrix.os == 'windows-latest'
