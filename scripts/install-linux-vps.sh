@@ -115,8 +115,12 @@ if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
 fi
 
 cd "$INSTALL_DIR"
-npm ci
-npm run build
+if [ -f "$INSTALL_DIR/apps/server/dist/src/index.js" ] && [ -f "$INSTALL_DIR/apps/web/dist/index.html" ] && [ ! -f "$INSTALL_DIR/apps/web/src/App.tsx" ]; then
+  npm ci --omit=dev
+else
+  npm ci
+  npm run build
+fi
 
 mkdir -p "$DATA_DIR" "$ENV_DIR"
 chown -R dktx:dktx "$DATA_DIR" "$INSTALL_DIR"

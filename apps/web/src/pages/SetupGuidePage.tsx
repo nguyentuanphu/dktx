@@ -3,6 +3,7 @@ import {
   canPerform,
   type AutoDiscoveryReport,
   type DiscoveredHnmoEndpoint,
+  type HvrUpdateStatus,
   type Role,
   type SetupChecklistStatus,
   type StepUpProof,
@@ -15,6 +16,7 @@ import {
   type AppTab,
   type HelperBridge,
   type HelperBridgeStatus,
+  type HelperUpdateCheckResult,
   type LocalHnmoDetection,
 } from '../api/client';
 import { StepUpDialog } from '../components/StepUpDialog';
@@ -43,6 +45,14 @@ type PendingWizardDialog =
       title: string;
       description: string;
       confirmLabel: string;
+    }
+  | {
+      kind: 'apply_linux_update';
+      targetVersion: string;
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName: string;
     };
 
 function statusBadge(done: boolean, doneLabel = 'Ready', pendingLabel = 'To do') {
@@ -78,6 +88,10 @@ export function SetupGuidePage({
   const [applyingMatches, setApplyingMatches] = useState(false);
   const [tunnelBusyKey, setTunnelBusyKey] = useState<string | null>(null);
   const [tunnelUrls, setTunnelUrls] = useState<Record<string, string>>({});
+  const [updateStatus, setUpdateStatus] = useState<HvrUpdateStatus | null>(null);
+  const [helperUpdate, setHelperUpdate] = useState<HelperUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pairingResult, setPairingResult] = useState<{ deviceName: string; pairingCode?: string } | null>(null);
@@ -122,6 +136,36 @@ export function SetupGuidePage({
     [helperBridge],
   );
 
+  const runUpdateCheck = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      try {
+        const [sysRes, helperRes] = await Promise.all([
+          api.checkSystemUpdate(),
+          helperBridge.checkUpdate().catch(() => null),
+        ]);
+        setUpdateStatus(sysRes);
+        setHelperUpdate(helperRes);
+        if (!silent) {
+          setBanner({
+            kind: sysRes.ok ? (sysRes.updateAvailable ? 'success' : 'info') : 'error',
+            text: sysRes.statusMessage,
+          });
+        }
+      } catch (err) {
+        if (!silent) {
+          setBanner({
+            kind: 'error',
+            text: err instanceof ApiError ? err.message : 'Unable to check for HVR updates.',
+          });
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [helperBridge],
+  );
+
   const loadStatus = useCallback(async () => {
     setLoading(true);
     try {
@@ -132,6 +176,7 @@ export function SetupGuidePage({
       setSetupStatus(s);
       setHelperStatus(h);
       void runDiscovery(true);
+      void runUpdateCheck(true);
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -140,7 +185,7 @@ export function SetupGuidePage({
     } finally {
       setLoading(false);
     }
-  }, [helperBridge, runDiscovery]);
+  }, [helperBridge, runDiscovery, runUpdateCheck]);
 
   useEffect(() => {
     void loadStatus();
@@ -267,6 +312,15 @@ export function SetupGuidePage({
           kind: 'success',
           text: `Created helper pairing for "${res.device.deviceName}". Paste the code below into HVR.exe -> Pairing Token & Origins.`,
         });
+      } else if (pendingDialog.kind === 'apply_linux_update') {
+        const res = await api.applySystemUpdate(proof);
+        setBanner({
+          kind: res.ok ? 'success' : 'error',
+          text: res.message,
+        });
+        if (res.restarted) {
+          window.setTimeout(() => window.location.reload(), 4000);
+        }
       }
       setPendingDialog(null);
     } catch (err) {
@@ -404,6 +458,139 @@ export function SetupGuidePage({
                 : 'localhost works for Passkeys; Google Sign-In/Push prefer *.ts.net HTTPS'}
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Verified Auto-Update Status (Cloudflare R2 + Ed25519 Hub Signature) */}
+      <section className="dktx-card" aria-label="HVR Automatic Updates">
+        <div className="dktx-card-header">
+          <div>
+            <h2 className="dktx-card-title">HVR Software Updates (Ed25519 Verified Auto-Update)</h2>
+            <div className="dktx-hint">
+              Checks your Cloudflare R2 release feed (<code className="dktx-code">hnmo.au/api/hvr/latest</code>) and verifies Ed25519 signatures + SHA-256 checksums before updating.
+            </div>
+          </div>
+          {updateStatus?.updateAvailable ? (
+            <span className="dktx-badge dktx-badge-warn">Update Ready: v{updateStatus.latestVersion}</span>
+          ) : updateStatus?.ok ? (
+            <span className="dktx-badge dktx-badge-ok">Up to date · v{updateStatus.currentVersion}</span>
+          ) : (
+            <span className="dktx-badge">v{updateStatus?.currentVersion ?? '0.2.0'}</span>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 13 }}>
+            Control Plane: <strong>v{updateStatus?.currentVersion ?? '0.2.0'}</strong>
+            {helperStatus?.version ? (
+              <span>
+                {' '}
+                · HVR.exe Tray: <strong>v{helperStatus.version}</strong>
+              </span>
+            ) : null}
+            {updateStatus?.latestVersion ? (
+              <span>
+                {' '}
+                · Hub Latest: <strong>v{updateStatus.latestVersion}</strong>
+                {updateStatus.manifestVerified && updateStatus.keyId ? ` (Ed25519 Key ${updateStatus.keyId})` : ''}
+              </span>
+            ) : null}
+          </div>
+
+          {updateStatus?.notesEn && (
+            <div className="dktx-hint" style={{ fontSize: 12 }}>
+              <strong>Release notes:</strong> {updateStatus.notesEn}
+            </div>
+          )}
+
+          {updateStatus && !updateStatus.updateAvailable && updateStatus.statusMessage && (
+            <div className="dktx-hint" style={{ fontSize: 12 }}>
+              {updateStatus.statusMessage}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+              disabled={checkingUpdate}
+              onClick={() => void runUpdateCheck(false)}
+            >
+              {checkingUpdate ? 'Checking…' : '↻ Check for Updates Now'}
+            </button>
+
+            {helperStatus?.available && (helperUpdate?.updateAvailable || updateStatus?.updateAvailable) && (
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                disabled={applyingUpdate}
+                onClick={async () => {
+                  setApplyingUpdate(true);
+                  try {
+                    const res = await helperBridge.applyUpdate();
+                    setBanner({
+                      kind: res.ok ? 'success' : 'error',
+                      text: res.message,
+                    });
+                    if (res.ok) {
+                      window.setTimeout(() => window.location.reload(), 5500);
+                    }
+                  } catch (err) {
+                    setBanner({
+                      kind: 'error',
+                      text: err instanceof Error ? err.message : 'Failed to trigger HVR.exe update.',
+                    });
+                  } finally {
+                    setApplyingUpdate(false);
+                  }
+                }}
+              >
+                {applyingUpdate
+                  ? 'Downloading & Verifying…'
+                  : `⚡ Update HVR.exe + Console to v${helperUpdate?.latestVersion ?? updateStatus?.latestVersion}`}
+              </button>
+            )}
+
+            {isAdmin && updateStatus?.updateAvailable && updateStatus.latestVersion && updateStatus.canSelfUpdateServer && (
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                onClick={() => {
+                  setStepUpError(null);
+                  setPendingDialog({
+                    kind: 'apply_linux_update',
+                    targetVersion: updateStatus.latestVersion!,
+                    title: `Update Control Plane to v${updateStatus.latestVersion}`,
+                    description: `Downloads signed Linux bundle from Cloudflare R2, verifies Ed25519 + SHA-256, extracts, and restarts Control Plane.`,
+                    confirmLabel: 'Install Verified Update',
+                    requiredTargetName: 'update',
+                  });
+                }}
+              >
+                ⚡ Update Linux Control Plane (2FA)
+              </button>
+            )}
+          </div>
+
+          {updateStatus?.updateAvailable && updateStatus.platform === 'linux' && !updateStatus.canSelfUpdateServer && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <code className="dktx-code">
+                curl -fsSL https://hnmo.au/download/hvr?asset=linux -o /tmp/hvr.tar.gz &amp;&amp; sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz &amp;&amp; sudo systemctl restart dktx
+              </code>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                onClick={() =>
+                  void copyText(
+                    'linuxUpd',
+                    'curl -fsSL https://hnmo.au/download/hvr?asset=linux -o /tmp/hvr.tar.gz && sudo tar -C /opt/dktx -xzf /tmp/hvr.tar.gz && sudo systemctl restart dktx',
+                  )
+                }
+              >
+                {copiedKey === 'linuxUpd' ? '✓ Copied' : 'Copy VPS Update Command'}
+              </button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -918,7 +1105,11 @@ export function SetupGuidePage({
         title={pendingDialog?.title ?? ''}
         description={pendingDialog?.description}
         confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Continue'}
-        requiredTargetName={pendingDialog?.kind === 'seed_sandbox' ? pendingDialog.requiredTargetName : undefined}
+        requiredTargetName={
+          pendingDialog?.kind === 'seed_sandbox' || pendingDialog?.kind === 'apply_linux_update'
+            ? pendingDialog.requiredTargetName
+            : undefined
+        }
         totpEnabled={user.totpEnabled}
         passkeyCount={user.passkeyCount}
         busy={stepUpBusy}

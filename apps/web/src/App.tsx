@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { UserProfile, VpsInstance } from '@dktx/shared';
+import type { HvrUpdateStatus, UserProfile, VpsInstance } from '@dktx/shared';
 import {
   api,
   createHelperBridge,
@@ -77,6 +77,7 @@ export function App() {
   const [instances, setInstances] = useState<VpsInstance[]>([]);
   const [activeAlertsCount, setActiveAlertsCount] = useState(0);
   const [criticalAlertsCount, setCriticalAlertsCount] = useState(0);
+  const [updateBanner, setUpdateBanner] = useState<HvrUpdateStatus | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
   const helperBridge = useMemo(() => createHelperBridge(), []);
@@ -88,7 +89,7 @@ export function App() {
       setBootstrapRequired(status.bootstrapRequired);
       setAuthError(null);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to reach dktx control plane.');
+      setAuthError(err instanceof Error ? err.message : 'Unable to reach HNMO VPS Remote (HVR) control plane.');
     } finally {
       setAuthChecked(true);
     }
@@ -115,9 +116,18 @@ export function App() {
       setInstances([]);
       setActiveAlertsCount(0);
       setCriticalAlertsCount(0);
+      setUpdateBanner(null);
       return;
     }
     void refreshFleet();
+    void api
+      .checkSystemUpdate()
+      .then((res) => {
+        if (res.ok && res.manifestVerified && res.updateAvailable) {
+          setUpdateBanner(res);
+        }
+      })
+      .catch(() => undefined);
     const timer = window.setInterval(() => {
       void refreshFleet();
     }, 30_000);
@@ -354,6 +364,30 @@ export function App() {
         </header>
 
         <main className="dktx-main">
+          {updateBanner?.updateAvailable && route.tab !== 'guide' && (
+            <div className="dktx-alert-banner dktx-alert-info" role="status">
+              <span>
+                <strong>HNMO VPS Remote (HVR) v{updateBanner.latestVersion}</strong> is ready (Ed25519 verified, current v{updateBanner.currentVersion}).
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                  onClick={() => navigateToTab('guide')}
+                >
+                  Open Auto-Update →
+                </button>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                  onClick={() => setUpdateBanner(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {twoFactorMissing && route.tab !== 'security' && (
             <div className="dktx-alert-banner dktx-alert-warning" role="status">
               <span>

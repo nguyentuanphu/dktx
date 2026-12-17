@@ -16,6 +16,7 @@ public enum HelperConsentKind
     Rdp,
     Ssh,
     AdminTunnel,
+    SelfUpdate,
 }
 
 public sealed record HelperConsentRequest(
@@ -54,6 +55,8 @@ public sealed class LoopbackServer : IAsyncDisposable
     private readonly Func<HelperRdpLaunchRequest, string, CancellationToken, Task> _launchRdpAsync;
     private readonly Func<HelperSshConnectRequest, CancellationToken, Task<string?>>? _promptSshSecretAsync;
     private readonly HostKeyVerificationCallback _hostKeyVerifier;
+    private readonly Func<CancellationToken, Task<HvrUpdateCheckResult>>? _checkForUpdateAsync;
+    private readonly Func<string, CancellationToken, Task<(bool Ok, string Message, string? RestartVersion)>>? _applyUpdateAsync;
     private readonly bool _allowLoopbackMeshForTests;
     private readonly Action<string>? _log;
     private readonly ConcurrentDictionary<string, SshPortForwardTunnel> _activeAdminTunnels = new(StringComparer.OrdinalIgnoreCase);
@@ -72,7 +75,9 @@ public sealed class LoopbackServer : IAsyncDisposable
         HostKeyVerificationCallback hostKeyVerifier,
         Func<HelperSshConnectRequest, CancellationToken, Task<string?>>? promptSshSecretAsync = null,
         bool allowLoopbackMeshForTests = false,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<CancellationToken, Task<HvrUpdateCheckResult>>? checkForUpdateAsync = null,
+        Func<string, CancellationToken, Task<(bool Ok, string Message, string? RestartVersion)>>? applyUpdateAsync = null)
     {
         if (port is < 0 or > 65535)
         {
@@ -89,6 +94,8 @@ public sealed class LoopbackServer : IAsyncDisposable
         _promptSshSecretAsync = promptSshSecretAsync;
         _allowLoopbackMeshForTests = allowLoopbackMeshForTests;
         _log = log;
+        _checkForUpdateAsync = checkForUpdateAsync;
+        _applyUpdateAsync = applyUpdateAsync;
     }
 
     public int ListeningPort { get; private set; }
@@ -228,7 +235,7 @@ public sealed class LoopbackServer : IAsyncDisposable
                     status = "ready",
                     service = "dktx-windows-helper",
                     product = "HNMO VPS Remote (HVR)",
-                    version = "0.2.0",
+                    version = HvrVersionInfo.CurrentVersion,
                     port = ListeningPort,
                     deviceName = Environment.MachineName,
                     tailscaleIp = TailscaleGuard.DetectLocalTailscaleIpv4(),
@@ -271,7 +278,7 @@ public sealed class LoopbackServer : IAsyncDisposable
                 await WriteJsonAsync(netStream, 200, new
                 {
                     ok = true,
-                    version = "0.1.0",
+                    version = HvrVersionInfo.CurrentVersion,
                     deviceName = Environment.MachineName,
                     tailscaleIp = TailscaleGuard.DetectLocalTailscaleIpv4(),
                     keys = _vault.ListKeys(),
@@ -306,6 +313,56 @@ public sealed class LoopbackServer : IAsyncDisposable
                 string.Equals(path, "/api/admin-tunnel", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleAdminTunnelAsync(netStream, req, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/update/check", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_checkForUpdateAsync is null)
+                {
+                    await WriteJsonAsync(netStream, 501, new { error = "Update checker not configured." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var update = await _checkForUpdateAsync(ct).ConfigureAwait(false);
+                await WriteJsonAsync(netStream, 200, update, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/update/apply", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_applyUpdateAsync is null)
+                {
+                    await WriteJsonAsync(netStream, 501, new { error = "Self-updater not configured." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var consent = await _requestConsentAsync(
+                    new HelperConsentRequest(
+                        HelperConsentKind.SelfUpdate,
+                        allowedOrigin ?? "local",
+                        "HNMO VPS Remote (HVR)",
+                        "127.0.0.1",
+                        ListeningPort,
+                        Environment.UserName,
+                        "hvr-self-update"),
+                    ct).ConfigureAwait(false);
+
+                if (!consent)
+                {
+                    await WriteJsonAsync(netStream, 403, new { error = "User cancelled HVR update." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var result = await _applyUpdateAsync(allowedOrigin ?? "local", ct).ConfigureAwait(false);
+                await WriteJsonAsync(
+                    netStream,
+                    result.Ok ? 200 : 400,
+                    new { ok = result.Ok, message = result.Message, restartVersion = result.RestartVersion },
+                    allowedOrigin,
+                    ct).ConfigureAwait(false);
                 return;
             }
 

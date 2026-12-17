@@ -22,6 +22,7 @@ import {
   type HelperSshConnectRequest,
   type HnmoControlStatus,
   type HnmoLinkSummary,
+  type HvrUpdateStatus,
   type InstanceMetricPoint,
   type InstancePowerAction,
   type OracleAccountCreateInput,
@@ -177,6 +178,27 @@ export interface HelperAdminTunnelResponse {
   reused: boolean;
 }
 
+export interface HelperUpdateCheckResult {
+  ok: boolean;
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion?: string | null;
+  manifestVerified: boolean;
+  commit?: string | null;
+  keyId?: string | null;
+  notesEn?: string | null;
+  notesVi?: string | null;
+  downloadZipUrl?: string | null;
+  downloadExeUrl?: string | null;
+  statusMessage?: string | null;
+}
+
+export interface HelperUpdateApplyResult {
+  ok: boolean;
+  message: string;
+  restartVersion?: string | null;
+}
+
 export interface HelperBridge {
   baseUrl: string;
   getStatus(): Promise<HelperBridgeStatus>;
@@ -191,6 +213,8 @@ export interface HelperBridge {
   testConnection(host: string, port: number): Promise<{ reachable: boolean; latencyMs?: number; error?: string }>;
   detectLocalHnmo(): Promise<LocalHnmoDetection>;
   openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse>;
+  checkUpdate(): Promise<HelperUpdateCheckResult>;
+  applyUpdate(): Promise<HelperUpdateApplyResult>;
 }
 
 export class ApiError extends Error {
@@ -757,6 +781,26 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async checkSystemUpdate(): Promise<HvrUpdateStatus> {
+      const { data } = await request<HvrUpdateStatus>('/api/setup/update-check');
+      return data;
+    },
+
+    async applySystemUpdate(
+      stepUp: StepUpProof,
+    ): Promise<{ ok: boolean; updatedTo?: string; restarted?: boolean; message: string }> {
+      const { data } = await request<{
+        ok: boolean;
+        updatedTo?: string;
+        restarted?: boolean;
+        message: string;
+      }>('/api/setup/update-apply', {
+        method: 'POST',
+        body: { stepUp },
+      });
+      return data;
+    },
+
     async testAccount(
       input: Partial<OracleAccountCreateInput> & { accountId?: string },
     ): Promise<{ ok: boolean; message: string; compartments?: OracleCompartment[] }> {
@@ -1276,6 +1320,14 @@ export function createHelperBridge(
         },
         25000,
       );
+    },
+
+    async checkUpdate(): Promise<HelperUpdateCheckResult> {
+      return helperFetch<HelperUpdateCheckResult>('/api/update/check', { method: 'GET' }, 15000);
+    },
+
+    async applyUpdate(): Promise<HelperUpdateApplyResult> {
+      return helperFetch<HelperUpdateApplyResult>('/api/update/apply', { method: 'POST', body: '{}' }, 120000);
     },
   };
 }

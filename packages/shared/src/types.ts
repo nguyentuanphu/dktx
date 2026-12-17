@@ -529,3 +529,24 @@ export interface HelperSshConnectRequest {
   cols?: number;
   rows?: number;
 }
+
+export interface HvrUpdateStatus {
+  ok: boolean;
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  manifestVerified: boolean;
+  commit: string | null;
+  keyId: string | null;
+  notesEn: string | null;
+  notesVi: string | null;
+  publishedAt: string | null;
+  platform: string;
+  canSelfUpdateServer: boolean;
+  downloads: {
+    windowsExe: string | null;
+    windowsZip: string | null;
+    linuxTar: string | null;
+  } | null;
+  statusMessage: string;
+}

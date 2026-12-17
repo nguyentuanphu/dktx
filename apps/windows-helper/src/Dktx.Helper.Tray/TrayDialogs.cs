@@ -27,6 +27,7 @@ internal static class TrayDialogs
         {
             HelperConsentKind.Rdp => "Remote Desktop (mstsc.exe)",
             HelperConsentKind.AdminTunnel => "SSH Tunnel to Remote HNMO Admin Panel",
+            HelperConsentKind.SelfUpdate => "Install Verified HVR Update & Restart",
             _ => "SSH Terminal Session",
         };
 

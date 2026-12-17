@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
@@ -12,7 +13,8 @@ namespace Dktx.Helper.Tray;
 
 /// <summary>
 /// Manages the HNMO VPS Remote (HVR) Windows system tray icon, menu dialogs, silent Control Plane
-/// launcher (<see cref="LocalServerManager"/>), loopback bridge, SSH/AdminPanel tunnels, and RDP launches.
+/// launcher (<see cref="LocalServerManager"/>), loopback bridge, SSH/AdminPanel tunnels, RDP launches,
+/// and Ed25519-verified automatic updates.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class TrayApplicationContext : ApplicationContext
@@ -20,6 +22,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly HelperConfigStore _config;
     private readonly LocalKeyVault _vault;
     private readonly LocalServerManager _localServer;
+    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(3) };
     private readonly SynchronizationContext _uiContext;
     private readonly NotifyIcon _notifyIcon;
     private readonly Icon _trayIcon;
@@ -56,7 +59,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             VerifyHostKeyOnUiThread,
             PromptSshSecretOnUiThreadAsync,
             allowLoopbackMeshForTests: false,
-            log: msg => Debug.WriteLine($"[HVR] {msg}"));
+            log: msg => Debug.WriteLine($"[HVR] {msg}"),
+            checkForUpdateAsync: CheckForUpdateInternalAsync,
+            applyUpdateAsync: ApplyUpdateInternalAsync);
         _server.Start();
 
         _trayIcon = CreateTrayIcon();
@@ -64,13 +69,14 @@ public sealed class TrayApplicationContext : ApplicationContext
         _notifyIcon = new NotifyIcon
         {
             Icon = _trayIcon,
-            Text = $"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}",
+            Text = $"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}",
             ContextMenuStrip = menu,
             Visible = true,
         };
         _notifyIcon.DoubleClick += (_, _) => _ = OpenDashboardAsync(routeSuffix: null, interactiveErrors: true);
 
         _ = InitializeLocalBackendAsync(openBrowserOnReady);
+        _ = RunBackgroundUpdateCheckLoopAsync();
     }
 
     /// <summary>
@@ -157,6 +163,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         var openHnmoItem = new ToolStripMenuItem("Open Local HNMO Admin Panel (Auto-Detect)", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
         var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
         var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
+        var checkUpdatesItem = new ToolStripMenuItem("Check for HVR Updates...", null, (_, _) => _ = CheckAndPromptUpdateAsync());
 
         _startupMenuItem = new ToolStripMenuItem("Start With Windows")
         {
@@ -180,6 +187,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             new ToolStripSeparator(),
             manageKeysItem,
             pairingItem,
+            checkUpdatesItem,
             _startupMenuItem,
             new ToolStripSeparator(),
             quitItem,
@@ -498,6 +506,215 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private async Task RunBackgroundUpdateCheckLoopAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            string? notifiedVersion = null;
+            while (Volatile.Read(ref _disposed) == 0)
+            {
+                var check = await CheckForUpdateInternalAsync(CancellationToken.None).ConfigureAwait(false);
+                if (check.Ok && check.ManifestVerified && check.UpdateAvailable &&
+                    !string.IsNullOrWhiteSpace(check.LatestVersion) &&
+                    !string.Equals(notifiedVersion, check.LatestVersion, StringComparison.Ordinal))
+                {
+                    notifiedVersion = check.LatestVersion;
+                    ShowTrayBalloon(
+                        "HNMO VPS Remote (HVR) Update Available",
+                        $"Version v{check.LatestVersion} is ready (Ed25519 verified). Right-click HVR -> Check for HVR Updates to install.",
+                        ToolTipIcon.Info);
+                }
+
+                await Task.Delay(TimeSpan.FromHours(6)).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Background checks are best-effort.
+        }
+    }
+
+    private Task<HvrUpdateCheckResult> CheckForUpdateInternalAsync(CancellationToken ct) =>
+        HvrUpdater.CheckForUpdateAsync(
+            HvrVersionInfo.CurrentVersion,
+            _httpClient,
+            _config.GetUpdateFeedUrl(),
+            Ed25519Verifier.PinnedHubPublicKeyPem,
+            allowLoopbackForTests: false,
+            ct);
+
+    private async Task CheckAndPromptUpdateAsync()
+    {
+        SetTrayTooltip("HVR — Checking for updates...");
+        var check = await CheckForUpdateInternalAsync(CancellationToken.None).ConfigureAwait(false);
+        SetTrayTooltip($"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}");
+
+        if (!check.Ok)
+        {
+            _uiContext.Post(_ =>
+            {
+                MessageBox.Show(
+                    check.StatusMessage ?? "Unable to check for updates.",
+                    "HNMO VPS Remote (HVR) — Updates",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }, null);
+            return;
+        }
+
+        if (!check.UpdateAvailable || string.IsNullOrWhiteSpace(check.LatestVersion))
+        {
+            _uiContext.Post(_ =>
+            {
+                MessageBox.Show(
+                    check.StatusMessage ?? $"You are up to date (v{check.CurrentVersion}).",
+                    "HNMO VPS Remote (HVR) — Updates",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }, null);
+            return;
+        }
+
+        var notes = !string.IsNullOrWhiteSpace(check.NotesEn) ? $"\r\n\r\nNotes:\r\n{check.NotesEn}" : string.Empty;
+        var approved = await RunOnUiThreadAsync(() => MessageBox.Show(
+            $"A verified HVR update is ready!\r\n\r\n" +
+            $"Current: v{check.CurrentVersion}\r\n" +
+            $"New: v{check.LatestVersion} (Ed25519 Key: {check.KeyId})\r\n" +
+            notes +
+            "\r\n\r\nDownload and install v" + check.LatestVersion + " now? (Updates both HVR.exe and backend/Web UI and restarts HVR.)",
+            "HNMO VPS Remote (HVR) — Update Available",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Information) == DialogResult.Yes, CancellationToken.None).ConfigureAwait(false);
+
+        if (!approved)
+        {
+            return;
+        }
+
+        var (ok, message, _) = await ApplyUpdateInternalAsync("tray-menu", CancellationToken.None).ConfigureAwait(false);
+        if (!ok)
+        {
+            _uiContext.Post(_ =>
+            {
+                MessageBox.Show(message, "HNMO VPS Remote (HVR) — Update Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }, null);
+        }
+    }
+
+    private async Task<(bool Ok, string Message, string? RestartVersion)> ApplyUpdateInternalAsync(
+        string origin,
+        CancellationToken ct)
+    {
+        SetTrayTooltip("HVR — Downloading verified update...");
+        var check = await CheckForUpdateInternalAsync(ct).ConfigureAwait(false);
+        if (!check.Ok || !check.ManifestVerified || !check.UpdateAvailable || string.IsNullOrWhiteSpace(check.LatestVersion))
+        {
+            SetTrayTooltip($"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}");
+            return (false, check.StatusMessage ?? "No verified newer release available.", null);
+        }
+
+        var updatesRoot = Path.Combine(_config.DataDirectory, "updates");
+        var staged = await HvrUpdater.DownloadAndStageBundleAsync(
+            check,
+            updatesRoot,
+            _httpClient,
+            allowLoopbackForTests: false,
+            ct).ConfigureAwait(false);
+
+        if (!staged.Ok || string.IsNullOrWhiteSpace(staged.StagedDirectory) || string.IsNullOrWhiteSpace(staged.StagedExePath))
+        {
+            SetTrayTooltip($"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}");
+            return (false, staged.Error ?? "Failed to stage HVR update.", null);
+        }
+
+        var currentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe) || !currentExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, $"Staged verified update v{check.LatestVersion} at {staged.StagedDirectory}, but current process is not running from HVR.exe (likely dotnet run).", check.LatestVersion);
+        }
+
+        var workspaceRoot = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
+        var scriptPath = Path.Combine(Path.GetTempPath(), $"hvr-apply-{Guid.NewGuid():N}.ps1");
+        var scriptContent = BuildAtomicUpdaterScript(
+            Environment.ProcessId,
+            staged.StagedDirectory,
+            currentExe,
+            workspaceRoot);
+        await File.WriteAllTextAsync(scriptPath, scriptContent, Encoding.UTF8, ct).ConfigureAwait(false);
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+
+        // Stop the managed backend first so node.exe releases files inside apps/server/dist cleanly.
+        _localServer.Dispose();
+
+        if (Process.Start(psi) is null)
+        {
+            return (false, "Failed to start background update applier.", null);
+        }
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(350).ConfigureAwait(false);
+            _uiContext.Post(_ => QuitApplication(), null);
+        }, CancellationToken.None);
+
+        return (true, $"Installing verified v{check.LatestVersion} and restarting HVR ({origin})...", check.LatestVersion);
+    }
+
+    private static string BuildAtomicUpdaterScript(
+        int waitPid,
+        string stagedDir,
+        string targetExe,
+        string? workspaceDir)
+    {
+        static string Q(string raw) => "'" + raw.Replace("'", "''") + "'";
+        var targetWorkspace = string.IsNullOrWhiteSpace(workspaceDir) ? Path.GetDirectoryName(targetExe)! : workspaceDir;
+        return $@"
+$ErrorActionPreference = 'Stop'
+$waitPid = {waitPid}
+for ($i = 0; $i -lt 60; $i++) {{
+  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 500
+}}
+Start-Sleep -Milliseconds 400
+$staged = {Q(stagedDir)}
+$exeDst = {Q(targetExe)}
+$wsDst = {Q(targetWorkspace)}
+Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force
+$prevLock = Join-Path $wsDst 'package-lock.json'
+$prevHash = if (Test-Path $prevLock) {{ (Get-FileHash -Path $prevLock -Algorithm SHA256).Hash }} else {{ '' }}
+foreach ($rel in @('version.json', 'VERSION', 'package.json', 'package-lock.json', 'README.md', 'Start-Dktx-Local.cmd', 'Start-Dktx-Local.ps1', 'Deploy-To-Linux-Vps.cmd', 'Deploy-To-Linux-Vps.ps1')) {{
+  $srcFile = Join-Path $staged $rel
+  if (Test-Path $srcFile) {{
+    Copy-Item -Path $srcFile -Destination (Join-Path $wsDst $rel) -Force
+  }}
+}}
+foreach ($relDir in @('packages\shared\dist', 'apps\server\dist', 'apps\web\dist', 'scripts', 'docs')) {{
+  $srcDir = Join-Path $staged $relDir
+  if (Test-Path $srcDir) {{
+    $dstDir = Join-Path $wsDst $relDir
+    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
+  }}
+}}
+$newHash = if (Test-Path $prevLock) {{ (Get-FileHash -Path $prevLock -Algorithm SHA256).Hash }} else {{ '' }}
+if ((-not (Test-Path (Join-Path $wsDst 'node_modules')) -or ($prevHash -ne $newHash)) -and (Get-Command npm -ErrorAction SilentlyContinue)) {{
+  Push-Location $wsDst
+  try {{ & npm ci --omit=dev }} catch {{ }}
+  Pop-Location
+}}
+Start-Process -FilePath $exeDst | Out-Null
+Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+";
+    }
+
     private void QuitApplication()
     {
         ExitThread();
@@ -517,6 +734,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
 
             _localServer.Dispose();
+            _httpClient.Dispose();
 
             foreach (var tempPath in _activeTempRdpFiles.Keys)
             {

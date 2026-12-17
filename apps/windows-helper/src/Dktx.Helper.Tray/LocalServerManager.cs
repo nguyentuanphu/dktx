@@ -163,11 +163,15 @@ public sealed class LocalServerManager : IDisposable
 
             if (!Directory.Exists(nodeModules))
             {
-                onProgress?.Invoke("Installing dependencies (first-time setup)...");
-                var (okCi, ciErr) = await RunHiddenCommandAsync("npm", "ci", workspaceRoot, ct).ConfigureAwait(false);
+                var prebuilt = File.Exists(serverEntry) && File.Exists(webEntry);
+                onProgress?.Invoke(prebuilt
+                    ? "Installing runtime packages (first-time setup)..."
+                    : "Installing dependencies (first-time setup)...");
+                var ciArgs = prebuilt ? "ci --omit=dev" : "ci";
+                var (okCi, ciErr) = await RunHiddenCommandAsync("npm", ciArgs, workspaceRoot, ct).ConfigureAwait(false);
                 if (!okCi)
                 {
-                    return (false, $"npm ci failed: {ciErr}");
+                    return (false, $"npm {ciArgs} failed: {ciErr}");
                 }
             }
 

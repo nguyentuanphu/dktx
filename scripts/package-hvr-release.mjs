@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+/**
+ * Builds HVR release bundles for Cloudflare R2 distribution:
+ *   - HVR.exe (single-file Windows app)
+ *   - HVR-Windows-x64.zip (full Windows bundle: HVR.exe + prebuilt Control Plane & PWA)
+ *   - HVR-linux-control-plane.tar.gz (Linux VPS bundle)
+ */
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--') && i + 1 < argv.length) {
+      out[arg.slice(2)] = argv[i + 1];
+      i++;
+    }
+  }
+  return out;
+}
+
+function copyTree(src, dst) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.cpSync(src, dst, { recursive: true, force: true });
+}
+
+function sha256File(filePath) {
+  const bytes = fs.readFileSync(filePath);
+  return {
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    size: bytes.length,
+  };
+}
+
+function createZipArchive(sourceDir, outZipPath) {
+  if (fs.existsSync(outZipPath)) fs.rmSync(outZipPath, { force: true });
+  if (process.platform === 'win32') {
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `Compress-Archive -Path '${path.join(sourceDir, '*').replaceAll("'", "''")}' -DestinationPath '${outZipPath.replaceAll("'", "''")}' -Force`,
+      ],
+      { stdio: 'inherit' },
+    );
+  } else {
+    execFileSync('zip', ['-rq', outZipPath, '.'], { cwd: sourceDir, stdio: 'inherit' });
+  }
+}
+
+function createTarGzArchive(sourceDir, outTarPath) {
+  if (fs.existsSync(outTarPath)) fs.rmSync(outTarPath, { force: true });
+  execFileSync('tar', ['-czf', outTarPath, '-C', sourceDir, '.'], { stdio: 'inherit' });
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const rawBase = fs.readFileSync(path.join(REPO_ROOT, 'VERSION'), 'utf8').trim();
+  const tag = (args.tag || rawBase).trim();
+  if (!/^\d+\.\d+\.\d+$/.test(tag)) {
+    throw new Error(`Invalid release tag "${tag}". Expected SemVer like 0.2.0.`);
+  }
+  const commit = (args.commit || process.env.GITHUB_SHA || 'local').trim().slice(0, 40);
+  const exePath = path.resolve(REPO_ROOT, args.exe || 'dist/HVR/HVR.exe');
+  const outDir = path.resolve(REPO_ROOT, args.out || 'dist/release');
+
+  if (!fs.existsSync(exePath)) {
+    throw new Error(`Single-file binary not found at ${exePath}. Run npm run helper:publish first.`);
+  }
+  for (const required of [
+    'packages/shared/dist/src/index.js',
+    'apps/server/dist/src/index.js',
+    'apps/web/dist/index.html',
+  ]) {
+    if (!fs.existsSync(path.join(REPO_ROOT, required))) {
+      throw new Error(`Missing built workspace artifact: ${required}. Run npm run build first.`);
+    }
+  }
+
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const stageWin = path.join(outDir, '_stage_win');
+  const stageLinux = path.join(outDir, '_stage_linux');
+  fs.mkdirSync(stageWin, { recursive: true });
+  fs.mkdirSync(stageLinux, { recursive: true });
+
+  const versionJson = JSON.stringify(
+    {
+      version: tag,
+      commit,
+      builtAt: new Date().toISOString(),
+      channel: 'official',
+    },
+    null,
+    2,
+  );
+
+  // Common prebuilt workspace runtime files for both Windows full bundle and Linux VPS tarball
+  const commonFiles = [
+    'package.json',
+    'package-lock.json',
+    'README.md',
+    'packages/shared/package.json',
+    'apps/server/package.json',
+    'apps/web/package.json',
+    'scripts/install-linux-vps.sh',
+    'docs/SETUP_GUIDE.md',
+  ];
+  const commonDirs = [
+    'packages/shared/dist',
+    'apps/server/dist',
+    'apps/web/dist',
+  ];
+
+  for (const stage of [stageWin, stageLinux]) {
+    fs.writeFileSync(path.join(stage, 'VERSION'), `${tag}\n`, 'utf8');
+    fs.writeFileSync(path.join(stage, 'version.json'), `${versionJson}\n`, 'utf8');
+    for (const rel of commonFiles) {
+      const full = path.join(REPO_ROOT, rel);
+      if (fs.existsSync(full)) copyTree(full, path.join(stage, rel));
+    }
+    for (const rel of commonDirs) {
+      copyTree(path.join(REPO_ROOT, rel), path.join(stage, rel));
+    }
+  }
+
+  // Windows-only launcher & deploy helpers
+  for (const winRel of [
+    'Start-Dktx-Local.cmd',
+    'Start-Dktx-Local.ps1',
+    'Deploy-To-Linux-Vps.cmd',
+    'Deploy-To-Linux-Vps.ps1',
+  ]) {
+    const full = path.join(REPO_ROOT, winRel);
+    if (fs.existsSync(full)) copyTree(full, path.join(stageWin, winRel));
+  }
+  fs.copyFileSync(exePath, path.join(stageWin, 'HVR.exe'));
+
+  const standaloneExe = path.join(outDir, 'HVR.exe');
+  const winZip = path.join(outDir, 'HVR-Windows-x64.zip');
+  const linuxTar = path.join(outDir, 'HVR-linux-control-plane.tar.gz');
+
+  fs.copyFileSync(exePath, standaloneExe);
+  createZipArchive(stageWin, winZip);
+  createTarGzArchive(stageLinux, linuxTar);
+
+  fs.rmSync(stageWin, { recursive: true, force: true });
+  fs.rmSync(stageLinux, { recursive: true, force: true });
+
+  const meta = {
+    version: tag,
+    commit,
+    releaseDate: new Date().toISOString().slice(0, 10),
+    assets: {
+      windowsExe: { file: 'HVR.exe', ...sha256File(standaloneExe) },
+      windowsZip: { file: 'HVR-Windows-x64.zip', ...sha256File(winZip) },
+      linuxTar: { file: 'HVR-linux-control-plane.tar.gz', ...sha256File(linuxTar) },
+    },
+  };
+  fs.writeFileSync(path.join(outDir, 'release-meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  console.log(`Packaged HVR ${tag} into ${outDir}:`, meta.assets);
+}
+
+main();

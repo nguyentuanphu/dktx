@@ -132,6 +132,22 @@ public sealed class HelperConfigStore
         }
     }
 
+    public string GetUpdateFeedUrl()
+    {
+        var envFeed = Environment.GetEnvironmentVariable("HVR_UPDATE_URL");
+        if (!string.IsNullOrWhiteSpace(envFeed) && HvrUpdater.IsSafeRemoteUrl(envFeed, allowLoopbackForTests: false))
+        {
+            return envFeed.Trim();
+        }
+
+        lock (_sync)
+        {
+            return HvrUpdater.IsSafeRemoteUrl(_settings.UpdateFeedUrl, allowLoopbackForTests: false)
+                ? _settings.UpdateFeedUrl!.Trim()
+                : HvrUpdater.DefaultFeedUrl;
+        }
+    }
+
     public string? GetWorkspacePath()
     {
         lock (_sync)
@@ -483,6 +499,9 @@ public sealed class HelperConfigStore
 
         [JsonPropertyName("workspacePath")]
         public string? WorkspacePath { get; init; }
+
+        [JsonPropertyName("updateFeedUrl")]
+        public string? UpdateFeedUrl { get; init; }
 
         [JsonPropertyName("protectedPairingTokenBase64")]
         public string? ProtectedPairingTokenBase64 { get; init; }

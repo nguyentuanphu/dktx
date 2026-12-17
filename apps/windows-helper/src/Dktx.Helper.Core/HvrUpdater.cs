@@ -1,0 +1,525 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace Dktx.Helper.Core;
+
+public sealed record HvrAssetDescriptor(
+    [property: JsonPropertyName("file")] string File,
+    [property: JsonPropertyName("sha256")] string Sha256,
+    [property: JsonPropertyName("size")] long Size);
+
+public sealed record HvrManifestAssets(
+    [property: JsonPropertyName("windowsExe")] HvrAssetDescriptor WindowsExe,
+    [property: JsonPropertyName("windowsZip")] HvrAssetDescriptor WindowsZip,
+    [property: JsonPropertyName("linuxTar")] HvrAssetDescriptor LinuxTar);
+
+public sealed record HvrManifestNotes(
+    [property: JsonPropertyName("en")] string? En,
+    [property: JsonPropertyName("vi")] string? Vi);
+
+public sealed record HvrReleaseManifest(
+    [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
+    [property: JsonPropertyName("artifactType")] string ArtifactType,
+    [property: JsonPropertyName("channel")] string Channel,
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("releaseDate")] string ReleaseDate,
+    [property: JsonPropertyName("commit")] string Commit,
+    [property: JsonPropertyName("keyId")] string KeyId,
+    [property: JsonPropertyName("notes")] HvrManifestNotes? Notes,
+    [property: JsonPropertyName("assets")] HvrManifestAssets Assets);
+
+public sealed record HvrUpdateCheckResult(
+    bool Ok,
+    bool UpdateAvailable,
+    string CurrentVersion,
+    string? LatestVersion,
+    bool ManifestVerified,
+    string? Commit,
+    string? KeyId,
+    string? NotesEn,
+    string? NotesVi,
+    string? DownloadZipUrl,
+    string? DownloadExeUrl,
+    string? ExpectedZipSha256,
+    long ExpectedZipSize,
+    string? StatusMessage);
+
+public sealed record HvrStagedBundleResult(
+    bool Ok,
+    string? StagedDirectory,
+    string? StagedExePath,
+    string? Error);
+
+/// <summary>
+/// Checks <c>/api/hvr/latest</c>, cryptographically verifies Ed25519 release manifests against the pinned
+/// Hub public key (<c>HNMO-HVR-MANIFEST-V1\n</c>), verifies SHA-256 of downloaded archives, and stages
+/// updates safely against ZipSlip traversal.
+/// </summary>
+public static partial class HvrUpdater
+{
+    public const string DefaultFeedUrl = "https://hnmo.au/api/hvr/latest";
+    public const string ManifestSignDomain = "HNMO-HVR-MANIFEST-V1\n";
+    private const int MaxManifestBytes = 512 * 1024;
+    private const int MaxSignatureBytes = 8 * 1024;
+    private const long MaxArchiveBytes = 250L * 1024 * 1024;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    [GeneratedRegex(@"^v?(?<maj>\d+)\.(?<min>\d+)\.(?<pat>\d+)$", RegexOptions.CultureInvariant)]
+    private static partial Regex SemVerRegex();
+
+    [GeneratedRegex(@"^[0-9a-fA-F]{64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex Sha256Regex();
+
+    public static bool TryParseSemVer(string? raw, out (int Major, int Minor, int Patch) version)
+    {
+        version = default;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var match = SemVerRegex().Match(raw.Trim());
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        if (!int.TryParse(match.Groups["maj"].Value, out var maj) ||
+            !int.TryParse(match.Groups["min"].Value, out var min) ||
+            !int.TryParse(match.Groups["pat"].Value, out var pat))
+        {
+            return false;
+        }
+
+        version = (maj, min, pat);
+        return true;
+    }
+
+    public static int CompareVersions(string left, string right)
+    {
+        if (!TryParseSemVer(left, out var l) || !TryParseSemVer(right, out var r))
+        {
+            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var c = l.Major.CompareTo(r.Major);
+        if (c != 0) return c;
+        c = l.Minor.CompareTo(r.Minor);
+        return c != 0 ? c : l.Patch.CompareTo(r.Patch);
+    }
+
+    public static bool IsSafeRemoteUrl(string? rawUrl, bool allowLoopbackForTests = false)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl) || !Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            return false;
+        }
+
+        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (allowLoopbackForTests &&
+            string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+            (string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static async Task<HvrUpdateCheckResult> CheckForUpdateAsync(
+        string currentVersion,
+        HttpClient httpClient,
+        string? feedUrl = null,
+        string? trustedPublicKeyPem = null,
+        bool allowLoopbackForTests = false,
+        CancellationToken ct = default)
+    {
+        var targetFeed = string.IsNullOrWhiteSpace(feedUrl) ? DefaultFeedUrl : feedUrl.Trim();
+        var pubPem = string.IsNullOrWhiteSpace(trustedPublicKeyPem)
+            ? Ed25519Verifier.PinnedHubPublicKeyPem
+            : trustedPublicKeyPem;
+
+        if (!IsSafeRemoteUrl(targetFeed, allowLoopbackForTests))
+        {
+            return Failure(currentVersion, "Update feed URL must use HTTPS.");
+        }
+
+        if (!Ed25519Verifier.TryParseSpkiPem(pubPem, out var pubRaw, out var expectedKeyId))
+        {
+            return Failure(currentVersion, "Pinned Ed25519 release public key is invalid.");
+        }
+
+        LatestFeedDto? feed;
+        try
+        {
+            using var res = await httpClient.GetAsync(targetFeed, ct).ConfigureAwait(false);
+            if ((int)res.StatusCode == 404)
+            {
+                return new HvrUpdateCheckResult(
+                    Ok: true,
+                    UpdateAvailable: false,
+                    CurrentVersion: currentVersion,
+                    LatestVersion: null,
+                    ManifestVerified: false,
+                    Commit: null,
+                    KeyId: expectedKeyId,
+                    NotesEn: null,
+                    NotesVi: null,
+                    DownloadZipUrl: null,
+                    DownloadExeUrl: null,
+                    ExpectedZipSha256: null,
+                    ExpectedZipSize: 0,
+                    StatusMessage: "No HVR release has been published on the Hub yet.");
+            }
+
+            if (!res.IsSuccessStatusCode)
+            {
+                return Failure(currentVersion, $"Update feed returned HTTP {(int)res.StatusCode}.");
+            }
+
+            var jsonBytes = await ReadBoundedAsync(res.Content, MaxManifestBytes, ct).ConfigureAwait(false);
+            feed = JsonSerializer.Deserialize<LatestFeedDto>(jsonBytes, JsonOptions);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return Failure(currentVersion, $"Unable to contact HVR update feed: {ex.Message}");
+        }
+
+        if (feed is null || !TryParseSemVer(feed.TagName, out _))
+        {
+            return Failure(currentVersion, "Update feed returned an invalid version payload.");
+        }
+
+        if (!IsSafeRemoteUrl(feed.ManifestUrl, allowLoopbackForTests) ||
+            !IsSafeRemoteUrl(feed.SignatureUrl, allowLoopbackForTests))
+        {
+            return Failure(currentVersion, "Release feed did not provide valid signed manifest URLs.");
+        }
+
+        byte[] manifestBytes;
+        byte[] sigBytes;
+        try
+        {
+            using var manRes = await httpClient.GetAsync(feed.ManifestUrl, ct).ConfigureAwait(false);
+            if (!manRes.IsSuccessStatusCode)
+            {
+                return Failure(currentVersion, $"Failed to fetch release manifest (HTTP {(int)manRes.StatusCode}).");
+            }
+
+            manifestBytes = await ReadBoundedAsync(manRes.Content, MaxManifestBytes, ct).ConfigureAwait(false);
+
+            using var sigRes = await httpClient.GetAsync(feed.SignatureUrl, ct).ConfigureAwait(false);
+            if (!sigRes.IsSuccessStatusCode)
+            {
+                return Failure(currentVersion, $"Failed to fetch manifest signature (HTTP {(int)sigRes.StatusCode}).");
+            }
+
+            sigBytes = await ReadBoundedAsync(sigRes.Content, MaxSignatureBytes, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return Failure(currentVersion, $"Failed to download release signature metadata: {ex.Message}");
+        }
+
+        SignatureDocDto? sigDoc;
+        try
+        {
+            sigDoc = JsonSerializer.Deserialize<SignatureDocDto>(sigBytes, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return Failure(currentVersion, "Release signature file is malformed JSON.");
+        }
+
+        if (sigDoc is null ||
+            sigDoc.SchemaVersion != 1 ||
+            !string.Equals(sigDoc.Algorithm, "ed25519", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(sigDoc.KeyId, expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(sigDoc.Signature))
+        {
+            return Failure(currentVersion, "Release signature metadata rejected (key ID or algorithm mismatch).");
+        }
+
+        byte[] rawSig;
+        try
+        {
+            rawSig = Convert.FromBase64String(sigDoc.Signature);
+        }
+        catch (FormatException)
+        {
+            return Failure(currentVersion, "Release signature base64 encoding is invalid.");
+        }
+
+        var domainBytes = Encoding.UTF8.GetBytes(ManifestSignDomain);
+        var signedPayload = new byte[domainBytes.Length + manifestBytes.Length];
+        domainBytes.CopyTo(signedPayload, 0);
+        manifestBytes.CopyTo(signedPayload, domainBytes.Length);
+
+        if (!Ed25519Verifier.Verify(pubRaw, signedPayload, rawSig))
+        {
+            return Failure(currentVersion, "Ed25519 release signature verification failed.");
+        }
+
+        HvrReleaseManifest? manifest;
+        try
+        {
+            manifest = JsonSerializer.Deserialize<HvrReleaseManifest>(manifestBytes, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return Failure(currentVersion, "Signed release manifest is malformed JSON.");
+        }
+
+        if (manifest is null ||
+            manifest.SchemaVersion != 1 ||
+            !string.Equals(manifest.ArtifactType, "hnmo-vps-remote", StringComparison.Ordinal) ||
+            !string.Equals(manifest.Channel, "official", StringComparison.Ordinal) ||
+            !string.Equals(manifest.Version, feed.TagName, StringComparison.Ordinal) ||
+            !string.Equals(manifest.KeyId, expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
+            manifest.Assets?.WindowsZip is null ||
+            !Sha256Regex().IsMatch(manifest.Assets.WindowsZip.Sha256) ||
+            manifest.Assets.WindowsZip.Size <= 0)
+        {
+            return Failure(currentVersion, "Signed manifest contents failed structural validation.");
+        }
+
+        var zipUrl = feed.Downloads?.WindowsZip;
+        if (!IsSafeRemoteUrl(zipUrl, allowLoopbackForTests))
+        {
+            return Failure(currentVersion, "Update package URL is missing or uses an unsafe scheme.");
+        }
+
+        var updateAvailable = CompareVersions(currentVersion, manifest.Version) < 0;
+        return new HvrUpdateCheckResult(
+            Ok: true,
+            UpdateAvailable: updateAvailable,
+            CurrentVersion: currentVersion,
+            LatestVersion: manifest.Version,
+            ManifestVerified: true,
+            Commit: manifest.Commit,
+            KeyId: expectedKeyId,
+            NotesEn: manifest.Notes?.En,
+            NotesVi: manifest.Notes?.Vi,
+            DownloadZipUrl: zipUrl,
+            DownloadExeUrl: IsSafeRemoteUrl(feed.Downloads?.WindowsExe, allowLoopbackForTests) ? feed.Downloads?.WindowsExe : null,
+            ExpectedZipSha256: manifest.Assets.WindowsZip.Sha256.ToLowerInvariant(),
+            ExpectedZipSize: manifest.Assets.WindowsZip.Size,
+            StatusMessage: updateAvailable
+                ? $"Verified update v{manifest.Version} available (current v{currentVersion})."
+                : $"Already running the latest HVR release (v{currentVersion}).");
+    }
+
+    public static async Task<HvrStagedBundleResult> DownloadAndStageBundleAsync(
+        HvrUpdateCheckResult check,
+        string stageRootDirectory,
+        HttpClient httpClient,
+        bool allowLoopbackForTests = false,
+        CancellationToken ct = default)
+    {
+        if (!check.Ok || !check.ManifestVerified || string.IsNullOrWhiteSpace(check.LatestVersion) ||
+            string.IsNullOrWhiteSpace(check.DownloadZipUrl) || string.IsNullOrWhiteSpace(check.ExpectedZipSha256) ||
+            check.ExpectedZipSize <= 0 || check.ExpectedZipSize > MaxArchiveBytes)
+        {
+            return new HvrStagedBundleResult(false, null, null, "Update check result is not verified or incomplete.");
+        }
+
+        if (!IsSafeRemoteUrl(check.DownloadZipUrl, allowLoopbackForTests))
+        {
+            return new HvrStagedBundleResult(false, null, null, "Refusing non-HTTPS package download URL.");
+        }
+
+        var versionDir = Path.Combine(Path.GetFullPath(stageRootDirectory), check.LatestVersion);
+        var zipPath = Path.Combine(versionDir, "HVR-Windows-x64.zip");
+        var stagedDir = Path.Combine(versionDir, "staged");
+        if (Directory.Exists(versionDir))
+        {
+            Directory.Delete(versionDir, recursive: true);
+        }
+
+        Directory.CreateDirectory(versionDir);
+
+        try
+        {
+            using var res = await httpClient.GetAsync(check.DownloadZipUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return new HvrStagedBundleResult(false, null, null, $"Package download failed with HTTP {(int)res.StatusCode}.");
+            }
+
+            if (res.Content.Headers.ContentLength is long len && len != check.ExpectedZipSize)
+            {
+                return new HvrStagedBundleResult(false, null, null, "Package byte length does not match signed manifest.");
+            }
+
+            await using (var remoteStream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var buffer = new byte[65536];
+                long total = 0;
+                int read;
+                while ((read = await remoteStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    total += read;
+                    if (total > MaxArchiveBytes || total > check.ExpectedZipSize)
+                    {
+                        return new HvrStagedBundleResult(false, null, null, "Downloaded archive exceeded manifest size.");
+                    }
+
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                }
+
+                if (total != check.ExpectedZipSize)
+                {
+                    return new HvrStagedBundleResult(false, null, null, "Downloaded archive ended early (size mismatch).");
+                }
+            }
+
+            string actualHash;
+            await using (var verifyStream = File.OpenRead(zipPath))
+            {
+                var digest = await SHA256.HashDataAsync(verifyStream, ct).ConfigureAwait(false);
+                actualHash = Convert.ToHexStringLower(digest);
+            }
+
+            if (!string.Equals(actualHash, check.ExpectedZipSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteDir(versionDir);
+                return new HvrStagedBundleResult(false, null, null, "Archive SHA-256 verification failed. Update aborted.");
+            }
+
+            Directory.CreateDirectory(stagedDir);
+            var stagedRoot = Path.GetFullPath(stagedDir);
+            var rootPrefix = stagedRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? stagedRoot
+                : stagedRoot + Path.DirectorySeparatorChar;
+
+            using (var archive = ZipFile.OpenRead(zipPath))
+            {
+                foreach (var entry in archive.Entries)
+                {
+                    var normalizedEntry = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                    var destinationPath = Path.GetFullPath(Path.Combine(stagedRoot, normalizedEntry));
+                    if (!destinationPath.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteDir(versionDir);
+                        return new HvrStagedBundleResult(false, null, null, $"Blocked unsafe zip entry path '{entry.FullName}'.");
+                    }
+
+                    if (string.IsNullOrEmpty(entry.Name))
+                    {
+                        Directory.CreateDirectory(destinationPath);
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+                    entry.ExtractToFile(destinationPath, overwrite: true);
+                }
+            }
+
+            var stagedExe = Path.Combine(stagedRoot, "HVR.exe");
+            if (!File.Exists(stagedExe))
+            {
+                TryDeleteDir(versionDir);
+                return new HvrStagedBundleResult(false, null, null, "Extracted update package does not contain HVR.exe.");
+            }
+
+            return new HvrStagedBundleResult(true, stagedRoot, stagedExe, null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            TryDeleteDir(versionDir);
+            return new HvrStagedBundleResult(false, null, null, $"Failed to stage update bundle: {ex.Message}");
+        }
+    }
+
+    private static HvrUpdateCheckResult Failure(string currentVersion, string message) =>
+        new(
+            Ok: false,
+            UpdateAvailable: false,
+            CurrentVersion: currentVersion,
+            LatestVersion: null,
+            ManifestVerified: false,
+            Commit: null,
+            KeyId: null,
+            NotesEn: null,
+            NotesVi: null,
+            DownloadZipUrl: null,
+            DownloadExeUrl: null,
+            ExpectedZipSha256: null,
+            ExpectedZipSize: 0,
+            StatusMessage: message);
+
+    private static async Task<byte[]> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength is long len && len > maxBytes)
+        {
+            throw new InvalidOperationException("HTTP response exceeds maximum allowed size.");
+        }
+
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buf = new byte[8192];
+        int n;
+        while ((n = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+        {
+            if (ms.Length + n > maxBytes)
+            {
+                throw new InvalidOperationException("HTTP response exceeds maximum allowed size.");
+            }
+
+            ms.Write(buf, 0, n);
+        }
+
+        return ms.ToArray();
+    }
+
+    private static void TryDeleteDir(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup errors.
+        }
+    }
+
+    private sealed record LatestFeedDto(
+        [property: JsonPropertyName("tag_name")] string? TagName,
+        [property: JsonPropertyName("manifest_url")] string? ManifestUrl,
+        [property: JsonPropertyName("signature_url")] string? SignatureUrl,
+        [property: JsonPropertyName("downloads")] FeedDownloadsDto? Downloads);
+
+    private sealed record FeedDownloadsDto(
+        [property: JsonPropertyName("windows_exe")] string? WindowsExe,
+        [property: JsonPropertyName("windows_zip")] string? WindowsZip,
+        [property: JsonPropertyName("linux_tar")] string? LinuxTar);
+
+    private sealed record SignatureDocDto(
+        [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
+        [property: JsonPropertyName("algorithm")] string? Algorithm,
+        [property: JsonPropertyName("keyId")] string? KeyId,
+        [property: JsonPropertyName("signature")] string? Signature);
+}

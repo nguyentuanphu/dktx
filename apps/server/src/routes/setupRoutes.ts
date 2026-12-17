@@ -6,15 +6,22 @@ import {
   type AutoDiscoveryReport,
   type DiscoveredHnmoEndpoint,
   type DiscoveredTailscalePeer,
+  type HvrUpdateStatus,
   type SetupChecklistStatus,
   type SuggestedInstanceMatch,
   type VpsInstance,
 } from '@dktx/shared';
 import { resolveGoogleRuntimeConfig } from '../security/googleAuth.js';
 import {
+  applyLinuxServerUpdate,
+  verifyHvrRemoteRelease,
+  type HvrUpdaterOptions,
+} from '../services/hvrUpdater.js';
+import {
   asyncRoute,
   requireAuth,
   requireRole,
+  verifyStepUp,
   type AppServices,
   type RequestWithAuth,
 } from './middleware.js';
@@ -208,6 +215,8 @@ export function createSetupRouter(
   options: {
     detectTailscale?: () => Promise<DetectedTailscaleStatus>;
     probeHttp?: (url: string) => Promise<HttpProbeResult>;
+    updaterOptions?: HvrUpdaterOptions;
+    onRestartRequested?: () => void;
   } = {},
 ): Router {
   const router = Router();
@@ -461,6 +470,59 @@ export function createSetupRouter(
       });
 
       res.json({ updatedCount: updated.length, instances: updated });
+    }),
+  );
+
+  router.get(
+    '/update-check',
+    requireAuth(services),
+    asyncRoute(async (_req, res) => {
+      const checked = await verifyHvrRemoteRelease(options.updaterOptions);
+      const payload: HvrUpdateStatus = checked.status;
+      res.json(payload);
+    }),
+  );
+
+  router.post(
+    '/update-apply',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'system',
+        targetId: 'hvr-control-plane',
+        targetName: 'update',
+      });
+      if (!ok) return;
+
+      const applied = await applyLinuxServerUpdate(options.updaterOptions);
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'setup.update_apply',
+        targetType: 'system',
+        targetId: applied.updatedTo ?? 'hvr',
+        outcome: applied.ok ? 'success' : 'failed',
+        details: { message: applied.message, restarted: Boolean(applied.restarted) },
+      });
+
+      if (!applied.ok) {
+        res.status(409).json(applied);
+        return;
+      }
+
+      res.json(applied);
+      if (applied.restarted) {
+        if (options.onRestartRequested) {
+          options.onRestartRequested();
+        } else {
+          setTimeout(() => process.exit(0), 600);
+        }
+      }
     }),
   );
 

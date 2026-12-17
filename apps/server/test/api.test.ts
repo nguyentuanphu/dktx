@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign as edSign } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,7 @@ import type {
   AutoDiscoveryReport,
   DashboardSummary,
   HnmoLinkSummary,
+  HvrUpdateStatus,
   OracleAccountSummary,
   SafetyLockRecord,
   UserProfile,
@@ -22,6 +23,7 @@ import { createApp, type DktxAppContext } from '../src/app.js';
 import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode } from '../src/security/auth.js';
+import { computeKeyId, HVR_MANIFEST_SIGN_DOMAIN } from '../src/services/hvrUpdater.js';
 import { SlidingRateLimiter } from '../src/security/rateLimit.js';
 import { HnmoBridgeClient } from '../src/services/hnmoBridge.js';
 
@@ -1872,5 +1874,109 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     } finally {
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
+
+    // Verify GET /api/setup/update-check verifies Ed25519 signatures and rejects forged manifests.
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const keyId = computeKeyId(pubPem);
+    const manDoc = {
+      schemaVersion: 1,
+      artifactType: 'hnmo-vps-remote',
+      channel: 'official',
+      version: '99.1.0',
+      releaseDate: '2026-12-17',
+      commit: 'deadbeef',
+      keyId,
+      notes: { en: 'Verified bug fix release', vi: 'Ban sua loi' },
+      assets: {
+        windowsExe: { file: 'HVR.exe', sha256: 'a'.repeat(64), size: 1234 },
+        windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'b'.repeat(64), size: 5678 },
+        linuxTar: { file: 'HVR-linux-control-plane.tar.gz', sha256: 'c'.repeat(64), size: 910 },
+      },
+    };
+    const manBytes = Buffer.from(JSON.stringify(manDoc), 'utf8');
+    const signedPayload = Buffer.concat([Buffer.from(HVR_MANIFEST_SIGN_DOMAIN, 'utf8'), manBytes]);
+    const validSig = edSign(null, signedPayload, privateKey).toString('base64');
+    let serveTamperedSig = false;
+
+    const updaterRouterApp = express();
+    updaterRouterApp.use(express.json());
+    updaterRouterApp.use(
+      '/api/setup',
+      createSetupRouter(mockServices, {
+        updaterOptions: {
+          updateUrl: 'https://hub.example/api/hvr/latest',
+          trustedPublicKeyPem: pubPem,
+          fetchImpl: (async (url: string) => {
+            if (url === 'https://hub.example/api/hvr/latest') {
+              return new Response(
+                JSON.stringify({
+                  tag_name: '99.1.0',
+                  published_at: '2026-12-17T10:00:00Z',
+                  manifest_url: 'https://cdn.example/hvr/hvr-manifest.json',
+                  signature_url: 'https://cdn.example/hvr/hvr-manifest.json.sig',
+                  downloads: {
+                    windows_exe: 'https://cdn.example/hvr/HVR.exe',
+                    windows_zip: 'https://cdn.example/hvr/HVR-Windows-x64.zip',
+                    linux_tar: 'https://cdn.example/hvr/HVR-linux-control-plane.tar.gz',
+                  },
+                }),
+                { status: 200 },
+              );
+            }
+            if (url === 'https://cdn.example/hvr/hvr-manifest.json') {
+              return new Response(manBytes, { status: 200 });
+            }
+            if (url === 'https://cdn.example/hvr/hvr-manifest.json.sig') {
+              return new Response(
+                JSON.stringify({
+                  schemaVersion: 1,
+                  algorithm: 'ed25519',
+                  keyId,
+                  signature: serveTamperedSig ? Buffer.alloc(64, 1).toString('base64') : validSig,
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response(null, { status: 404 });
+          }) as typeof fetch,
+        },
+      }),
+    );
+
+    const updaterServer = createServer(updaterRouterApp);
+    await new Promise<void>((resolve) => updaterServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = updaterServer.address();
+      assert.ok(addr && typeof addr === 'object');
+      const uUrl = `http://127.0.0.1:${addr.port}`;
+
+      const okRes = await apiRequest<HvrUpdateStatus>(uUrl, '/api/setup/update-check', {
+        jar: adminJar,
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.data.ok, true);
+      assert.equal(okRes.data.manifestVerified, true);
+      assert.equal(okRes.data.updateAvailable, true);
+      assert.equal(okRes.data.latestVersion, '99.1.0');
+
+      serveTamperedSig = true;
+      const badRes = await apiRequest<HvrUpdateStatus>(uUrl, '/api/setup/update-check', {
+        jar: adminJar,
+      });
+      assert.equal(badRes.status, 200);
+      assert.equal(badRes.data.ok, false);
+      assert.equal(badRes.data.manifestVerified, false);
+      assert.equal(badRes.data.updateAvailable, false);
+    } finally {
+      await new Promise<void>((resolve) => updaterServer.close(() => resolve()));
+    }
+
+    const noStepUpApply = await apiRequest(baseUrl, '/api/setup/update-apply', {
+      method: 'POST',
+      jar: adminJar,
+      body: {},
+    });
+    assert.equal(noStepUpApply.status, 428);
   });
 });
