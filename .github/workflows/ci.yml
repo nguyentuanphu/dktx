@@ -145,15 +145,15 @@ jobs:
       - name: Check Cloudflare R2 & Hub release secrets
         id: secrets_check
         env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          DKTX_R2_ACCOUNT_ID: ${{ secrets.DKTX_R2_ACCOUNT_ID }}
+          DKTX_R2_BUCKET: ${{ secrets.DKTX_R2_BUCKET }}
+          DKTX_R2_ACCESS_KEY_ID: ${{ secrets.DKTX_R2_ACCESS_KEY_ID }}
+          DKTX_R2_SECRET_ACCESS_KEY: ${{ secrets.DKTX_R2_SECRET_ACCESS_KEY }}
           HVR_PUBLISH_KEY: ${{ secrets.HVR_PUBLISH_KEY }}
           HVR_EXPECTED_KEY_ID: ${{ vars.HVR_EXPECTED_KEY_ID || '' }}
         run: |
           missing=()
-          for name in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET HVR_PUBLISH_KEY; do
+          for name in DKTX_R2_ACCOUNT_ID DKTX_R2_BUCKET DKTX_R2_ACCESS_KEY_ID DKTX_R2_SECRET_ACCESS_KEY HVR_PUBLISH_KEY; do
             if [ -z "${!name:-}" ]; then missing+=("$name"); fi
           done
           if [ "${#missing[@]}" -gt 0 ]; then
@@ -176,17 +176,17 @@ jobs:
       - name: Upload verified HVR bundles to Cloudflare R2 (/hvr/releases/)
         if: steps.secrets_check.outputs.ready == '1'
         env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          DKTX_R2_ACCOUNT_ID: ${{ secrets.DKTX_R2_ACCOUNT_ID }}
+          DKTX_R2_BUCKET: ${{ secrets.DKTX_R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.DKTX_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DKTX_R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           tag="${{ steps.pack.outputs.tag }}"
-          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          prefix="s3://${R2_BUCKET}/hvr/releases/${tag}"
+          endpoint="https://${DKTX_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          prefix="s3://${DKTX_R2_BUCKET}/hvr/releases/${tag}"
           for file in HVR.exe HVR-Windows-x64.zip HVR-linux-control-plane.tar.gz; do
             aws s3 cp "dist/release/${file}" "${prefix}/${file}" --endpoint-url "$endpoint" --no-progress --only-show-errors
           done
