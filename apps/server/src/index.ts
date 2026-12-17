@@ -19,6 +19,7 @@ async function main(): Promise<void> {
   console.log(
     `[dktx] Control plane listening on http://${config.host}:${config.port} (RP=${config.rpId}, origin=${config.rpOrigin}, safetyLocksRecovered=${recovery.armed}/${recovery.reverted})`,
   );
+  console.log(`[dktx] Open web console at: ${config.rpOrigin}`);
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {

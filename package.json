@@ -15,7 +15,11 @@
     "hygiene": "node scripts/check-hygiene.mjs",
     "start": "npm run start --workspace=apps/server",
     "dev:server": "npm run dev --workspace=apps/server",
-    "dev:web": "npm run dev --workspace=apps/web"
+    "dev:web": "npm run dev --workspace=apps/web",
+    "helper:build": "dotnet build apps/windows-helper/Dktx.Helper.sln -c Release",
+    "helper:test": "dotnet test apps/windows-helper/Dktx.Helper.sln -c Release",
+    "helper:run": "dotnet run --project apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj",
+    "helper:publish": "dotnet publish apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj -c Release -r win-x64 --self-contained false -o dist/windows-helper"
   },
   "engines": {
     "node": ">=24.0.0"

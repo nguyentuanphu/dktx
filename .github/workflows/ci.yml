@@ -70,3 +70,15 @@ jobs:
 
       - name: Test Windows Helper Core
         run: dotnet test apps/windows-helper/tests/Dktx.Helper.Core.Tests/Dktx.Helper.Core.Tests.csproj --no-restore -c Release
+
+      - name: Publish Windows Helper Tray binary
+        if: matrix.os == 'windows-latest'
+        run: dotnet publish apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj -c Release -r win-x64 --self-contained false --no-restore -o dist/windows-helper
+
+      - name: Upload Windows Helper artifact
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dktx-windows-helper-win-x64
+          path: dist/windows-helper
+          retention-days: 30
