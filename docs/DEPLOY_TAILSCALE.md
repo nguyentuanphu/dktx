@@ -108,7 +108,7 @@ If you prefer self-hosted WireGuard instead of Tailscale:
 
 ### Linux VPS Setup (`systemd` + `/var/lib/dktx` + `/etc/dktx/keys/master.key`)
 
-1. Create a dedicated runtime data directory outside the git repository AND a separate key directory `/etc/dktx/keys` (so copying `/var/lib/dktx` alone never exposes the encrypted vault):
+1. Create a dedicated runtime data directory outside the git repository AND a separate key directory `/etc/dktx/keys` kept apart from the data folder (so backing up or copying `/var/lib/dktx` alone does not include `master.key`):
    ```bash
    sudo mkdir -p /var/lib/dktx /etc/dktx/keys
    sudo chown -R dktx:dktx /var/lib/dktx /etc/dktx/keys
@@ -137,7 +137,7 @@ If running the `dktx` Control Plane on a Windows Server VPS (with Node.js `>=24.
    icacls 'C:\ProgramData\dktx' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
    icacls 'C:\ProgramData\dktx-keys' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
    ```
-   *(Note: when `apps/server` generates `master.key` in `C:\ProgramData\dktx-keys\master.key`, copying `C:\ProgramData\dktx` alone does not expose secrets. `CryptoVault` also strips inherited ACLs on `master.key` via `icacls` and handles Windows `SIGBREAK` / `SIGINT` clean SQLite shutdown.)*
+   *(Note: when `apps/server` generates `master.key` in `C:\ProgramData\dktx-keys\master.key`, it is kept apart from the data folder `C:\ProgramData\dktx` so backups of the data folder alone do not include `master.key`. `CryptoVault` also strips inherited ACLs on `master.key` via `icacls` and handles Windows `SIGBREAK` / `SIGINT` clean SQLite shutdown.)*
 2. Set environment variables in Machine / service scope (never inside git):
    - `HOST=127.0.0.1`
    - `PORT=3001`
@@ -238,7 +238,7 @@ Google OAuth **rejects** raw Tailscale IP addresses (`100.64.x.y`), so HTTPS via
    ```text
    https://<dktx-host>.<your-tailnet>.ts.net/api/auth/google/callback
    ```
-3. In `dktx` (`Audit & Security -> Google Sign-In Settings`), enter your Client ID and encrypted Client Secret via `SafeSecretInput`, enable Google Sign-In, and bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login).
+3. In `dktx` (`Audit & Security -> Google Sign-In Settings`), enter your Client ID and encrypted Client Secret via `SafeSecretInput`, enable Google Sign-In, and bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login). Note: the single-use Google `id_token`/`jti` replay cache is held in process memory and resets on server restart (protected additionally by short token lifetimes, per-session OAuth `nonce`, and mandatory second-factor TOTP/Passkey MFA).
 4. Set `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net` in `/etc/dktx/dktx.env` so `dktx` constructs the exact Tailscale redirect URI for Google OAuth, Passkeys, and Web Push.
 
 ---

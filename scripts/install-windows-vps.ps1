@@ -42,7 +42,7 @@ New-Item -ItemType Directory -Force -Path $DataDir, $KeyDir | Out-Null
 & icacls $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 & icacls $KeyDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 
-# Keep master.key outside $DataDir so copying $DataDir alone cannot expose encrypted secrets.
+# Keep master.key in $KeyDir (kept apart from $DataDir) so backing up $DataDir alone does not include master.key.
 [Environment]::SetEnvironmentVariable('HOST', '127.0.0.1', 'Machine')
 [Environment]::SetEnvironmentVariable('PORT', "$Port", 'Machine')
 [Environment]::SetEnvironmentVariable('NODE_ENV', 'production', 'Machine')

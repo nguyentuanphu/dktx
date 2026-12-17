@@ -172,8 +172,8 @@ else
   npm run build
 fi
 
-# Keep master.key in $KEYS_DIR (outside $DATA_DIR) so copying the data directory/disk alone
-# cannot decrypt SQLite vault credentials.
+# Keep master.key in $KEYS_DIR (kept apart from $DATA_DIR) so backing up or copying
+# the data folder alone does not include the encrypted vault key.
 mkdir -p "$DATA_DIR" "$ENV_DIR" "$KEYS_DIR"
 chown -R dktx:dktx "$DATA_DIR" "$INSTALL_DIR" "$KEYS_DIR"
 chmod 700 "$DATA_DIR" "$ENV_DIR" "$KEYS_DIR"

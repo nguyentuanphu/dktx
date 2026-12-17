@@ -7,6 +7,10 @@ import type {
   UsersRepository,
 } from '../db/repositories.js';
 
+// Process-local single-use ID token replay cache (bounded by token expiration).
+// Note: because this cache is in memory, consumed token digests reset on server restart;
+// short Google `exp` windows, server-bound single-use OAuth `nonce`, and mandatory TOTP/Passkey MFA
+// provide defense-in-depth across restarts on this single-node control plane.
 const consumedGoogleTokenDigests = new Map<string, number>();
 
 function recordSingleUseGoogleToken(idToken: string, expSec: number, jti?: unknown): boolean {

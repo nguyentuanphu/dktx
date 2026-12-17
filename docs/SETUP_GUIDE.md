@@ -58,7 +58,7 @@ Per the `17 Dec 2026` design, **only ONE HVR Control Plane runs on your existing
 
 ### 1. One-Click Remote Deploy From Your Windows PC (Easiest)
 
-Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your project folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It packs the bundle, verifies its SHA-256 in a private `mktemp -d` staging folder, unpacks as the non-root `dktx` service user into `/opt/dktx`, installs **Node.js 24 LTS** (pinned binary checksum verification, zero `curl | bash`) + **Caddy**, stores `/etc/dktx/keys/master.key` (`0600`) outside `/var/lib/dktx` (`0700`) so disk copies of the data folder alone cannot decrypt secrets, renews Tailscale certs via a root systemd timer without granting Caddy Tailscale operator privileges, and prints your ready `https://*.ts.net` URL and first-run `bootstrap.token` path.
+Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your project folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It packs the bundle, verifies its SHA-256 in a private `mktemp -d` staging folder, unpacks as the non-root `dktx` service user into `/opt/dktx`, installs **Node.js 24 LTS** (pinned binary checksum verification, zero `curl | bash`) + **Caddy**, stores `/etc/dktx/keys/master.key` (`0600`) kept apart from `/var/lib/dktx` (`0700`) so backing up the data directory alone does not include the master key, renews Tailscale certs via a root systemd timer without granting Caddy Tailscale operator privileges, and prints your ready `https://*.ts.net` URL and first-run `bootstrap.token` path.
 
 *Or run directly on the Linux VPS inside the project folder:* `sudo bash scripts/install-linux-vps.sh`
 
@@ -78,7 +78,7 @@ Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then
    sudo chmod 700 /var/lib/dktx /etc/dktx
    ```
 
-2. Check your Linux VPS Tailscale MagicDNS hostname (`tailscale status`), create `/etc/dktx/keys` (`chown dktx:dktx`, `chmod 700`) **outside** `/var/lib/dktx` (so copying the data directory/disk alone does not expose the vault), and create `/etc/dktx/dktx.env` (`chmod 600`):
+2. Check your Linux VPS Tailscale MagicDNS hostname (`tailscale status`), create `/etc/dktx/keys` (`chown dktx:dktx`, `chmod 700`) **kept apart from the data folder** `/var/lib/dktx` (so backing up or copying `/var/lib/dktx` alone does not include `master.key`), and create `/etc/dktx/dktx.env` (`chmod 600`):
    ```dotenv
    HOST=127.0.0.1
    PORT=3001
