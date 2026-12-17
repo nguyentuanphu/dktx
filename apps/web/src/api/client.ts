@@ -11,7 +11,10 @@ import {
   type AlertItem,
   type AlertRuleConfig,
   type AuditLogEntry,
+  type AutoDiscoveryReport,
   type DashboardSummary,
+  type DiscoveredHnmoEndpoint,
+  type DiscoveredTailscalePeer,
   type GoogleAuthConfigSummary,
   type GoogleAuthConfigUpdateInput,
   type HelperKeyMetadata,
@@ -32,6 +35,7 @@ import {
   type SessionInfo,
   type SetupChecklistStatus,
   type StepUpProof,
+  type SuggestedInstanceMatch,
   type UserProfile,
   type VolumeBackupSummary,
   type VpsInstance,
@@ -146,6 +150,33 @@ export interface HelperBridgeStatus {
   error?: string;
 }
 
+export interface LocalHnmoDetection {
+  found: boolean;
+  adminUrl?: string | null;
+  bridgeUrl?: string | null;
+  adminUrls: string[];
+  bridgeUrls: string[];
+}
+
+export interface HelperAdminTunnelRequest {
+  instanceId?: string;
+  displayName?: string;
+  host: string;
+  sshPort?: number;
+  username: string;
+  keyId?: string;
+  remoteAdminPort?: number;
+  password?: string;
+}
+
+export interface HelperAdminTunnelResponse {
+  ok: boolean;
+  localUrl: string;
+  localPort: number;
+  remoteAdminPort: number;
+  reused: boolean;
+}
+
 export interface HelperBridge {
   baseUrl: string;
   getStatus(): Promise<HelperBridgeStatus>;
@@ -158,6 +189,8 @@ export interface HelperBridge {
     params: Record<string, string | number | boolean | undefined>,
   ): string;
   testConnection(host: string, port: number): Promise<{ reachable: boolean; latencyMs?: number; error?: string }>;
+  detectLocalHnmo(): Promise<LocalHnmoDetection>;
+  openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse>;
 }
 
 export class ApiError extends Error {
@@ -700,6 +733,30 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async autoDiscover(): Promise<AutoDiscoveryReport> {
+      const { data } = await request<AutoDiscoveryReport>('/api/setup/auto-discover', {
+        method: 'POST',
+      });
+      return data;
+    },
+
+    async applyDiscoveryMatches(
+      matches: Array<{
+        instanceId: string;
+        tailscaleIp?: string | null;
+        tailscaleHostname?: string | null;
+      }>,
+    ): Promise<{ updatedCount: number; instances: VpsInstance[] }> {
+      const { data } = await request<{ updatedCount: number; instances: VpsInstance[] }>(
+        '/api/setup/apply-discovery',
+        {
+          method: 'POST',
+          body: { matches },
+        },
+      );
+      return data;
+    },
+
     async testAccount(
       input: Partial<OracleAccountCreateInput> & { accountId?: string },
     ): Promise<{ ok: boolean; message: string; compartments?: OracleCompartment[] }> {
@@ -1198,6 +1255,26 @@ export function createHelperBridge(
           body: JSON.stringify({ host, port }),
         },
         3000,
+      );
+    },
+
+    async detectLocalHnmo(): Promise<LocalHnmoDetection> {
+      return helperFetch<LocalHnmoDetection>(
+        '/api/local-hnmo',
+        { method: 'GET' },
+        3000,
+      );
+    },
+
+    async openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse> {
+      assertPrivateTarget(req.host);
+      return helperFetch<HelperAdminTunnelResponse>(
+        '/api/admin-tunnel',
+        {
+          method: 'POST',
+          body: JSON.stringify(req),
+        },
+        25000,
       );
     },
   };

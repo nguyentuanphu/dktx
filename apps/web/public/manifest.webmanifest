@@ -1,7 +1,7 @@
 {
-  "name": "dktx Control Plane",
-  "short_name": "dktx",
-  "description": "Private multi-account Oracle Cloud VPS and HNMO fleet management PWA",
+  "name": "HNMO VPS Remote (HVR)",
+  "short_name": "HVR",
+  "description": "HNMO VPS Remote (HVR) — private multi-account Oracle Cloud VPS and HNMO fleet manager",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

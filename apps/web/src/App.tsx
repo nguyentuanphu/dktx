@@ -273,10 +273,10 @@ export function App() {
       <aside className={`dktx-sidebar${drawerOpen ? ' open' : ''}`} aria-label="Primary navigation">
         <div>
           <div className="dktx-brand">
-            <img src="/icon.svg" alt="dktx" />
+            <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
             <div>
-              <div className="dktx-brand-title">dktx</div>
-              <div className="dktx-brand-sub">OCI &amp; HNMO Control Plane</div>
+              <div className="dktx-brand-title">HNMO VPS Remote</div>
+              <div className="dktx-brand-sub">HVR · OCI &amp; HNMO Console</div>
             </div>
           </div>
 
@@ -336,8 +336,8 @@ export function App() {
             >
               ☰
             </button>
-            <img src="/icon.svg" alt="dktx" style={{ width: 26, height: 26, borderRadius: 6 }} />
-            <strong style={{ fontSize: 15 }}>dktx</strong>
+            <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" style={{ width: 26, height: 26, borderRadius: 6 }} />
+            <strong style={{ fontSize: 15 }}>HNMO VPS Remote (HVR)</strong>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -392,12 +392,18 @@ export function App() {
           ) : route.tab === 'accounts' ? (
             <AccountsPage user={user} onChanged={() => void refreshFleet()} />
           ) : route.tab === 'hnmo' ? (
-            <HnmoPage user={user} instances={instances} />
+            <HnmoPage
+              user={user}
+              instances={instances}
+              helperBridge={helperBridge}
+              onNavigate={navigateToTab}
+            />
           ) : route.tab === 'alerts' ? (
             <AlertsPage user={user} />
           ) : route.tab === 'guide' ? (
             <SetupGuidePage
               user={user}
+              instances={instances}
               helperBridge={helperBridge}
               onNavigate={navigateToTab}
               onFleetChanged={() => void refreshFleet()}

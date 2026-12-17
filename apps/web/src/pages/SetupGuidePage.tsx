@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   canPerform,
+  type AutoDiscoveryReport,
+  type DiscoveredHnmoEndpoint,
   type Role,
   type SetupChecklistStatus,
   type StepUpProof,
   type UserProfile,
+  type VpsInstance,
 } from '@dktx/shared';
 import {
   ApiError,
@@ -12,12 +15,14 @@ import {
   type AppTab,
   type HelperBridge,
   type HelperBridgeStatus,
+  type LocalHnmoDetection,
 } from '../api/client';
 import { StepUpDialog } from '../components/StepUpDialog';
 import { buildOciIamPolicySnippets } from '../utils/dashboardFilters';
 
 export interface SetupGuidePageProps {
   user: UserProfile;
+  instances?: VpsInstance[];
   helperBridge: HelperBridge;
   onNavigate: (tab: AppTab) => void;
   onFleetChanged?: () => void;
@@ -49,21 +54,30 @@ function statusBadge(done: boolean, doneLabel = 'Ready', pendingLabel = 'To do')
 }
 
 /**
- * Beginner-friendly Built-In Setup Wizard & Live Readiness Guide.
- * Auto-checks 2FA, Tailscale, Windows Helper, Oracle accounts, and provides 1-click sandbox demo + copyable snippets.
+ * Beginner-friendly Built-In Setup Wizard, Auto-Discovery, & Live Readiness Guide.
+ * Automatically checks 2FA, Tailscale mesh peers, Windows Helper (HVR.exe), Oracle accounts,
+ * and local/remote HNMO AdminPanel & Bridge endpoints.
  */
 export function SetupGuidePage({
   user,
+  instances = [],
   helperBridge,
   onNavigate,
   onFleetChanged,
 }: SetupGuidePageProps) {
   const isAdmin = canPerform(user.role, 'oci:account_write');
+  const canApplyMatches = canPerform(user.role, 'instance:power');
   const canPair = canPerform(user.role, 'devices:manage');
 
   const [setupStatus, setSetupStatus] = useState<SetupChecklistStatus | null>(null);
   const [helperStatus, setHelperStatus] = useState<HelperBridgeStatus | null>(null);
+  const [localHnmo, setLocalHnmo] = useState<LocalHnmoDetection | null>(null);
+  const [discovery, setDiscovery] = useState<AutoDiscoveryReport | null>(null);
   const [loading, setLoading] = useState(true);
+  const [discovering, setDiscovering] = useState(false);
+  const [applyingMatches, setApplyingMatches] = useState(false);
+  const [tunnelBusyKey, setTunnelBusyKey] = useState<string | null>(null);
+  const [tunnelUrls, setTunnelUrls] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pairingResult, setPairingResult] = useState<{ deviceName: string; pairingCode?: string } | null>(null);
@@ -72,9 +86,41 @@ export function SetupGuidePage({
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [stepUpError, setStepUpError] = useState<string | null>(null);
 
-  const policySnippets = buildOciIamPolicySnippets('dktx-control-plane');
+  const policySnippets = buildOciIamPolicySnippets('hvr-control-plane');
   const currentBrowserOrigin =
     typeof window !== 'undefined' ? window.location.origin : setupStatus?.origin ?? 'http://localhost:3410';
+
+  const runDiscovery = useCallback(
+    async (silent = false) => {
+      setDiscovering(true);
+      try {
+        const [report, helperLocal] = await Promise.all([
+          api.autoDiscover(),
+          helperBridge.detectLocalHnmo().catch(() => null),
+        ]);
+        setDiscovery(report);
+        if (helperLocal) {
+          setLocalHnmo(helperLocal);
+        }
+        if (!silent) {
+          setBanner({
+            kind: 'info',
+            text: `Auto-discovery found ${report.peers.length} Tailscale peer(s), ${report.hnmoEndpoints.length} HNMO endpoint(s), and ${report.suggestedInstanceMatches.length} VPS match(es).`,
+          });
+        }
+      } catch (err) {
+        if (!silent) {
+          setBanner({
+            kind: 'error',
+            text: err instanceof ApiError ? err.message : 'Auto-discovery failed.',
+          });
+        }
+      } finally {
+        setDiscovering(false);
+      }
+    },
+    [helperBridge],
+  );
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -84,7 +130,8 @@ export function SetupGuidePage({
         helperBridge.getStatus().catch(() => null),
       ]);
       setSetupStatus(s);
-      if (h) setHelperStatus(h);
+      setHelperStatus(h);
+      void runDiscovery(true);
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -93,7 +140,7 @@ export function SetupGuidePage({
     } finally {
       setLoading(false);
     }
-  }, [helperBridge]);
+  }, [helperBridge, runDiscovery]);
 
   useEffect(() => {
     void loadStatus();
@@ -109,6 +156,87 @@ export function SetupGuidePage({
     } catch {
       setBanner({ kind: 'error', text: 'Clipboard access blocked; copy the highlighted text manually.' });
     }
+  };
+
+  const handleApplyMatches = async () => {
+    if (!discovery || discovery.suggestedInstanceMatches.length === 0 || !canApplyMatches) return;
+    setApplyingMatches(true);
+    try {
+      const res = await api.applyDiscoveryMatches(
+        discovery.suggestedInstanceMatches.map((m) => ({
+          instanceId: m.instanceId,
+          tailscaleIp: m.tailscaleIp,
+          tailscaleHostname: m.tailscaleHostname,
+        })),
+      );
+      onFleetChanged?.();
+      setBanner({
+        kind: 'success',
+        text: `Updated Tailscale address for ${res.updatedCount} VPS instance(s). SSH, RDP, and HNMO links can now auto-fill immediately.`,
+      });
+      await runDiscovery(true);
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Failed to apply Tailscale VPS matches.',
+      });
+    } finally {
+      setApplyingMatches(false);
+    }
+  };
+
+  const handleOpenAdminTunnel = async (ep: DiscoveredHnmoEndpoint) => {
+    const matchingInst = instances.find(
+      (i) => i.tailscaleIp === ep.host || i.tailscaleHostname === ep.host || i.privateIp === ep.host,
+    );
+    const defaultUser = matchingInst?.sshUsername || 'ubuntu';
+    const username =
+      matchingInst?.sshUsername ||
+      window.prompt(
+        `SSH username for "${ep.peerName}" (${ep.host}) to forward localhost:${ep.port}:`,
+        defaultUser,
+      )?.trim() ||
+      '';
+    if (!username) return;
+
+    const key = `${ep.host}:${ep.port}`;
+    setTunnelBusyKey(key);
+    try {
+      const res = await helperBridge.openAdminTunnel({
+        instanceId: matchingInst?.id,
+        displayName: matchingInst?.displayName ?? ep.peerName,
+        host: ep.host,
+        sshPort: matchingInst?.sshPort ?? 22,
+        username,
+        keyId: helperStatus?.keys?.[0]?.id,
+        remoteAdminPort: ep.port,
+      });
+      setTunnelUrls((prev) => ({ ...prev, [key]: res.localUrl }));
+      window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+      setBanner({
+        kind: 'success',
+        text: `HNMO Admin Panel tunnel ready at ${res.localUrl} (forwarding to ${ep.peerName} 127.0.0.1:${ep.port}).`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text:
+          err instanceof Error
+            ? `${err.message} Make sure HVR.exe is running and paired with this browser origin (${currentBrowserOrigin}).`
+            : 'Failed to open SSH tunnel via Windows Helper.',
+      });
+    } finally {
+      setTunnelBusyKey(null);
+    }
+  };
+
+  const handleUseBridgeInHnmoTab = (bridgeUrl: string) => {
+    try {
+      sessionStorage.setItem('hvr_prefill_bridge_url', bridgeUrl);
+    } catch {
+      // Ignore storage errors; user can paste manually if blocked.
+    }
+    onNavigate('hnmo');
   };
 
   const handleStepUpConfirm = async (proof: StepUpProof) => {
@@ -137,7 +265,7 @@ export function SetupGuidePage({
         await loadStatus();
         setBanner({
           kind: 'success',
-          text: `Created helper pairing for "${res.device.deviceName}". Paste the code below into your Windows Tray Helper.`,
+          text: `Created helper pairing for "${res.device.deviceName}". Paste the code below into HVR.exe -> Pairing Token & Origins.`,
         });
       }
       setPendingDialog(null);
@@ -151,19 +279,32 @@ export function SetupGuidePage({
   const step1Done = Boolean(setupStatus?.readiness.twoFactorEnabled);
   const step2Done = (setupStatus?.readiness.oracleAccountsCount ?? 0) > 0;
   const step3Done = Boolean(helperStatus?.available || (setupStatus?.readiness.pairedDevicesCount ?? 0) > 0);
-  const step4Done = Boolean(setupStatus?.readiness.googleAuthEnabled || (setupStatus?.readiness.hnmoLinksCount ?? 0) > 0);
+  const step4Done = Boolean(
+    setupStatus?.readiness.googleAuthEnabled ||
+      (setupStatus?.readiness.hnmoLinksCount ?? 0) > 0 ||
+      Boolean(localHnmo?.found),
+  );
   const completedCore = [step1Done, step2Done, step3Done].filter(Boolean).length;
 
   return (
     <div className="dktx-grid" style={{ gap: 18 }}>
       <div className="dktx-page-header" style={{ marginBottom: 0 }}>
         <div>
-          <h1 className="dktx-page-title">Built-In Setup &amp; Beginner Guide</h1>
+          <h1 className="dktx-page-title">HNMO VPS Remote (HVR) — Auto-Setup &amp; Beginner Guide</h1>
           <p className="dktx-page-subtitle">
-            Everything needed to run, connect, and test safely is right here inside the app — zero manual file hunting.
+            Runs cleanly from <code className="dktx-code">HVR.exe</code> (no CMD windows needed), auto-detects
+            Tailscale VPS &amp; HNMO AdminPanel/Bridge endpoints, and guides you step by step.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary"
+            disabled={discovering}
+            onClick={() => void runDiscovery(false)}
+          >
+            {discovering ? 'Scanning Mesh…' : '⚡ Scan Network & Auto-Detect'}
+          </button>
           <button
             type="button"
             className="dktx-btn dktx-btn-secondary"
@@ -197,11 +338,11 @@ export function SetupGuidePage({
           <div>
             <h2 className="dktx-card-title">Live Environment Auto-Check</h2>
             <div className="dktx-hint">
-              Detected automatically from this server and your browser session ({completedCore}/3 core steps ready).
+              Detected automatically from HVR Control Plane, Windows Helper (<code className="dktx-code">HVR.exe</code>), and Tailscale ({completedCore}/3 core steps ready).
             </div>
           </div>
           <span className={completedCore === 3 ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-info'}>
-            {completedCore}/3 Core Ready {step4Done ? '· Optional Extras Active' : ''}
+            {completedCore}/3 Core Ready {step4Done ? '· HNMO / Extras Active' : ''}
           </span>
         </div>
 
@@ -220,7 +361,7 @@ export function SetupGuidePage({
             <div className="dktx-hint" style={{ fontSize: 11 }}>Tailscale Private Mesh</div>
             <div style={{ fontWeight: 600, marginTop: 4 }}>
               {setupStatus?.tailscale.running ? (
-                <span className="dktx-badge dktx-badge-ok">Connected</span>
+                <span className="dktx-badge dktx-badge-ok">Connected · {discovery?.peers.length ?? 0} peer(s)</span>
               ) : (
                 <span className="dktx-badge">{setupStatus?.isLocalhost ? 'Local PC Mode' : 'Not detected'}</span>
               )}
@@ -228,23 +369,23 @@ export function SetupGuidePage({
             <div className="dktx-hint" style={{ fontSize: 11, marginTop: 4 }}>
               {setupStatus?.tailscale.dnsName
                 ? `${setupStatus.tailscale.dnsName} (${setupStatus.tailscale.tailscaleIp ?? ''})`
-                : 'Needed only when moving from Local PC to 24/7 VPS mode.'}
+                : 'Install Tailscale when connecting remote Linux/Windows VPS.'}
             </div>
           </div>
 
           <div style={{ padding: 12, borderRadius: 10, background: 'rgba(15,23,42,0.55)', border: '1px solid rgba(148,163,184,0.16)' }}>
-            <div className="dktx-hint" style={{ fontSize: 11 }}>Windows Helper Tray (PC)</div>
+            <div className="dktx-hint" style={{ fontSize: 11 }}>HVR Windows App (HVR.exe)</div>
             <div style={{ fontWeight: 600, marginTop: 4 }}>
               {helperStatus?.available ? (
-                <span className="dktx-badge dktx-badge-ok">Running on 127.0.0.1:47390</span>
+                <span className="dktx-badge dktx-badge-ok">Paired on 127.0.0.1:47390</span>
               ) : (
-                <span className="dktx-badge">Not detected locally</span>
+                <span className="dktx-badge dktx-badge-warn">Needs Pairing / Launch HVR.exe</span>
               )}
             </div>
             <div className="dktx-hint" style={{ fontSize: 11, marginTop: 4 }}>
               {helperStatus?.available
                 ? `${helperStatus.deviceName ?? 'Desktop'} · ${helperStatus.keys.length} local SSH key(s)`
-                : 'Only needed on Windows PC when opening SSH/RDP.'}
+                : 'Run HVR.exe to start Control Plane silently, manage SSH keys, RDP, and AdminPanel tunnels.'}
             </div>
           </div>
 
@@ -266,13 +407,229 @@ export function SetupGuidePage({
         </div>
       </section>
 
+      {/* Auto-Discovered HNMO AdminPanel, Bridge & Tailscale VPS Matches */}
+      <section className="dktx-card" aria-label="Auto-Discovery for HNMO and Tailscale VPS">
+        <div className="dktx-card-header">
+          <div>
+            <h2 className="dktx-card-title">Auto-Discovery — HNMO Admin Panel, Bridge &amp; Tailscale VPS</h2>
+            <div className="dktx-hint">
+              Automatically finds local HNMO servers (ports <code className="dktx-code">8095–8097</code> / <code className="dktx-code">8080</code>)
+              and Tailscale peers running HNMO, plus suggests matching Oracle VPS instances.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+            disabled={discovering}
+            onClick={() => void runDiscovery(false)}
+          >
+            {discovering ? 'Scanning…' : '↻ Re-Scan'}
+          </button>
+        </div>
+
+        {/* Local HNMO detected via HVR.exe */}
+        {localHnmo?.found && (
+          <div className="dktx-alert-banner dktx-alert-success" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <strong>Detected HNMO running directly on this PC:</strong>{' '}
+              {localHnmo.adminUrl && (
+                <span>
+                  Admin Panel <code className="dktx-code">{localHnmo.adminUrl}</code>
+                </span>
+              )}
+              {localHnmo.bridgeUrl && (
+                <span>
+                  {localHnmo.adminUrl ? ' · ' : ''}Bridge <code className="dktx-code">{localHnmo.bridgeUrl}</code>
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {localHnmo.adminUrl && (
+                <a
+                  href={localHnmo.adminUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                >
+                  Open Local HNMO Admin Panel ↗
+                </a>
+              )}
+              {localHnmo.bridgeUrl && (
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                  onClick={() => handleUseBridgeInHnmoTab(localHnmo.bridgeUrl!)}
+                >
+                  Use Local Bridge in HNMO Tab →
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Suggested VPS Tailscale matches */}
+        {discovery && discovery.suggestedInstanceMatches.length > 0 && (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              background: 'rgba(15,23,42,0.55)',
+              border: '1px solid rgba(56,189,248,0.28)',
+              marginBottom: 12,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <div>
+                <div style={{ fontWeight: 600 }}>
+                  Suggested Tailscale ↔ Oracle VPS Matches ({discovery.suggestedInstanceMatches.length})
+                </div>
+                <div className="dktx-hint" style={{ fontSize: 12 }}>
+                  Matched automatically by instance name &amp; Tailscale host name so SSH, RDP &amp; HNMO know the private IP.
+                </div>
+              </div>
+              {canApplyMatches && (
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                  disabled={applyingMatches}
+                  onClick={() => void handleApplyMatches()}
+                >
+                  {applyingMatches ? 'Applying…' : '✓ Apply All Tailscale IPs in 1 Click'}
+                </button>
+              )}
+            </div>
+            <ul style={{ margin: '10px 0 0', paddingLeft: 18, fontSize: 13 }}>
+              {discovery.suggestedInstanceMatches.map((m) => (
+                <li key={m.instanceId}>
+                  <strong>{m.displayName}</strong> ← Tailscale peer <code>{m.peerHostName}</code> (
+                  <code className="dktx-code">{m.tailscaleIp}</code>
+                  {m.tailscaleHostname ? ` / ${m.tailscaleHostname}` : ''})
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Discovered HNMO endpoints across localhost & Tailscale peers */}
+        {discovery && discovery.hnmoEndpoints.length > 0 ? (
+          <div className="dktx-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+            {discovery.hnmoEndpoints.map((ep) => {
+              const key = `${ep.kind}:${ep.host}:${ep.port}`;
+              const tunnelKey = `${ep.host}:${ep.port}`;
+              const openedTunnelUrl = tunnelUrls[tunnelKey];
+              return (
+                <div
+                  key={key}
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    background: 'rgba(15,23,42,0.45)',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong>
+                      {ep.kind === 'admin_panel' ? 'HNMO Admin Panel' : 'HNMO Bridge'} · {ep.peerName}
+                    </strong>
+                    <span className={ep.reachable ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-warn'}>
+                      {ep.reachable ? 'Direct' : 'Loopback Only'}
+                    </span>
+                  </div>
+                  <div className="dktx-hint" style={{ fontSize: 12 }}>
+                    {ep.note}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 'auto' }}>
+                    {ep.kind === 'bridge' ? (
+                      <button
+                        type="button"
+                        className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                        onClick={() => handleUseBridgeInHnmoTab(ep.url)}
+                      >
+                        Auto-Fill in HNMO Tab →
+                      </button>
+                    ) : ep.reachable && !ep.requiresTunnel ? (
+                      <a
+                        href={ep.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                      >
+                        Open Admin Panel ↗
+                      </a>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                          disabled={tunnelBusyKey === tunnelKey}
+                          onClick={() => void handleOpenAdminTunnel(ep)}
+                        >
+                          {tunnelBusyKey === tunnelKey
+                            ? 'Opening SSH Tunnel…'
+                            : '⚡ Connect via HVR SSH Tunnel'}
+                        </button>
+                        {openedTunnelUrl && (
+                          <a
+                            href={openedTunnelUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                          >
+                            Re-open {openedTunnelUrl} ↗
+                          </a>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="dktx-hint">
+            No live HNMO endpoints responded during auto-scan yet. Start HNMO on your PC or Tailscale VPS and click <strong>↻ Re-Scan</strong>, or follow Step 4 below.
+          </div>
+        )}
+
+        {/* Detected Tailscale peers list */}
+        {discovery && discovery.peers.length > 0 && (
+          <details style={{ marginTop: 12, background: 'rgba(15,23,42,0.35)', padding: 10, borderRadius: 8 }}>
+            <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+              Detected Tailscale Peers ({discovery.peers.length})
+            </summary>
+            <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8, fontSize: 12 }}>
+              {discovery.peers.map((peer) => (
+                <div
+                  key={`${peer.hostName}:${peer.tailscaleIp ?? ''}`}
+                  style={{ padding: 8, borderRadius: 8, border: '1px solid rgba(148,163,184,0.14)' }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong>{peer.hostName}</strong>
+                    <span className={peer.online ? 'dktx-badge dktx-badge-ok' : 'dktx-badge'}>
+                      {peer.online ? 'Online' : 'Offline'}
+                    </span>
+                  </div>
+                  <div className="dktx-hint" style={{ marginTop: 4 }}>
+                    {peer.os} · <code className="dktx-code">{peer.tailscaleIp ?? 'no IP'}</code>
+                    {peer.dnsName ? ` · ${peer.dnsName}` : ''}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+      </section>
+
       {/* Step 1: Security */}
       <section className="dktx-card" aria-label="Step 1 Security and 2FA">
         <div className="dktx-card-header">
           <div>
-            <h2 className="dktx-card-title">Step 1 — Lock Your Account With 2FA</h2>
+            <h2 className="dktx-card-title">Step 1 — Lock Your Account With 2FA (Required Before Server Changes)</h2>
             <div className="dktx-hint">
-              Protects power actions, firewall rollbacks, and Oracle credentials using TOTP authenticator or Passkey.
+              Protects VM power actions, 120-second firewall rollbacks, HNMO emergency locks, and Oracle API keys using TOTP authenticator or Passkey.
             </div>
           </div>
           {statusBadge(step1Done, '2FA Active', 'Recommended First')}
@@ -286,7 +643,7 @@ export function SetupGuidePage({
             {step1Done ? 'Manage TOTP & Passkeys' : 'Enroll TOTP or Passkey Now'}
           </button>
           <span className="dktx-hint">
-            Tip: Keep your recovery codes in a safe password manager in case you switch phones.
+            Tip: Download or save your backup recovery details cleanly; localhost supports both Passkeys and Google Authenticator/1Password TOTP.
           </span>
         </div>
       </section>
@@ -340,13 +697,27 @@ export function SetupGuidePage({
 
         <details style={{ background: 'rgba(15,23,42,0.45)', padding: 12, borderRadius: 10, border: '1px solid rgba(148,163,184,0.16)' }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-            Beginner Walkthrough: How to connect a real Oracle Cloud account (Read-Only first)
+            Detailed Walkthrough: Connect Real Oracle Cloud Tenancies (Least Privilege Read-Only First)
           </summary>
           <ol style={{ marginTop: 10, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
-            <li>Sign in to Oracle Cloud Console → <strong>Identity &amp; Security → Groups</strong> → Create group named <code>dktx-control-plane</code>.</li>
-            <li>Go to <strong>Identity &amp; Security → Policies</strong> → <strong>Create Policy</strong> → enable <strong>Show manual editor</strong> → paste the Read-Only Policy below.</li>
-            <li>Go to <strong>Identity &amp; Security → Users</strong> → Create dedicated user <code>dktx-service</code>, add it to <code>dktx-control-plane</code>.</li>
-            <li>Inside <code>dktx-service</code> → <strong>API Keys → Add API Key → Generate API Key Pair</strong> → download private key <code>.pem</code>, then copy Tenancy OCID, User OCID, Region &amp; Fingerprint into <strong>Oracle Accounts → Add Account</strong> (leave Privilege Mode = <strong>Read-Only</strong> first).</li>
+            <li>
+              <strong>Sign in to Oracle Cloud Console</strong> (once per Oracle account you own — HVR supports unlimited accounts side by side).
+            </li>
+            <li>
+              Open top-left menu → <strong>Identity &amp; Security → Groups</strong> → Click <strong>Create Group</strong> → Name: <code>hvr-control-plane</code>.
+            </li>
+            <li>
+              Open <strong>Identity &amp; Security → Policies</strong> → Root Compartment → <strong>Create Policy</strong> → Enable <strong>Show manual editor</strong> → Paste the <strong>Phase 1 Read-Only Policy</strong> below.
+            </li>
+            <li>
+              Open <strong>Identity &amp; Security → Users</strong> → Create dedicated service user <code>hvr-service</code> (choose IAM / local user), then add it to group <code>hvr-control-plane</code>.
+            </li>
+            <li>
+              Inside <code>hvr-service</code> → <strong>API Keys → Add API Key → Generate API Key Pair</strong> → Click <strong>Download Private Key</strong> (<code>.pem</code>) and copy the shown <strong>Tenancy OCID</strong>, <strong>User OCID</strong>, <strong>Region</strong>, and <strong>Fingerprint</strong>.
+            </li>
+            <li>
+              In HVR → <strong>Oracle Accounts → Add Oracle Account</strong>, fill those 4 values + upload/paste the <code>.pem</code> key locally (it is encrypted with AES-256-GCM at rest), keep Privilege Mode = <strong>Read-Only</strong> first, click <strong>Test Connection</strong>, then <strong>Sync Now</strong>.
+            </li>
           </ol>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
@@ -368,16 +739,16 @@ export function SetupGuidePage({
         </details>
       </section>
 
-      {/* Step 3: Windows Helper & VPS Auto-Installer */}
+      {/* Step 3: HVR.exe Windows Helper & Zero-Friction VPS Setup */}
       <section className="dktx-card" aria-label="Step 3 Helper and VPS Hosting">
         <div className="dktx-card-header">
           <div>
-            <h2 className="dktx-card-title">Step 3 — Windows Helper (1-Click SSH/RDP) &amp; 24/7 VPS Setup</h2>
+            <h2 className="dktx-card-title">Step 3 — HVR Windows App (HVR.exe) &amp; Automated VPS Deployment</h2>
             <div className="dktx-hint">
-              Your SSH keys never leave your Windows PC. RDP launches native <code>mstsc.exe</code> straight over Tailscale.
+              Run <code className="dktx-code">HVR.exe</code> on your Windows PC: it starts the Control Plane silently (no black CMD window), keeps SSH keys in Windows DPAPI, opens RDP directly, and tunnels into HNMO AdminPanel.
             </div>
           </div>
-          {statusBadge(step3Done, 'Helper Ready', 'Optional for SSH/RDP')}
+          {statusBadge(step3Done, 'HVR Helper Ready', 'Pair HVR.exe')}
         </div>
 
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
@@ -391,13 +762,13 @@ export function SetupGuidePage({
                   kind: 'pair_helper',
                   deviceName: helperStatus?.deviceName || 'Windows-PC',
                   roleCap: 'Operator',
-                  title: 'Pair This Windows PC',
-                  description: 'Generates a one-time pairing code to paste into your dktx Helper tray icon.',
+                  title: 'Pair HVR Windows App (HVR.exe)',
+                  description: 'Generates a one-time pairing code to paste into your HVR tray menu -> Pairing Token & Origins.',
                   confirmLabel: 'Generate Pairing Code',
                 });
               }}
             >
-              + Generate Windows Helper Pairing Code
+              + Generate HVR.exe Pairing Code
             </button>
           )}
           <button
@@ -416,41 +787,55 @@ export function SetupGuidePage({
               <code className="dktx-code">{pairingResult.pairingCode}</code>
             </div>
             <div className="dktx-hint">
-              Right-click the tray icon near your Windows clock -&gt; <strong>Pairing Token &amp; Origins...</strong> -&gt; paste this code + Origin <code>{currentBrowserOrigin}</code>.
+              Right-click the <strong>HVR</strong> icon near your Windows clock → <strong>Pairing Token &amp; Origins...</strong> → paste this code, click <strong>Use Local :3410</strong> (or add Origin <code>{currentBrowserOrigin}</code>), then click <strong>Save</strong>.
             </div>
           </div>
         )}
 
         <details style={{ background: 'rgba(15,23,42,0.45)', padding: 12, borderRadius: 10, border: '1px solid rgba(148,163,184,0.16)' }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-            Moving from Local PC to Your VPS 24/7 (One-Click Deploy — Zero Downloads Needed on Windows VPS)
+            Step-by-Step: Local Windows PC (<code className="dktx-code">HVR.exe</code>) + Optional 24/7 Linux VPS Deploy
           </summary>
-          <div style={{ marginTop: 10, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ marginTop: 10, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div>
-              <strong>Windows VPS:</strong> Needs <strong>zero</strong> dktx files (only Tailscale + built-in RDP + Oracle Cloud Agent).
+              <strong>A. Local PC Mode (Recommended Starting Point):</strong>
+              <ol style={{ marginTop: 4, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <li>Download or build <code>HVR.exe</code> into your HVR folder and double-click it — no terminal window needed.</li>
+                <li>Right-click the <strong>HVR</strong> tray icon → <strong>Manage Local SSH Keys...</strong> → import/paste your Oracle VPS <code>.key</code>/<code>.pem</code> file once (stored encrypted via Windows DPAPI).</li>
+                <li>Right-click <strong>HVR</strong> tray icon → <strong>Open Dashboard</strong> (opens <code>http://localhost:3410</code> automatically), or enable <strong>Start With Windows</strong>.</li>
+              </ol>
             </div>
             <div>
-              <strong>Linux VPS (24/7 Control Plane):</strong> From your Windows PC <code>dktx</code> folder, double-click <code>Deploy-To-Linux-Vps.cmd</code> (uses your PC&apos;s OpenSSH over Tailscale to push, install Node 24 + Caddy + Tailscale HTTPS, and start automatically) — <strong>or</strong> run directly on the Linux VPS:
+              <strong>B. Windows VPS Setup (Zero HVR Download Required):</strong>
+              <div className="dktx-hint" style={{ marginTop: 2 }}>
+                Needs <strong>zero</strong> HVR installation. Only ensure Tailscale is signed in on the Windows VPS, Remote Desktop (RDP port 3389) allows Tailscale subnet, and HNMO is running if hosted there.
+              </div>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <code className="dktx-code">sudo bash scripts/install-linux-vps.sh</code>
-              <button
-                type="button"
-                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
-                onClick={() => void copyText('linuxCmd', 'sudo bash scripts/install-linux-vps.sh')}
-              >
-                {copiedKey === 'linuxCmd' ? '✓ Copied' : 'Copy Linux Command'}
-              </button>
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <code className="dktx-code">.\Deploy-To-Linux-Vps.cmd</code>
-              <button
-                type="button"
-                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
-                onClick={() => void copyText('pcDeployCmd', '.\\Deploy-To-Linux-Vps.cmd')}
-              >
-                {copiedKey === 'pcDeployCmd' ? '✓ Copied' : 'Copy PC→VPS Deploy'}
-              </button>
+            <div>
+              <strong>C. Optional 24/7 Linux VPS Mode (Control Plane Always Online):</strong>
+              <div className="dktx-hint" style={{ marginTop: 2 }}>
+                Double-click <code>Deploy-To-Linux-Vps.cmd</code> on your Windows PC (auto-installs Node 24 + Caddy + Tailscale HTTPS over SSH) or run directly on your Ubuntu Linux VPS:
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
+                <code className="dktx-code">sudo bash scripts/install-linux-vps.sh</code>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                  onClick={() => void copyText('linuxCmd', 'sudo bash scripts/install-linux-vps.sh')}
+                >
+                  {copiedKey === 'linuxCmd' ? '✓ Copied' : 'Copy Linux Command'}
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
+                <code className="dktx-code">.\Deploy-To-Linux-Vps.cmd</code>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                  onClick={() => void copyText('pcDeployCmd', '.\\Deploy-To-Linux-Vps.cmd')}
+                >
+                  {copiedKey === 'pcDeployCmd' ? '✓ Copied' : 'Copy PC→VPS Deploy'}
+                </button>
+              </div>
             </div>
           </div>
         </details>
@@ -460,9 +845,9 @@ export function SetupGuidePage({
       <section className="dktx-card" aria-label="Step 4 Google Sign-In and HNMO">
         <div className="dktx-card-header">
           <div>
-            <h2 className="dktx-card-title">Step 4 — Optional: Google Sign-In &amp; HNMO Game Link</h2>
+            <h2 className="dktx-card-title">Step 4 — Connect HNMO Admin Panel, Bridge &amp; Google Sign-In</h2>
             <div className="dktx-hint">
-              Enable 1-click Google login (locked strictly to allowlisted emails + 2FA) and connect HNMO game server cards.
+              HNMO 1.0.7 Admin Panel listens on <code>127.0.0.1:8095</code> and Bridge on port <code>8080</code>. Use Auto-Discovery above (or the HNMO Fleet tab) to connect automatically via SSH Tunnel or Tailscale Bridge.
             </div>
           </div>
           {statusBadge(step4Done, 'Configured', 'Optional')}
@@ -492,7 +877,7 @@ export function SetupGuidePage({
             Configure Google Sign-In →
           </button>
           <button type="button" className="dktx-btn dktx-btn-secondary" onClick={() => onNavigate('hnmo')}>
-            Connect HNMO Host →
+            Open HNMO Fleet &amp; Bridge →
           </button>
         </div>
       </section>
@@ -502,21 +887,27 @@ export function SetupGuidePage({
         <h2 className="dktx-card-title" style={{ marginBottom: 10 }}>Built-In Help &amp; Safety Rules</h2>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
           <details>
-            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Do I install dktx on every VPS?</summary>
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>How does HVR connect automatically to HNMO Admin Panel?</summary>
             <div className="dktx-hint" style={{ marginTop: 4 }}>
-              No. Only <strong>one</strong> Control Plane runs (on your Linux VPS or local PC). It fetches inventory, CPU/RAM/costs from Oracle Cloud API for all accounts, while SSH &amp; RDP connect straight from your PC over Tailscale.
+              By design, HNMO Admin Panel listens on <code>127.0.0.1:8095</code> (or <code>8096</code>/<code>8097</code>) so it is never exposed to the public internet. When HNMO runs on the same PC, <strong>HVR.exe</strong> opens it immediately; when HNMO runs on a remote Tailscale VPS, clicking <strong>⚡ Connect via HVR SSH Tunnel</strong> creates an encrypted local SSH port-forward on your PC and opens Admin Panel in your browser automatically.
+            </div>
+          </details>
+          <details>
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Do I install HNMO VPS Remote (HVR) on every VPS?</summary>
+            <div className="dktx-hint" style={{ marginTop: 4 }}>
+              No. Only <strong>one</strong> Control Plane runs (either inside <code className="dktx-code">HVR.exe</code> on your Windows PC or 24/7 on a Linux VPS). It reads inventory, CPU/RAM/costs from Oracle Cloud API across all accounts, while SSH &amp; RDP connect straight from your PC over Tailscale.
             </div>
           </details>
           <details>
             <summary style={{ cursor: 'pointer', fontWeight: 600 }}>What if I change firewall or SSH settings and lock myself out?</summary>
             <div className="dktx-hint" style={{ marginTop: 4 }}>
-              Use a <strong>120-second Safety Lock</strong>. Unless you explicitly click Confirm within 120 seconds, dktx automatically rolls back the change. You can also reset/stop VMs out-of-band via Oracle API or OCI Serial Console.
+              Use a <strong>120-second Safety Lock</strong>. Unless you explicitly click Confirm within 120 seconds, HVR automatically marks the change for rollback. You can also reset/stop VMs out-of-band via Oracle API or OCI Serial Console.
             </div>
           </details>
           <details>
-            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Why is Windows Helper separate from the web app?</summary>
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Why does HVR.exe run as a separate Windows tray app alongside the web dashboard?</summary>
             <div className="dktx-hint" style={{ marginTop: 4 }}>
-              Browsers cannot directly launch Windows Remote Desktop (<code>mstsc.exe</code>) or keep SSH private keys inside Windows DPAPI/<code>ssh-agent</code>. Running the tiny tray app locally on <code>127.0.0.1:47390</code> keeps SSH keys off the server.
+              Web browsers cannot directly start native Windows Remote Desktop (<code>mstsc.exe</code>), hold SSH private keys in Windows DPAPI, or run background local servers/SSH port-forwards without an open terminal window. <strong>HVR.exe</strong> handles those securely on <code>127.0.0.1:47390</code> and keeps your Node server running invisibly in the background.
             </div>
           </details>
         </div>

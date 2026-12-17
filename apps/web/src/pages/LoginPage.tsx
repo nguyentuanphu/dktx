@@ -320,9 +320,9 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     <main className="dktx-login-wrap">
       <section className="dktx-login-card" aria-label={bootstrapRequired ? 'Initialize dktx' : 'Sign in to dktx'}>
         <div className="dktx-login-brand">
-          <img src="/icon.svg" alt="dktx" />
+          <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
           <div>
-            <div className="dktx-brand-title">dktx Control Plane</div>
+            <div className="dktx-brand-title">HNMO VPS Remote (HVR)</div>
             <div className="dktx-brand-sub">
               {bootstrapRequired
                 ? 'First-run administrator bootstrap'

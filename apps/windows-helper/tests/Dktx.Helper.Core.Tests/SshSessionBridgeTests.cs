@@ -43,6 +43,30 @@ public sealed class SshSessionBridgeTests
         await Assert.ThrowsAsync<KeyNotFoundException>(() => SshSessionBridge.OpenAsync(missingKeyReq, vault));
     }
 
+    [Fact]
+    public async Task OpenLocalPortForwardAsync_BlocksPublicIpAndInvalidRemotePorts()
+    {
+        var badIp = new HelperAdminTunnelRequest
+        {
+            Host = "8.8.8.8",
+            SshPort = 22,
+            Username = "ubuntu",
+            RemoteAdminPort = 8095,
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            SshSessionBridge.OpenLocalPortForwardAsync(badIp, ephemeralPasswordOrPassphrase: "ephemeral-secret"));
+
+        var badPort = new HelperAdminTunnelRequest
+        {
+            Host = "100.64.5.5",
+            SshPort = 22,
+            Username = "ubuntu",
+            RemoteAdminPort = 70000,
+        };
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            SshSessionBridge.OpenLocalPortForwardAsync(badPort, ephemeralPasswordOrPassphrase: "ephemeral-secret"));
+    }
+
     private sealed class IdentityProtector : ISecretProtector
     {
         public byte[] Protect(byte[] plaintext) => [.. plaintext];

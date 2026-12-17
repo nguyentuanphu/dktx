@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -14,6 +15,7 @@ public enum HelperConsentKind
 {
     Rdp,
     Ssh,
+    AdminTunnel,
 }
 
 public sealed record HelperConsentRequest(
@@ -54,6 +56,7 @@ public sealed class LoopbackServer : IAsyncDisposable
     private readonly HostKeyVerificationCallback _hostKeyVerifier;
     private readonly bool _allowLoopbackMeshForTests;
     private readonly Action<string>? _log;
+    private readonly ConcurrentDictionary<string, SshPortForwardTunnel> _activeAdminTunnels = new(StringComparer.OrdinalIgnoreCase);
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -141,6 +144,14 @@ public sealed class LoopbackServer : IAsyncDisposable
         _cts?.Dispose();
         _cts = null;
         _listener = null;
+
+        foreach (var kv in _activeAdminTunnels)
+        {
+            if (_activeAdminTunnels.TryRemove(kv.Key, out var tunnel))
+            {
+                tunnel.Dispose();
+            }
+        }
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -216,7 +227,8 @@ public sealed class LoopbackServer : IAsyncDisposable
                     ok = true,
                     status = "ready",
                     service = "dktx-windows-helper",
-                    version = "0.1.0",
+                    product = "HNMO VPS Remote (HVR)",
+                    version = "0.2.0",
                     port = ListeningPort,
                     deviceName = Environment.MachineName,
                     tailscaleIp = TailscaleGuard.DetectLocalTailscaleIpv4(),
@@ -279,6 +291,21 @@ public sealed class LoopbackServer : IAsyncDisposable
                 string.Equals(path, "/api/probe", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleProbeAsync(netStream, req, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/local-hnmo", StringComparison.OrdinalIgnoreCase))
+            {
+                var detected = await LocalServerManager.DetectLocalHnmoAsync(ct).ConfigureAwait(false);
+                await WriteJsonAsync(netStream, 200, detected, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/admin-tunnel", StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleAdminTunnelAsync(netStream, req, allowedOrigin, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -449,6 +476,135 @@ public sealed class LoopbackServer : IAsyncDisposable
         {
             sw.Stop();
             await WriteJsonAsync(stream, 200, new { reachable = false, latencyMs = sw.ElapsedMilliseconds, error = ex.Message }, allowedOrigin, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandleAdminTunnelAsync(
+        Stream stream,
+        ParsedHttpRequest req,
+        string? allowedOrigin,
+        CancellationToken ct)
+    {
+        AdminTunnelPayload? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<AdminTunnelPayload>(req.Body, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(stream, 400, new { error = "Invalid JSON payload." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (payload is null)
+        {
+            await WriteJsonAsync(stream, 400, new { error = "Admin tunnel request payload is required." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var sshPort = payload.SshPort is > 0 ? payload.SshPort.Value : 22;
+        var remoteAdminPort = payload.RemoteAdminPort is > 0 and <= 65535 ? payload.RemoteAdminPort.Value : 8095;
+        var endpoint = TailscaleGuard.ValidateEndpoint(payload.Host, sshPort, _allowLoopbackMeshForTests);
+        if (!endpoint.Valid || endpoint.NormalizedHost is null)
+        {
+            await WriteJsonAsync(stream, 400, new { error = endpoint.Reason ?? "Invalid SSH tunnel host." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(payload.Username))
+        {
+            await WriteJsonAsync(stream, 400, new { error = "SSH username is required." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var tunnelKey = $"{endpoint.NormalizedHost}:{endpoint.Port}:{remoteAdminPort}";
+        if (_activeAdminTunnels.TryGetValue(tunnelKey, out var existing))
+        {
+            if (existing.IsConnected)
+            {
+                await WriteJsonAsync(
+                    stream,
+                    200,
+                    new { ok = true, localUrl = existing.LocalUrl, localPort = existing.LocalPort, remoteAdminPort, reused = true },
+                    allowedOrigin,
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            _activeAdminTunnels.TryRemove(tunnelKey, out _);
+            existing.Dispose();
+        }
+
+        var connectReq = new HelperAdminTunnelRequest
+        {
+            InstanceId = payload.InstanceId ?? string.Empty,
+            DisplayName = string.IsNullOrWhiteSpace(payload.DisplayName) ? endpoint.NormalizedHost : payload.DisplayName,
+            Host = endpoint.NormalizedHost,
+            SshPort = endpoint.Port,
+            Username = payload.Username.Trim(),
+            KeyId = payload.KeyId,
+            RemoteAdminPort = remoteAdminPort,
+        };
+
+        var consent = await _requestConsentAsync(
+            new HelperConsentRequest(
+                HelperConsentKind.AdminTunnel,
+                allowedOrigin ?? "local",
+                connectReq.DisplayName,
+                connectReq.Host,
+                remoteAdminPort,
+                connectReq.Username,
+                connectReq.InstanceId),
+            ct).ConfigureAwait(false);
+
+        if (!consent)
+        {
+            await WriteJsonAsync(stream, 403, new { error = "User denied HNMO Admin Panel tunnel." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var secret = payload.Password;
+        if (string.IsNullOrWhiteSpace(connectReq.KeyId) && string.IsNullOrEmpty(secret) && _promptSshSecretAsync is not null)
+        {
+            secret = await _promptSshSecretAsync(
+                new HelperSshConnectRequest
+                {
+                    InstanceId = connectReq.InstanceId,
+                    DisplayName = connectReq.DisplayName,
+                    Host = connectReq.Host,
+                    Port = connectReq.SshPort,
+                    Username = connectReq.Username,
+                },
+                ct).ConfigureAwait(false);
+
+            if (string.IsNullOrEmpty(secret))
+            {
+                await WriteJsonAsync(stream, 401, new { error = "SSH authentication prompt cancelled." }, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        try
+        {
+            var tunnel = await SshSessionBridge.OpenLocalPortForwardAsync(
+                connectReq,
+                _vault,
+                secret,
+                _hostKeyVerifier,
+                _allowLoopbackMeshForTests,
+                ct).ConfigureAwait(false);
+
+            _activeAdminTunnels[tunnelKey] = tunnel;
+            await WriteJsonAsync(
+                stream,
+                200,
+                new { ok = true, localUrl = tunnel.LocalUrl, localPort = tunnel.LocalPort, remoteAdminPort, reused = false },
+                allowedOrigin,
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await WriteJsonAsync(stream, 502, new { error = $"Failed to open SSH tunnel: {ex.Message}" }, allowedOrigin, ct).ConfigureAwait(false);
         }
     }
 
@@ -952,6 +1108,16 @@ public sealed class LoopbackServer : IAsyncDisposable
     private sealed record ProbePayload(
         [property: JsonPropertyName("host")] string Host,
         [property: JsonPropertyName("port")] int Port);
+
+    private sealed record AdminTunnelPayload(
+        [property: JsonPropertyName("instanceId")] string? InstanceId,
+        [property: JsonPropertyName("displayName")] string? DisplayName,
+        [property: JsonPropertyName("host")] string Host,
+        [property: JsonPropertyName("sshPort")] int? SshPort,
+        [property: JsonPropertyName("username")] string Username,
+        [property: JsonPropertyName("keyId")] string? KeyId,
+        [property: JsonPropertyName("remoteAdminPort")] int? RemoteAdminPort,
+        [property: JsonPropertyName("password")] string? Password);
 
     private sealed record SshWsInitMessage(
         [property: JsonPropertyName("instanceId")] string? InstanceId,

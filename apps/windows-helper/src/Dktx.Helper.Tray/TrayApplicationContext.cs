@@ -11,14 +11,15 @@ using Dktx.Helper.Core;
 namespace Dktx.Helper.Tray;
 
 /// <summary>
-/// Manages the Windows system tray icon, menu dialogs, loopback bridge server,
-/// interactive user consent prompts, and sanitized <c>mstsc.exe</c> RDP launches.
+/// Manages the HNMO VPS Remote (HVR) Windows system tray icon, menu dialogs, silent Control Plane
+/// launcher (<see cref="LocalServerManager"/>), loopback bridge, SSH/AdminPanel tunnels, and RDP launches.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class TrayApplicationContext : ApplicationContext
 {
     private readonly HelperConfigStore _config;
     private readonly LocalKeyVault _vault;
+    private readonly LocalServerManager _localServer;
     private readonly SynchronizationContext _uiContext;
     private readonly NotifyIcon _notifyIcon;
     private readonly Icon _trayIcon;
@@ -27,14 +28,22 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private ManageKeysForm? _keysForm;
     private PairingSettingsForm? _pairingForm;
+    private ToolStripMenuItem? _startupMenuItem;
     private int _disposed;
 
-    public TrayApplicationContext(int? cliPortOverride = null)
+    public TrayApplicationContext(int? cliPortOverride = null, bool openBrowserOnReady = false)
     {
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         var protector = new DpapiSecretProtector();
         _config = new HelperConfigStore(HelperConfigStore.GetDefaultDataDirectory(), protector);
         _vault = new LocalKeyVault(_config.VaultFilePath, protector);
+        _localServer = new LocalServerManager();
+
+        var discoveredWorkspace = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
+        if (!string.IsNullOrWhiteSpace(discoveredWorkspace) && string.IsNullOrWhiteSpace(_config.GetWorkspacePath()))
+        {
+            _config.SetWorkspacePath(discoveredWorkspace);
+        }
 
         var port = _config.GetEffectivePort(cliPortOverride);
         _server = new LoopbackServer(
@@ -47,7 +56,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             VerifyHostKeyOnUiThread,
             PromptSshSecretOnUiThreadAsync,
             allowLoopbackMeshForTests: false,
-            log: msg => Debug.WriteLine($"[dktx-helper] {msg}"));
+            log: msg => Debug.WriteLine($"[HVR] {msg}"));
         _server.Start();
 
         _trayIcon = CreateTrayIcon();
@@ -55,11 +64,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         _notifyIcon = new NotifyIcon
         {
             Icon = _trayIcon,
-            Text = $"dktx Helper (127.0.0.1:{_server.ListeningPort})",
+            Text = $"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}",
             ContextMenuStrip = menu,
             Visible = true,
         };
-        _notifyIcon.DoubleClick += (_, _) => ShowPairingSettingsDialog();
+        _notifyIcon.DoubleClick += (_, _) => _ = OpenDashboardAsync(routeSuffix: null, interactiveErrors: true);
+
+        _ = InitializeLocalBackendAsync(openBrowserOnReady);
     }
 
     /// <summary>
@@ -72,7 +83,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             .ToLowerInvariant();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..16];
-        return $"Local\\Dktx.Helper.{hash}";
+        return $"Local\\HVR.Remote.{hash}";
     }
 
     /// <summary>
@@ -83,8 +94,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         if (!UriProtocolParser.TryParse(rawUri, out var parsed, out var error) || parsed is null)
         {
             MessageBox.Show(
-                error ?? "Invalid dktx:// URI.",
-                "dktx Helper — Blocked URI",
+                error ?? "Invalid launch URI.",
+                "HNMO VPS Remote (HVR) — Blocked URI",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
             return;
@@ -95,12 +106,13 @@ public sealed class TrayApplicationContext : ApplicationContext
             var req = parsed.RdpRequest;
             var consent = TrayDialogs.ShowConsentPrompt(new HelperConsentRequest(
                 HelperConsentKind.Rdp,
-                "dktx:// protocol link",
+                "protocol link",
                 string.IsNullOrWhiteSpace(req.DisplayName) ? req.Host : req.DisplayName,
                 req.Host,
                 req.Port,
                 req.Username,
                 req.InstanceId));
+
             if (!consent)
             {
                 return;
@@ -122,10 +134,11 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         if (parsed.Action == DktxUriAction.Ssh && parsed.SshRequest is not null)
         {
-            var ssh = parsed.SshRequest;
+            var config = new HelperConfigStore(HelperConfigStore.GetDefaultDataDirectory(), new DpapiSecretProtector());
+            var dash = config.GetDashboardUrl();
             MessageBox.Show(
-                $"SSH target validated: {ssh.Username}@{ssh.Host}:{ssh.Port}\r\nOpen the dktx Web Dashboard to start an interactive SSH terminal session via the local helper.",
-                "dktx Helper — SSH Link",
+                $"Interactive SSH sessions run from your browser terminal or HVR dashboard:\r\n{dash}",
+                "HNMO VPS Remote (HVR)",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }
@@ -135,33 +148,159 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         var menu = new ContextMenuStrip();
 
-        var statusItem = new ToolStripMenuItem($"dktx Helper — 127.0.0.1:{_server.ListeningPort}")
+        var statusItem = new ToolStripMenuItem($"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}")
         {
             Enabled = false,
         };
-        var openDashItem = new ToolStripMenuItem("Open Dashboard", null, (_, _) => OpenDashboard());
+        var openDashItem = new ToolStripMenuItem("Open Web Console (Dashboard)", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
+        var openSetupItem = new ToolStripMenuItem("Open Built-In Setup && Auto-Discovery", null, (_, _) => _ = OpenDashboardAsync("/#/guide", interactiveErrors: true));
+        var openHnmoItem = new ToolStripMenuItem("Open Local HNMO Admin Panel (Auto-Detect)", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
         var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
-        var pairingItem = new ToolStripMenuItem("Pairing Token && Origins...", null, (_, _) => ShowPairingSettingsDialog());
-        var quitItem = new ToolStripMenuItem("Quit", null, (_, _) => QuitApplication());
+        var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
+
+        _startupMenuItem = new ToolStripMenuItem("Start With Windows")
+        {
+            Checked = HelperConfigStore.IsStartWithWindowsEnabled(),
+            CheckOnClick = true,
+        };
+        _startupMenuItem.Click += (_, _) =>
+        {
+            HelperConfigStore.SetStartWithWindowsEnabled(_startupMenuItem.Checked);
+            _startupMenuItem.Checked = HelperConfigStore.IsStartWithWindowsEnabled();
+        };
+
+        var quitItem = new ToolStripMenuItem("Quit (Stop Local Server && Tray)", null, (_, _) => QuitApplication());
 
         menu.Items.AddRange([
             statusItem,
             new ToolStripSeparator(),
             openDashItem,
+            openSetupItem,
+            openHnmoItem,
+            new ToolStripSeparator(),
             manageKeysItem,
             pairingItem,
+            _startupMenuItem,
             new ToolStripSeparator(),
             quitItem,
         ]);
         return menu;
     }
 
-    private void OpenDashboard()
+    private async Task InitializeLocalBackendAsync(bool openBrowserOnReady)
     {
         var url = _config.GetDashboardUrl();
+        if (!LocalServerManager.TryGetLocalDashboardPort(url, out var port))
+        {
+            if (openBrowserOnReady)
+            {
+                LaunchBrowserUrl(url);
+            }
+            return;
+        }
+
+        var (ok, msg) = await _localServer.EnsureRunningAsync(
+            port,
+            _config.GetWorkspacePath(),
+            progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
+
+        SetTrayTooltip($"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}");
+
+        if (ok)
+        {
+            var (_, bootstrapRequired) = await LocalServerManager.ProbeControlPlaneAsync(port).ConfigureAwait(false);
+            if (openBrowserOnReady || bootstrapRequired)
+            {
+                LaunchBrowserUrl(bootstrapRequired ? $"{url.TrimEnd('/')}/#/guide" : url);
+            }
+            else
+            {
+                ShowTrayBalloon("HNMO VPS Remote (HVR)", "Local Control Plane & Helper running cleanly (zero CMD window).", ToolTipIcon.Info);
+            }
+        }
+        else if (openBrowserOnReady)
+        {
+            _uiContext.Post(_ =>
+            {
+                MessageBox.Show(
+                    $"Could not auto-start local HVR Control Plane:\r\n{msg}\r\n\r\nIf connecting to a remote VPS over Tailscale, set your https://*.ts.net Dashboard URL in Connection & Pairing Settings.",
+                    "HNMO VPS Remote (HVR)",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }, null);
+        }
+    }
+
+    private async Task OpenDashboardAsync(string? routeSuffix, bool interactiveErrors)
+    {
+        var baseUrl = _config.GetDashboardUrl().TrimEnd('/');
+        if (!HelperConfigStore.IsSafeWebUrl(baseUrl))
+        {
+            if (interactiveErrors)
+            {
+                MessageBox.Show("Configured dashboard URL is invalid.", "HNMO VPS Remote (HVR)", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            return;
+        }
+
+        if (LocalServerManager.TryGetLocalDashboardPort(baseUrl, out var localPort))
+        {
+            var (ok, msg) = await _localServer.EnsureRunningAsync(
+                localPort,
+                _config.GetWorkspacePath(),
+                progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
+            SetTrayTooltip($"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}");
+
+            if (!ok)
+            {
+                if (interactiveErrors)
+                {
+                    _uiContext.Post(_ =>
+                    {
+                        MessageBox.Show(
+                            $"Control Plane is not reachable at {baseUrl}.\r\n{msg}",
+                            "HNMO VPS Remote (HVR)",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }, null);
+                }
+                return;
+            }
+        }
+
+        var finalUrl = string.IsNullOrEmpty(routeSuffix) ? baseUrl : $"{baseUrl}{routeSuffix}";
+        LaunchBrowserUrl(finalUrl);
+    }
+
+    private async Task OpenLocalHnmoAdminAsync()
+    {
+        var detected = await LocalServerManager.DetectLocalHnmoAsync().ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(detected.AdminUrl))
+        {
+            LaunchBrowserUrl(detected.AdminUrl);
+            return;
+        }
+
+        _uiContext.Post(_ =>
+        {
+            var answer = MessageBox.Show(
+                "No local HNMO Admin Panel was detected on ports 8095-8097.\r\n\r\n" +
+                "If HNMO runs on a remote VPS over Tailscale, use the Built-In Setup & Auto-Discovery page in HVR to scan your tailnet and connect automatically (via Tailscale or HVR SSH Tunnel).\r\n\r\n" +
+                "Open Built-In Setup & Auto-Discovery now?",
+                "HNMO VPS Remote (HVR)",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+            if (answer == DialogResult.Yes)
+            {
+                _ = OpenDashboardAsync("/#/guide", interactiveErrors: true);
+            }
+        }, null);
+    }
+
+    private void LaunchBrowserUrl(string url)
+    {
         if (!HelperConfigStore.IsSafeWebUrl(url))
         {
-            MessageBox.Show("Configured dashboard URL is invalid.", "dktx Helper", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -171,8 +310,34 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Could not open browser: {ex.Message}", "dktx Helper", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            _uiContext.Post(_ =>
+            {
+                MessageBox.Show($"Could not open browser: {ex.Message}", "HNMO VPS Remote (HVR)", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }, null);
         }
+    }
+
+    private void SetTrayTooltip(string text)
+    {
+        var safeText = text.Length > 63 ? text[..63] : text;
+        _uiContext.Post(_ =>
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _notifyIcon.Text = safeText;
+            }
+        }, null);
+    }
+
+    private void ShowTrayBalloon(string title, string text, ToolTipIcon icon)
+    {
+        _uiContext.Post(_ =>
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _notifyIcon.ShowBalloonTip(3500, title, text, icon);
+            }
+        }, null);
     }
 
     private void ShowManageKeysDialog()
@@ -197,7 +362,14 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort);
-        _pairingForm.FormClosed += (_, _) => _pairingForm = null;
+        _pairingForm.FormClosed += (_, _) =>
+        {
+            _pairingForm = null;
+            if (_startupMenuItem is not null)
+            {
+                _startupMenuItem.Checked = HelperConfigStore.IsStartWithWindowsEnabled();
+            }
+        };
         _pairingForm.Show();
     }
 
@@ -207,7 +379,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private Task<string?> PromptSshSecretOnUiThreadAsync(HelperSshConnectRequest request, CancellationToken ct) =>
         RunOnUiThreadAsync(
             () => TrayDialogs.ShowSecretPrompt(
-                "dktx Helper — SSH Password",
+                "HNMO VPS Remote (HVR) — SSH Password",
                 $"Enter SSH password/passphrase for {request.Username}@{request.Host}:{request.Port}:"),
             ct);
 
@@ -278,7 +450,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private static string WriteTempRdpFile(string rdpContent)
     {
-        var tempPath = Path.Combine(Path.GetTempPath(), $"dktx-rdp-{Guid.NewGuid():N}.rdp");
+        var tempPath = Path.Combine(Path.GetTempPath(), $"hvr-rdp-{Guid.NewGuid():N}.rdp");
         File.WriteAllText(tempPath, rdpContent, Encoding.UTF8);
         return tempPath;
     }
@@ -307,7 +479,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         var elapsed = DateTime.UtcNow - startedAt;
         if (elapsed < TimeSpan.FromSeconds(5))
         {
-            // Give mstsc time to finish reading the temp .rdp file if it handed off to an existing process.
             await Task.Delay(TimeSpan.FromSeconds(5) - elapsed, ct).ConfigureAwait(false);
         }
     }
@@ -345,6 +516,8 @@ public sealed class TrayApplicationContext : ApplicationContext
                 // Ignore server teardown errors on exit.
             }
 
+            _localServer.Dispose();
+
             foreach (var tempPath in _activeTempRdpFiles.Keys)
             {
                 TryDeleteFile(tempPath);
@@ -371,14 +544,14 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
-            using var bgBrush = new SolidBrush(Color.FromArgb(16, 124, 168));
+            using var bgBrush = new SolidBrush(Color.FromArgb(14, 116, 144));
             g.FillEllipse(bgBrush, 2, 2, 28, 28);
             using var borderPen = new Pen(Color.White, 2f);
             g.DrawEllipse(borderPen, 3, 3, 26, 26);
             using var textBrush = new SolidBrush(Color.White);
-            using var font = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var font = new Font("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
             var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString("DK", font, textBrush, new RectangleF(2, 2, 28, 28), sf);
+            g.DrawString("HV", font, textBrush, new RectangleF(2, 2, 28, 28), sf);
         }
 
         var hIcon = bmp.GetHicon();

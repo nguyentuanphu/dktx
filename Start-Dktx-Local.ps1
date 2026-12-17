@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = $PSScriptRoot
 Set-Location $RepoRoot
 
-Write-Host '=== dktx One-Click Local Launcher ===' -ForegroundColor Cyan
+Write-Host '=== HNMO VPS Remote (HVR) Launcher ===' -ForegroundColor Cyan
 
 # 1. Verify Node.js >= 24
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
@@ -22,7 +22,7 @@ if ($nodeVerRaw -match '^v(\d+)\.') {
   $major = [int]$Matches[1]
 }
 if ($major -lt 24) {
-  Write-Host "ERROR: Node.js $nodeVerRaw found, but dktx requires Node.js v24+ (for built-in SQLite)." -ForegroundColor Red
+  Write-Host "ERROR: Node.js $nodeVerRaw found, but HNMO VPS Remote (HVR) requires Node.js v24+ (for built-in SQLite)." -ForegroundColor Red
   exit 1
 }
 
@@ -37,39 +37,36 @@ if (-not (Test-Path (Join-Path $RepoRoot 'node_modules'))) {
 $serverEntry = Join-Path $RepoRoot 'apps\server\dist\src\index.js'
 $webEntry = Join-Path $RepoRoot 'apps\web\dist\index.html'
 if ($Rebuild -or -not (Test-Path $serverEntry) -or -not (Test-Path $webEntry)) {
-  Write-Host 'Building dktx backend and PWA interface (npm run build)...' -ForegroundColor Yellow
+  Write-Host 'Building HVR Control Plane and PWA interface (npm run build)...' -ForegroundColor Yellow
   & npm run build
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# 4. Optionally start Windows Helper Tray in background if not already listening
-$helperProcess = $null
-if (-not $NoHelper) {
-  $helperRunning = $false
-  try {
-    $tcp = [System.Net.Sockets.TcpClient]::new()
-    $iar = $tcp.BeginConnect('127.0.0.1', 47390, $null, $null)
-    if ($iar.AsyncWaitHandle.WaitOne(250, $false)) {
-      $tcp.EndConnect($iar)
-      $helperRunning = $true
-    }
-    $tcp.Close()
-  } catch { }
+# 4. Preferred headless Windows mode: launch HVR.exe (supervises backend silently with zero CMD windows)
+$hvrExe = Join-Path $RepoRoot 'dist\HVR\HVR.exe'
+$rootHvrExe = Join-Path $RepoRoot 'HVR.exe'
+if (-not (Test-Path $hvrExe) -and (Test-Path $rootHvrExe)) {
+  $hvrExe = $rootHvrExe
+}
 
-  if (-not $helperRunning) {
-    $publishedExe = Join-Path $RepoRoot 'dist\windows-helper\Dktx.Helper.Tray.exe'
-    if (Test-Path $publishedExe) {
-      Write-Host 'Starting Windows Helper Tray (Dktx.Helper.Tray.exe)...' -ForegroundColor Gray
-      $helperProcess = Start-Process -FilePath $publishedExe -PassThru
-    } elseif (Get-Command dotnet -ErrorAction SilentlyContinue) {
-      Write-Host 'Starting Windows Helper Tray via .NET SDK (background)...' -ForegroundColor Gray
-      $helperProj = Join-Path $RepoRoot 'apps\windows-helper\src\Dktx.Helper.Tray\Dktx.Helper.Tray.csproj'
-      $helperProcess = Start-Process -FilePath 'dotnet' -ArgumentList @('run', '--project', $helperProj) -PassThru -WindowStyle Hidden
-    }
+if (-not $NoHelper) {
+  if ((-not (Test-Path $hvrExe) -or $Rebuild) -and (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+    Write-Host 'Building single-file HVR.exe (npm run helper:publish)...' -ForegroundColor Yellow
+    & npm run helper:publish
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $hvrExe = Join-Path $RepoRoot 'dist\HVR\HVR.exe'
+  }
+
+  if (Test-Path $hvrExe) {
+    Write-Host "Starting HVR.exe in the Windows System Tray ($hvrExe)..." -ForegroundColor Green
+    Write-Host 'You can launch HVR.exe directly next time with zero terminal windows.' -ForegroundColor Gray
+    Start-Process -FilePath $hvrExe | Out-Null
+    Start-Sleep -Seconds 2
+    exit 0
   }
 }
 
-# 5. Start Control Plane + auto-open browser at http://localhost:<Port>
+# 5. Fallback (when -NoHelper is set or .NET 10 SDK is absent): run Node Control Plane in foreground
 $env:HOST = '127.0.0.1'
 $env:PORT = "$Port"
 $env:DKTX_RP_ID = 'localhost'
@@ -77,7 +74,7 @@ $env:DKTX_RP_ORIGIN = "http://localhost:$Port"
 $env:DKTX_COOKIE_SECURE = 'false'
 
 $targetUrl = "http://localhost:$Port"
-Write-Host "Starting dktx Control Plane ($targetUrl)..." -ForegroundColor Green
+Write-Host "Starting HVR Control Plane ($targetUrl)..." -ForegroundColor Green
 $serverProcess = Start-Process -FilePath 'node' -ArgumentList @($serverEntry) -NoNewWindow -PassThru
 
 try {
@@ -96,9 +93,9 @@ try {
   }
 
   if ($ready) {
-    Write-Host "dktx is ready! Opening $targetUrl in your browser..." -ForegroundColor Cyan
+    Write-Host "HVR is ready! Opening $targetUrl in your browser..." -ForegroundColor Cyan
     Start-Process $targetUrl | Out-Null
-    Write-Host 'Keep this window open while testing. Press Ctrl+C to stop dktx.' -ForegroundColor Gray
+    Write-Host 'Keep this window open when running in -NoHelper mode. Press Ctrl+C to stop.' -ForegroundColor Gray
   }
 
   Wait-Process -Id $serverProcess.Id

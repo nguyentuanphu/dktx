@@ -1,131 +1,111 @@
-# `dktx` Setup Guide — Local PC Test & Live VPS Deployment
+# HNMO VPS Remote (HVR) Setup Guide — `HVR.exe`, Auto-Setup & VPS Deployment
 
-Follow **Part A** first to safely test the entire UI, multi-account dashboard, Step-Up 2FA, and Windows Helper on your personal PC using `sandbox_mock` data (zero changes to real cloud accounts or VPSs). When ready, follow **Part B** to deploy the single `dktx` Control Plane onto your **Linux Oracle VPS** behind Tailscale MagicDNS HTTPS (`*.ts.net`).
+Follow **Part A** first to run **`HVR.exe`** locally on your Windows PC and safely explore everything using **1-Click Demo (`sandbox_mock`)** accounts and built-in **Tailscale + HNMO Auto-Discovery**. When ready for 24/7 uptime, follow **Part B** to deploy the single Control Plane onto your **Linux Oracle VPS** behind Tailscale MagicDNS HTTPS (`*.ts.net`).
 
 ---
 
 ## Prerequisites
 
-- **On the Control Plane host (Local PC or Linux/Windows VPS):** **Node.js `>=24.0.0`** (`node -v`).
-- **On your personal Windows PC (to run the Windows Helper Tray for SSH & RDP):** **`.NET 10 SDK`** (or download the `dktx-windows-helper-win-x64` artifact from GitHub Actions CI runs).
-- **For Part B (Live VPS mesh):** **Tailscale** installed on your Linux VPS, Windows VPS, Windows PC, and phone under the same tailnet, with **MagicDNS** and **HTTPS Certificates** enabled in the Tailscale Admin Console.
+- **Control Plane Host (your Windows PC or Linux VPS):** **Node.js `>=24.0.0`** (`node -v`).
+- **Windows PC (`HVR.exe`):** **`.NET 10 Desktop Runtime`** (or **`.NET 10 SDK`** when building from source; you can also download the prebuilt **`HVR-Windows-x64`** zip containing `HVR.exe` from GitHub Actions CI runs).
+- **For Remote VPS & Multi-Device Mesh (Part B):** **Tailscale** signed in on your Windows PC, Linux VPS, Windows VPS, and phone under the same tailnet, with **MagicDNS** and **HTTPS Certificates** enabled in the Tailscale Admin Console.
 
 ---
 
-## Part A: Test Locally on Your Windows PC (`sandbox_mock` Mode)
+## Part A: Run Single-File `HVR.exe` on Windows PC (Zero CMD Windows)
 
-Nothing in Part A touches Oracle Cloud or any remote VPS.
+Nothing in Part A modifies Oracle Cloud or any remote VPS.
 
-### 1. Launch One-Click Local Console (Built-In Setup Wizard Opens Automatically)
+### 1. Build or Download `HVR.exe` & Double-Click to Run
 
-* **Fastest (Zero Commands):** Inside the `dktx` folder, **double-click `Start-Dktx-Local.cmd`** (or right-click `Start-Dktx-Local.ps1` -> **Run with PowerShell**). It checks Node 24, builds if needed, launches Windows Helper Tray, starts `apps/server`, and automatically opens **`http://localhost:3410`** in your browser.
-* **Or manually from PowerShell inside the `dktx` folder:**
+* **Option 1 — Download `HVR.exe` (`HVR-Windows-x64` CI artifact):** Extract `HVR.exe` into your `HVR` project folder (or any folder — you can set the workspace folder inside **Pairing Token & Origins...** -> **Browse...**).
+* **Option 2 — Build & Launch Automatically via `Start-Dktx-Local.cmd`:** Inside the folder, double-click **`Start-Dktx-Local.cmd`** once (it installs npm packages if missing, builds the backend & PWA, compiles `dist/HVR/HVR.exe`, and starts it in the Windows system tray).
+* **Option 3 — Manual build:**
+  ```powershell
+  npm ci
+  npm run build:hvr
+  ```
+  Then double-click **`dist\HVR\HVR.exe`**.
 
-```powershell
-npm ci
-npm run build
-npm start
-```
+> **Zero Console Windows:** `HVR.exe` automatically starts `apps/server` silently in the background on `http://localhost:3410` and keeps running safely in your Windows system tray near the clock — you will never lose the tray icon when closing a terminal!
 
-You should see output ending with:
-`[dktx] Open web console at: http://localhost:3410`
+### 2. First-Run Setup Inside the Browser (`http://localhost:3410`)
 
-### 2. First-Run Bootstrap & Explore Safely
+Right-click the **`HVR`** tray icon -> **Open Dashboard** (or let `HVR.exe` open it automatically):
 
-1. Open **`http://localhost:3410`** in your browser (use `localhost`, not `127.0.0.1`, so browser Passkeys / PWA features treat it as a Secure Context).
-2. Create your initial **`Administrator`** login + strong password (`>= 12` chars, 3+ classes).
-3. Scan or copy the **TOTP** secret into your authenticator app and verify a 6-digit code. *(Save the recovery codes shown.)*
-4. Go to **Accounts -> Add Oracle Account**:
-   - Set **Provider Mode** = `sandbox_mock`.
-   - Add two mock accounts (for example, `Account A — Ampere 1500/9000` and `Account B — Legacy 3000/18000` + a mock Windows Server VM) via `SafeSecretInput`.
-5. Test key safety workflows safely in **Dashboard**, **Instance Detail**, and **Audit & Security**:
-   - Multi-account instance cards, CPU/RAM/disk/bandwidth charts, Always Free quota meters, 7-day idle warnings, and Windows license cost warnings.
-   - **Step-Up 2FA + typed target confirmation** for simulated power actions (`START` / `SOFTSTOP` / `SOFTRESET`) and boot-volume backups.
-   - **120-second Commit-Confirmed Safety Lock** in **Audit & Security** / Safety Lock tests (try both confirming within 120s and letting it expire to verify automatic revert).
-   - **Tamper-Evident Audit Log -> Verify Hash Chain**.
+1. Create your initial **`Administrator`** account + strong password (`>= 12` chars, 3+ character classes).
+2. Enroll **TOTP** (scan or copy secret into Google Authenticator / 1Password / Bitwarden) and optionally register a Windows Hello **Passkey**. *(Save backup recovery info safely.)*
+3. Open the **Setup & Guide** tab (built straight into the app):
+   - Click **⚡ Scan Network & Auto-Detect**:
+     - Detects **local HNMO Admin Panel** (`127.0.0.1:8095–8097`) and **Bridge** (`127.0.0.1:8080`) on your PC.
+     - Lists online **Tailscale peers** and automatically matches them to your Oracle VPS cards (**✓ Apply All Tailscale IPs in 1 Click**).
+     - Detects remote HNMO Bridges and loopback-only Admin Panels on your VPSs and provides a **⚡ Connect via HVR SSH Tunnel** button that opens remote `127.0.0.1:8095` right in your browser over encrypted SSH.
+   - Click **▶ Load 2 Demo Accounts in 1 Click** (Step 2) if you want to safely test multi-account quotas, power actions, 120-second firewall rollback safety locks, and audit log verification before adding real Oracle keys.
 
-### 3. Pair & Test the Windows Helper Tray Locally (Optional)
+### 3. Pair `HVR.exe` & Add Local SSH Keys (For SSH, RDP & HNMO AdminPanel Tunnels)
 
-In a **second PowerShell terminal** inside the `dktx` folder:
-
-```powershell
-npm run helper:run
-```
-
-*(Or build a standalone folder under `dist/windows-helper/` using `npm run helper:publish` and run `Dktx.Helper.Tray.exe` directly.)*
-
-Then pair it with your local console:
-1. In `dktx` web UI -> **Audit & Security -> Paired Windows Helper Devices**: enter a device name (e.g. `My-Windows-PC`), role cap (`Operator` or `Administrator`), complete Step-Up 2FA, and copy the **one-time Pairing Code**.
-2. Right-click the **`dktx Helper — 127.0.0.1:47390`** tray icon near the Windows clock:
-   - Click **`Pairing Token & Origins...`**: enter the pairing token/code, verify Allowed Origin includes `http://localhost:3410`, and set Dashboard URL = `http://localhost:3410`.
-   - Click **`Manage Local SSH Keys...`** to generate or import a local SSH key (protected by Windows DPAPI — never uploaded to `apps/server`).
-   - Click **`Open Dashboard`** from the tray menu to launch `dktx`.
+1. In HVR Web UI -> **Setup & Guide** (Step 3) -> click **+ Generate HVR.exe Pairing Code**, authorize with 2FA, and copy the one-time pairing code.
+2. Right-click the **`HNMO VPS Remote (HVR)`** tray icon near your Windows clock:
+   - Click **`Pairing Token & Origins...`** -> paste the **Pairing Token**, click **`Use Local :3410`** so **Dashboard URL** is `http://localhost:3410` (matching the Allowed Origin), optionally check **`Start HNMO VPS Remote automatically with Windows`**, and click **`Save`**.
+   - Click **`Manage Local SSH Keys...`** -> **Import Key** or **Paste Key** for your Oracle VPS SSH key (stored encrypted inside Windows DPAPI — never uploaded to the server).
+   - Right-click the tray icon -> **`Open Local HNMO Admin Panel (Auto-Detect)`** anytime to jump straight into a running HNMO Admin Panel, or **`Open Dashboard`** to open HVR.
 
 ---
 
-## Part B: Deploy on Your Linux Oracle VPS Over Tailscale (`*.ts.net`)
+## Part B: Deploy 24/7 on Your Linux Oracle VPS Over Tailscale (`*.ts.net`)
 
-Per the `17 Dec 2026` decision, **only ONE `dktx` Control Plane runs on your existing Linux Oracle VPS** — no 3rd VPS is needed, and the **Windows VPS needs zero `dktx` files downloaded** (managed remotely via OCI API + Tailscale RDP/SSH/HNMO). Full reference configs live in [`docs/DEPLOY_TAILSCALE.md`](./DEPLOY_TAILSCALE.md).
+Per the `17 Dec 2026` design, **only ONE HVR Control Plane runs on your existing Linux Oracle VPS** — no 3rd VPS is required, and your **Windows VPS needs zero HVR downloads** (managed remotely via OCI API + Tailscale RDP/SSH/HNMO). Full reference configs live in [`docs/DEPLOY_TAILSCALE.md`](./DEPLOY_TAILSCALE.md).
 
 ### 1. One-Click Remote Deploy From Your Windows PC (Easiest)
 
-Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your `dktx` folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It bundles the app, uploads it to `/opt/dktx`, automatically installs **Node.js 24 LTS** + **Caddy**, configures `/var/lib/dktx` (`0700`) + `/etc/dktx/dktx.env` (`0600`), detects your `*.ts.net` domain, enables `systemd`, and prints your ready `https://*.ts.net` URL.
+Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then double-click **`Deploy-To-Linux-Vps.cmd`** inside your project folder (uses your local PC OpenSSH over Tailscale, never uploading SSH keys to any server). It bundles the app, uploads it to `/opt/dktx`, installs **Node.js 24 LTS** + **Caddy**, configures `/var/lib/dktx` (`0700`) + `/etc/dktx/dktx.env` (`0600`), detects your `*.ts.net` domain, enables `systemd`, and prints your ready `https://*.ts.net` URL.
 
-*Or run directly on the Linux VPS inside the `dktx` folder:* `sudo bash scripts/install-linux-vps.sh`
+*Or run directly on the Linux VPS inside the project folder:* `sudo bash scripts/install-linux-vps.sh`
 
-*(Windows Server VPS alternative: run `.\scripts\install-windows-vps.ps1` as Administrator inside the `dktx` folder.)*
+*(Windows Server VPS alternative if hosting Control Plane on Windows instead of Linux: `.\scripts\install-windows-vps.ps1` as Administrator.)*
 
 ---
 
 <details>
-<summary>Manual Step-by-Step Alternative (for custom setups)</summary>
+<summary>Manual Step-by-Step Alternative (Linux VPS Custom Config)</summary>
 
-1. From inside your `dktx` project directory:
-```bash
-# Install Node.js >= 24.0.0 first, then:
-npm ci
-npm run build
+1. From inside your project directory on Linux:
+   ```bash
+   npm ci
+   npm run build
 
-sudo mkdir -p /var/lib/dktx /etc/dktx
-sudo chmod 700 /var/lib/dktx /etc/dktx
-```
+   sudo mkdir -p /var/lib/dktx /etc/dktx
+   sudo chmod 700 /var/lib/dktx /etc/dktx
+   ```
 
-### 2. Create Protected Environment Config (`/etc/dktx/dktx.env`)
+2. Check your Linux VPS Tailscale MagicDNS hostname (`tailscale status`), then create `/etc/dktx/dktx.env` (`chmod 600`):
+   ```dotenv
+   HOST=127.0.0.1
+   PORT=3001
+   NODE_ENV=production
+   DKTX_DATA_DIR=/var/lib/dktx
+   DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key
+   DKTX_RP_ID=<linux-vps>.<your-tailnet>.ts.net
+   DKTX_RP_ORIGIN=https://<linux-vps>.<your-tailnet>.ts.net
+   DKTX_COOKIE_SECURE=true
+   # Optional Web Push (generate with: npx web-push generate-vapid-keys):
+   # DKTX_VAPID_PUBLIC_KEY=...
+   # DKTX_VAPID_PRIVATE_KEY=...
+   # DKTX_VAPID_SUBJECT=mailto:you@example.com
+   ```
 
-Check your Linux VPS Tailscale MagicDNS hostname with `tailscale status` (e.g., `linux-vps.your-tailnet.ts.net`), then create `/etc/dktx/dktx.env` (`chmod 600`):
+3. Run `node /opt/dktx/apps/server/dist/src/index.js` under `systemd` and configure Caddy (`bind <tailscale-ip>`) so HTTPS `443` listens **strictly on Tailscale** (`100.64.0.0/10`) and proxies to `127.0.0.1:3001` (exact examples in [`docs/DEPLOY_TAILSCALE.md`](./DEPLOY_TAILSCALE.md#step-5-configure-private-https-reverse-proxy-caddy-or-nginx)).
+4. Confirm in `ufw` and OCI VCN Security Lists that public SSH (`22`), RDP (`3389`), and `3001` are **never** open to `0.0.0.0/0` (verify Tailscale SSH + OCI Serial Console fallback **before** removing public `22`).
 
-```dotenv
-HOST=127.0.0.1
-PORT=3001
-NODE_ENV=production
-DKTX_DATA_DIR=/var/lib/dktx
-DKTX_MASTER_KEY_PATH=/var/lib/dktx/master.key
-DKTX_RP_ID=<linux-vps>.<your-tailnet>.ts.net
-DKTX_RP_ORIGIN=https://<linux-vps>.<your-tailnet>.ts.net
-DKTX_COOKIE_SECURE=true
-# Optional Web Push (generate with: npx web-push generate-vapid-keys):
-# DKTX_VAPID_PUBLIC_KEY=...
-# DKTX_VAPID_PRIVATE_KEY=...
-# DKTX_VAPID_SUBJECT=mailto:you@example.com
-```
+</details>
 
-### 3. Run Under `systemd` + Private HTTPS Proxy (Caddy on Tailscale IP)
+### 2. Connect Your Real Oracle Accounts, Google Sign-In & HNMO Safely
 
-1. Run `node /opt/dktx/apps/server/dist/src/index.js` as a `systemd` service loading `EnvironmentFile=/etc/dktx/dktx.env`.
-2. Check your VPS's Tailscale IPv4 (`tailscale ip -4`, inside `100.64.0.0/10`).
-3. Configure Caddy (`bind <tailscale-ip>`) so port `443` for `https://<linux-vps>.<your-tailnet>.ts.net` listens **strictly on Tailscale** (never interfering with public `0.0.0.0:443` if you run game web services separately) and proxies `/api/*` + `/ws*` + frontend requests cleanly to `127.0.0.1:3001` (exact Caddyfile & Nginx examples are in [`docs/DEPLOY_TAILSCALE.md`](./DEPLOY_TAILSCALE.md#step-5-configure-private-https-reverse-proxy-caddy-or-nginx)).
-4. Confirm in `ufw` and OCI VCN Security Lists that public SSH (`22`), RDP (`3389`), and `dktx` (`3001`) are **never** open to `0.0.0.0/0` (verify working Tailscale + OCI Serial Console fallback **before** removing public `22`).
-
-### 4. First Login, Google Sign-In, Windows Helper & Oracle Accounts
-
-1. Open **`https://<linux-vps>.<your-tailnet>.ts.net`** from your PC or phone (while connected to Tailscale).
-2. Bootstrap your `Administrator` account + enroll **TOTP** and a **Passkey**.
+1. Open **`https://<linux-vps>.<your-tailnet>.ts.net`** from your Windows PC or phone (while Tailscale is running).
+2. Complete Step 1 (**TOTP + Passkey**) and update `HVR.exe` -> **Pairing Token & Origins...** on your Windows PC so **Dashboard URL** is `https://<linux-vps>.<your-tailnet>.ts.net` (with **Allow HTTPS Tailscale MagicDNS origins** checked).
 3. *(Optional)* In Google Cloud Console -> OAuth 2.0 Web Client, authorize:
    ```text
    https://<linux-vps>.<your-tailnet>.ts.net/api/auth/google/callback
    ```
-   Then enable **Google Sign-In** in `dktx` **Audit & Security** via `SafeSecretInput` and bind your `Google Email` onto your allowlisted `Administrator` user.
-4. On your Windows PC, open **`Pairing Token & Origins...`** in `dktx Helper`: add `https://<linux-vps>.<your-tailnet>.ts.net` to Allowed Origins and Dashboard URL.
-5. In OCI Console for each Oracle account, create a dedicated `dktx-service` IAM user + RSA signing key + **Phase 1 Read-Only Policy** (or copy both directly from the built-in **Setup & Guide** tab inside `dktx`), and add both accounts starting in **`Privilege Mode = read_only`** first. Upgrade to **`operator`** only after verifying inventory, Always Free quotas, and Oracle Cloud Agent metrics look right.
-
-</details>
+   Copy Client ID + Client Secret into HVR **Audit & Security** via `SafeSecretInput`, then bind your Google Email to your `Administrator` user.
+4. In OCI Console for each Oracle tenancy, follow the walkthrough in **Setup & Guide -> Step 2** to create an `hvr-service` IAM user + Read-Only Policy + RSA API signing key, add each account in **Oracle Accounts** starting with **`Privilege Mode = read_only`**, sync inventory/quotas/costs, and use **Setup & Guide -> Auto-Discovery** to auto-link Tailscale IPs and connect HNMO AdminPanel & Bridge!

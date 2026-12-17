@@ -73,7 +73,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
   const rpName =
     overrides.rpName ??
     readOptionalEnv(process.env.DKTX_RP_NAME) ??
-    'dktx Control Plane';
+    'HNMO VPS Remote (HVR)';
 
   const envRpOrigin = readOptionalEnv(process.env.DKTX_RP_ORIGIN);
   const rpOrigin = overrides.rpOrigin ?? envRpOrigin ?? `http://${rpId}:${port}`;

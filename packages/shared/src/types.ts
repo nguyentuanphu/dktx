@@ -272,6 +272,47 @@ export interface SetupChecklistStatus {
   };
 }
 
+export interface DiscoveredTailscalePeer {
+  hostName: string;
+  dnsName: string | null;
+  tailscaleIp: string | null;
+  os: VpsOsType | 'macos' | 'other';
+  online: boolean;
+}
+
+export interface DiscoveredHnmoEndpoint {
+  kind: 'admin_panel' | 'bridge';
+  host: string;
+  port: number;
+  url: string;
+  source: 'localhost' | 'tailscale_peer';
+  peerName: string;
+  reachable: boolean;
+  requiresTunnel: boolean;
+  statusCode: number | null;
+  note: string;
+}
+
+export interface SuggestedInstanceMatch {
+  instanceId: string;
+  displayName: string;
+  peerHostName: string;
+  tailscaleIp: string;
+  tailscaleHostname: string | null;
+}
+
+export interface AutoDiscoveryReport {
+  scannedAt: string;
+  tailscaleAvailable: boolean;
+  self: {
+    dnsName: string | null;
+    tailscaleIp: string | null;
+  };
+  peers: DiscoveredTailscalePeer[];
+  hnmoEndpoints: DiscoveredHnmoEndpoint[];
+  suggestedInstanceMatches: SuggestedInstanceMatch[];
+}
+
 export interface SessionInfo {
   id: string;
   createdAt: string;

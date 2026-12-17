@@ -7,9 +7,29 @@ namespace Dktx.Helper.Tray;
 [SupportedOSPlatform("windows")]
 internal static class TrayDialogs
 {
+    internal static Button MakeActionButton(string text, DialogResult dialogResult = DialogResult.None)
+    {
+        return new Button
+        {
+            Text = text,
+            DialogResult = dialogResult,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(92, 34),
+            Padding = new Padding(12, 5, 12, 5),
+            Margin = new Padding(6, 0, 0, 0),
+        };
+    }
+
     public static bool ShowConsentPrompt(HelperConsentRequest request)
     {
-        var actionLabel = request.Kind == HelperConsentKind.Rdp ? "Remote Desktop (mstsc.exe)" : "SSH Terminal Session";
+        var actionLabel = request.Kind switch
+        {
+            HelperConsentKind.Rdp => "Remote Desktop (mstsc.exe)",
+            HelperConsentKind.AdminTunnel => "SSH Tunnel to Remote HNMO Admin Panel",
+            _ => "SSH Terminal Session",
+        };
+
         var message = new StringBuilder()
             .AppendLine($"Allow {actionLabel}?")
             .AppendLine()
@@ -18,12 +38,12 @@ internal static class TrayDialogs
             .AppendLine($"Username: {request.Username}")
             .AppendLine($"Request Origin: {request.Origin}")
             .AppendLine()
-            .Append("Only approve connections you initiated from your dktx dashboard.")
+            .Append("Only approve connections you initiated from HNMO VPS Remote (HVR).")
             .ToString();
 
         var result = MessageBox.Show(
             message,
-            "dktx Helper — Connection Consent",
+            "HNMO VPS Remote (HVR) — Connection Consent",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2);
@@ -45,7 +65,7 @@ internal static class TrayDialogs
 
         var result = MessageBox.Show(
             message,
-            "dktx Helper — Verify SSH Host Key",
+            "HNMO VPS Remote (HVR) — Verify SSH Host Key",
             MessageBoxButtons.YesNo,
             previouslyPinnedFingerprint is not null ? MessageBoxIcon.Warning : MessageBoxIcon.Information,
             MessageBoxDefaultButton.Button2);
@@ -57,51 +77,63 @@ internal static class TrayDialogs
         using var form = new Form
         {
             Text = title,
-            Width = 420,
-            Height = 180,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(460, 175),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             StartPosition = FormStartPosition.CenterScreen,
             TopMost = true,
+            Padding = new Padding(14),
         };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3,
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var label = new Label
         {
             Text = promptText,
-            Left = 14,
-            Top = 14,
-            Width = 376,
-            Height = 36,
+            AutoSize = true,
+            MaximumSize = new Size(440, 0),
+            Margin = new Padding(0, 0, 0, 8),
         };
 
         var textBox = new TextBox
         {
-            Left = 14,
-            Top = 54,
-            Width = 376,
+            Dock = DockStyle.Fill,
+            MinimumSize = new Size(420, 0),
             UseSystemPasswordChar = true,
+            Margin = new Padding(0, 0, 0, 12),
         };
 
-        var okButton = new Button
+        var buttons = new FlowLayoutPanel
         {
-            Text = "OK",
-            Left = 228,
-            Top = 94,
-            Width = 76,
-            DialogResult = DialogResult.OK,
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
         };
+        var cancelButton = MakeActionButton("Cancel", DialogResult.Cancel);
+        var okButton = MakeActionButton("OK", DialogResult.OK);
+        buttons.Controls.AddRange([cancelButton, okButton]);
 
-        var cancelButton = new Button
-        {
-            Text = "Cancel",
-            Left = 314,
-            Top = 94,
-            Width = 76,
-            DialogResult = DialogResult.Cancel,
-        };
+        layout.Controls.Add(label, 0, 0);
+        layout.Controls.Add(textBox, 0, 1);
+        layout.Controls.Add(buttons, 0, 2);
 
-        form.Controls.AddRange([label, textBox, okButton, cancelButton]);
+        form.Controls.Add(layout);
         form.AcceptButton = okButton;
         form.CancelButton = cancelButton;
 
@@ -118,18 +150,30 @@ internal sealed class ManageKeysForm : Form
     public ManageKeysForm(LocalKeyVault vault)
     {
         _vault = vault;
-        Text = "dktx Helper — Local SSH Keys";
-        Width = 720;
-        Height = 420;
-        MinimumSize = new Size(600, 320);
+        Text = "HNMO VPS Remote (HVR) — Local SSH Keys";
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(760, 440);
+        MinimumSize = new Size(640, 360);
         StartPosition = FormStartPosition.CenterScreen;
+        Padding = new Padding(12);
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var infoLabel = new Label
         {
-            Text = "SSH private keys are encrypted at rest with Windows DPAPI (CurrentUser) and are never exported.",
-            Dock = DockStyle.Top,
-            Height = 28,
-            Padding = new Padding(10, 8, 10, 0),
+            Text = "SSH private keys are encrypted at rest with Windows DPAPI (CurrentUser) and never leave your PC.",
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 10),
         };
 
         _listView = new ListView
@@ -139,31 +183,38 @@ internal sealed class ManageKeysForm : Form
             FullRowSelect = true,
             MultiSelect = false,
             GridLines = true,
+            Margin = new Padding(0, 0, 0, 10),
         };
         _listView.Columns.Add("Label", 160);
         _listView.Columns.Add("Algorithm", 110);
-        _listView.Columns.Add("SHA-256 Fingerprint", 250);
-        _listView.Columns.Add("Created (UTC)", 160);
+        _listView.Columns.Add("SHA-256 Fingerprint", 270);
+        _listView.Columns.Add("Created (UTC)", 170);
 
         var buttonPanel = new FlowLayoutPanel
         {
-            Dock = DockStyle.Bottom,
-            Height = 48,
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(10, 8, 10, 8),
+            WrapContents = true,
+            Padding = new Padding(0, 4, 0, 0),
         };
 
-        var closeBtn = new Button { Text = "Close", Width = 90, DialogResult = DialogResult.OK };
-        var deleteBtn = new Button { Text = "Delete Selected", Width = 120 };
-        var importFileBtn = new Button { Text = "Import Key File...", Width = 130 };
-        var pasteKeyBtn = new Button { Text = "Paste Key...", Width = 110 };
+        var closeBtn = TrayDialogs.MakeActionButton("Close", DialogResult.OK);
+        var deleteBtn = TrayDialogs.MakeActionButton("Delete Selected");
+        var pasteKeyBtn = TrayDialogs.MakeActionButton("Paste Key...");
+        var importFileBtn = TrayDialogs.MakeActionButton("Import Key File...");
 
         deleteBtn.Click += (_, _) => DeleteSelectedKey();
         importFileBtn.Click += (_, _) => ImportFromFile();
         pasteKeyBtn.Click += (_, _) => ImportFromPaste();
 
         buttonPanel.Controls.AddRange([closeBtn, deleteBtn, pasteKeyBtn, importFileBtn]);
-        Controls.AddRange([_listView, buttonPanel, infoLabel]);
+        root.Controls.Add(infoLabel, 0, 0);
+        root.Controls.Add(_listView, 0, 1);
+        root.Controls.Add(buttonPanel, 0, 2);
+
+        Controls.Add(root);
         AcceptButton = closeBtn;
 
         RefreshList();
@@ -210,33 +261,63 @@ internal sealed class ManageKeysForm : Form
     {
         using var pasteForm = new Form
         {
-            Text = "Paste SSH Private Key",
-            Width = 540,
-            Height = 380,
+            Text = "HNMO VPS Remote (HVR) — Paste SSH Private Key",
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(580, 420),
+            MinimumSize = new Size(500, 340),
             StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false,
-            MinimizeBox = false,
+            Padding = new Padding(14),
         };
 
-        var labelPrompt = new Label { Text = "Key Label:", Left = 12, Top = 12, Width = 80 };
-        var labelBox = new TextBox { Left = 98, Top = 9, Width = 414 };
-        var passPrompt = new Label { Text = "Passphrase (optional):", Left = 12, Top = 44, Width = 140 };
-        var passBox = new TextBox { Left = 158, Top = 41, Width = 354, UseSystemPasswordChar = true };
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 4,
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var labelPrompt = new Label { Text = "Key Label:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 6, 8, 8) };
+        var labelBox = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 8) };
+        var passPrompt = new Label { Text = "Passphrase (optional):", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 6, 8, 8) };
+        var passBox = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true, Margin = new Padding(0, 0, 0, 8) };
         var keyBox = new TextBox
         {
-            Left = 12,
-            Top = 76,
-            Width = 500,
-            Height = 210,
+            Dock = DockStyle.Fill,
             Multiline = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericMonospace, 9f),
+            Font = new Font(FontFamily.GenericMonospace, 9.5f),
+            Margin = new Padding(0, 4, 0, 10),
         };
-        var okBtn = new Button { Text = "Import", Left = 342, Top = 298, Width = 80, DialogResult = DialogResult.OK };
-        var cancelBtn = new Button { Text = "Cancel", Left = 432, Top = 298, Width = 80, DialogResult = DialogResult.Cancel };
 
-        pasteForm.Controls.AddRange([labelPrompt, labelBox, passPrompt, passBox, keyBox, okBtn, cancelBtn]);
+        var btnBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+        };
+        var cancelBtn = TrayDialogs.MakeActionButton("Cancel", DialogResult.Cancel);
+        var okBtn = TrayDialogs.MakeActionButton("Import", DialogResult.OK);
+        btnBar.Controls.AddRange([cancelBtn, okBtn]);
+
+        root.Controls.Add(labelPrompt, 0, 0);
+        root.Controls.Add(labelBox, 1, 0);
+        root.Controls.Add(passPrompt, 0, 1);
+        root.Controls.Add(passBox, 1, 1);
+        root.SetColumnSpan(keyBox, 2);
+        root.Controls.Add(keyBox, 0, 2);
+        root.SetColumnSpan(btnBar, 2);
+        root.Controls.Add(btnBar, 0, 3);
+
+        pasteForm.Controls.Add(root);
         pasteForm.AcceptButton = okBtn;
         pasteForm.CancelButton = cancelBtn;
 
@@ -296,18 +377,36 @@ internal sealed class ManageKeysForm : Form
         using var form = new Form
         {
             Text = title,
-            Width = 400,
-            Height = 165,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(440, 165),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             StartPosition = FormStartPosition.CenterParent,
+            Padding = new Padding(14),
         };
-        var lbl = new Label { Text = promptText, Left = 12, Top = 12, Width = 360 };
-        var box = new TextBox { Left = 12, Top = 40, Width = 360, Text = initialValue };
-        var ok = new Button { Text = "OK", Left = 206, Top = 78, Width = 78, DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", Left = 294, Top = 78, Width = 78, DialogResult = DialogResult.Cancel };
-        form.Controls.AddRange([lbl, box, ok, cancel]);
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 1,
+            RowCount = 3,
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var lbl = new Label { Text = promptText, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+        var box = new TextBox { Dock = DockStyle.Fill, MinimumSize = new Size(400, 0), Text = initialValue, Margin = new Padding(0, 0, 0, 12) };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
+        var cancel = TrayDialogs.MakeActionButton("Cancel", DialogResult.Cancel);
+        var ok = TrayDialogs.MakeActionButton("OK", DialogResult.OK);
+        bar.Controls.AddRange([cancel, ok]);
+
+        layout.Controls.Add(lbl, 0, 0);
+        layout.Controls.Add(box, 0, 1);
+        layout.Controls.Add(bar, 0, 2);
+        form.Controls.Add(layout);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
         return form.ShowDialog(this) == DialogResult.OK ? box.Text : null;
@@ -320,44 +419,86 @@ internal sealed class PairingSettingsForm : Form
     private readonly HelperConfigStore _config;
     private readonly TextBox _tokenBox;
     private readonly TextBox _dashboardBox;
+    private readonly TextBox _workspaceBox;
     private readonly TextBox _originsBox;
     private readonly CheckBox _tailscaleOriginsCheck;
+    private readonly CheckBox _startWithWindowsCheck;
     private bool _tokenVisible;
 
     public PairingSettingsForm(HelperConfigStore config, int listeningPort)
     {
         _config = config;
-        Text = "dktx Helper — Pairing Token & Origins";
-        Width = 560;
-        Height = 430;
+        Text = "HNMO VPS Remote (HVR) — Connection & Pairing Settings";
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        MinimumSize = new Size(640, 520);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
+        Padding = new Padding(16);
+
+        var (dashboardUrl, origins, allowTsOrigins, savedWorkspace) = _config.GetSettingsSnapshot();
+        var detectedWorkspace = LocalServerManager.DiscoverWorkspaceRoot(savedWorkspace);
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         var endpointLabel = new Label
         {
-            Text = $"Local Loopback Bridge: http://127.0.0.1:{listeningPort}",
-            Left = 14,
-            Top = 14,
-            Width = 516,
+            Text = $"Local Helper Bridge: http://127.0.0.1:{listeningPort}",
+            AutoSize = true,
             Font = new Font(Font, FontStyle.Bold),
+            Margin = new Padding(0, 0, 0, 10),
         };
 
-        var tokenLbl = new Label { Text = "Pairing Token (DPAPI-protected at rest):", Left = 14, Top = 48, Width = 516 };
+        var tokenLbl = new Label
+        {
+            Text = "Pairing Token (DPAPI-protected at rest):",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+
+        var tokenRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 2,
+            Margin = new Padding(0, 0, 0, 12),
+        };
+        tokenRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        tokenRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
         _tokenBox = new TextBox
         {
-            Left = 14,
-            Top = 72,
-            Width = 300,
+            Dock = DockStyle.Fill,
             ReadOnly = true,
             UseSystemPasswordChar = true,
             Text = _config.GetPairingToken(),
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = new Padding(0, 4, 8, 4),
         };
 
-        var toggleBtn = new Button { Text = "Show", Left = 322, Top = 70, Width = 62 };
-        var copyBtn = new Button { Text = "Copy", Left = 390, Top = 70, Width = 64 };
-        var rotateBtn = new Button { Text = "Rotate", Left = 460, Top = 70, Width = 70 };
+        var tokenBtns = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        var toggleBtn = TrayDialogs.MakeActionButton("Show");
+        var copyBtn = TrayDialogs.MakeActionButton("Copy");
+        var rotateBtn = TrayDialogs.MakeActionButton("Rotate");
+        toggleBtn.Margin = new Padding(0, 0, 6, 0);
+        copyBtn.Margin = new Padding(0, 0, 6, 0);
+        rotateBtn.Margin = new Padding(0);
 
         toggleBtn.Click += (_, _) =>
         {
@@ -373,48 +514,134 @@ internal sealed class PairingSettingsForm : Form
                 _tokenBox.Text = _config.RotatePairingToken();
             }
         };
+        tokenBtns.Controls.AddRange([toggleBtn, copyBtn, rotateBtn]);
+        tokenRow.Controls.Add(_tokenBox, 0, 0);
+        tokenRow.Controls.Add(tokenBtns, 1, 0);
 
-        var (dashboardUrl, origins, allowTsOrigins) = _config.GetSettingsSnapshot();
+        var dashLbl = new Label
+        {
+            Text = "Dashboard URL (Local PC default: http://localhost:3410, or your https://*.ts.net VPS):",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
 
-        var dashLbl = new Label { Text = "Dashboard URL (for Open Dashboard):", Left = 14, Top = 114, Width = 516 };
-        _dashboardBox = new TextBox { Left = 14, Top = 138, Width = 516, Text = dashboardUrl };
+        var dashRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 2,
+            Margin = new Padding(0, 0, 0, 12),
+        };
+        dashRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        dashRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        _dashboardBox = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Text = dashboardUrl,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = new Padding(0, 4, 8, 4),
+        };
+        var resetLocalBtn = TrayDialogs.MakeActionButton("Use Local :3410");
+        resetLocalBtn.Click += (_, _) => _dashboardBox.Text = HelperConfigStore.DefaultDashboardUrl;
+        dashRow.Controls.Add(_dashboardBox, 0, 0);
+        dashRow.Controls.Add(resetLocalBtn, 1, 0);
+
+        var workspaceLbl = new Label
+        {
+            Text = "Local Workspace Folder (optional — auto-launches Control Plane silently without CMD window):",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+
+        var workspaceRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 2,
+            Margin = new Padding(0, 0, 0, 12),
+        };
+        workspaceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        workspaceRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        _workspaceBox = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Text = savedWorkspace ?? detectedWorkspace ?? string.Empty,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = new Padding(0, 4, 8, 4),
+        };
+        var browseWsBtn = TrayDialogs.MakeActionButton("Browse...");
+        browseWsBtn.Click += (_, _) =>
+        {
+            using var dlg = new FolderBrowserDialog
+            {
+                Description = "Select folder containing apps/server",
+                InitialDirectory = Directory.Exists(_workspaceBox.Text) ? _workspaceBox.Text : AppContext.BaseDirectory,
+            };
+            if (dlg.ShowDialog(this) == DialogResult.OK)
+            {
+                _workspaceBox.Text = dlg.SelectedPath;
+            }
+        };
+        workspaceRow.Controls.Add(_workspaceBox, 0, 0);
+        workspaceRow.Controls.Add(browseWsBtn, 1, 0);
 
         var originsLbl = new Label
         {
-            Text = "Allowed Browser Origins (one per line, plus localhost/127.0.0.1 loopback):",
-            Left = 14,
-            Top = 176,
-            Width = 516,
+            Text = "Allowed Browser Origins (one per line):",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 4),
         };
         _originsBox = new TextBox
         {
-            Left = 14,
-            Top = 200,
-            Width = 516,
-            Height = 100,
+            Dock = DockStyle.Fill,
+            MinimumSize = new Size(560, 88),
             Multiline = true,
             ScrollBars = ScrollBars.Vertical,
             Text = string.Join("\r\n", origins),
+            Margin = new Padding(0, 0, 0, 10),
         };
 
         _tailscaleOriginsCheck = new CheckBox
         {
             Text = "Allow HTTPS Tailscale MagicDNS origins (https://*.ts.net)",
-            Left = 14,
-            Top = 310,
-            Width = 516,
+            AutoSize = true,
             Checked = allowTsOrigins,
+            Margin = new Padding(0, 2, 0, 6),
         };
 
-        var saveBtn = new Button { Text = "Save", Left = 362, Top = 346, Width = 80 };
-        var closeBtn = new Button { Text = "Close", Left = 450, Top = 346, Width = 80, DialogResult = DialogResult.Cancel };
+        _startWithWindowsCheck = new CheckBox
+        {
+            Text = "Launch HNMO VPS Remote (HVR) automatically when Windows starts",
+            AutoSize = true,
+            Checked = HelperConfigStore.IsStartWithWindowsEnabled(),
+            Margin = new Padding(0, 0, 0, 12),
+        };
+
+        var bottomBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        var closeBtn = TrayDialogs.MakeActionButton("Close", DialogResult.Cancel);
+        var saveBtn = TrayDialogs.MakeActionButton("Save Settings");
 
         saveBtn.Click += (_, _) =>
         {
             try
             {
                 var lines = _originsBox.Text.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
-                _config.UpdateOriginAndDashboardSettings(_dashboardBox.Text, lines, _tailscaleOriginsCheck.Checked);
+                _config.UpdateOriginAndDashboardSettings(
+                    _dashboardBox.Text,
+                    lines,
+                    _tailscaleOriginsCheck.Checked,
+                    _workspaceBox.Text);
+                HelperConfigStore.SetStartWithWindowsEnabled(_startWithWindowsCheck.Checked);
                 DialogResult = DialogResult.OK;
                 Close();
             }
@@ -424,11 +651,23 @@ internal sealed class PairingSettingsForm : Form
             }
         };
 
-        Controls.AddRange([
-            endpointLabel, tokenLbl, _tokenBox, toggleBtn, copyBtn, rotateBtn,
-            dashLbl, _dashboardBox, originsLbl, _originsBox, _tailscaleOriginsCheck,
-            saveBtn, closeBtn,
-        ]);
+        bottomBar.Controls.AddRange([closeBtn, saveBtn]);
+
+        root.Controls.Add(endpointLabel);
+        root.Controls.Add(tokenLbl);
+        root.Controls.Add(tokenRow);
+        root.Controls.Add(dashLbl);
+        root.Controls.Add(dashRow);
+        root.Controls.Add(workspaceLbl);
+        root.Controls.Add(workspaceRow);
+        root.Controls.Add(originsLbl);
+        root.Controls.Add(_originsBox);
+        root.Controls.Add(_tailscaleOriginsCheck);
+        root.Controls.Add(_startWithWindowsCheck);
+        root.Controls.Add(bottomBar);
+
+        Controls.Add(root);
+        AcceptButton = saveBtn;
         CancelButton = closeBtn;
     }
 }

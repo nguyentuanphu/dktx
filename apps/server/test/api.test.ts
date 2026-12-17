@@ -5,9 +5,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import express from 'express';
 import WebSocket from 'ws';
 import type {
   AuditLogEntry,
+  AutoDiscoveryReport,
   DashboardSummary,
   HnmoLinkSummary,
   OracleAccountSummary,
@@ -17,7 +19,11 @@ import type {
   VpsInstance,
 } from '@dktx/shared';
 import { createApp, type DktxAppContext } from '../src/app.js';
+import { createSetupRouter } from '../src/routes/setupRoutes.js';
+import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode } from '../src/security/auth.js';
+import { SlidingRateLimiter } from '../src/security/rateLimit.js';
+import { HnmoBridgeClient } from '../src/services/hnmoBridge.js';
 
 interface HttpResponse<T = unknown> {
   status: number;
@@ -1725,5 +1731,146 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     assert.equal(afterRes.status, 200);
     assert.equal(afterRes.data.readiness.oracleAccountsCount, 2);
     assert.equal(afterRes.data.readiness.sandboxAccountsCount, 2);
+  });
+
+  it('auto-discovers Tailscale peers + HNMO endpoints and applies private-mesh IPs safely', async () => {
+    const unauthDiscover = await apiRequest(baseUrl, '/api/setup/auto-discover', {
+      method: 'POST',
+    });
+    assert.equal(unauthDiscover.status, 401);
+
+    const liveDiscover = await apiRequest<AutoDiscoveryReport>(
+      baseUrl,
+      '/api/setup/auto-discover',
+      { method: 'POST', jar: adminJar },
+    );
+    assert.equal(liveDiscover.status, 200);
+    assert.ok(Array.isArray(liveDiscover.data.peers));
+    assert.ok(Array.isArray(liveDiscover.data.hnmoEndpoints));
+    assert.ok(Array.isArray(liveDiscover.data.suggestedInstanceMatches));
+
+    const seededInstances = ctx.repos.instances.listInstances();
+    const targetInst = seededInstances.find((i) => i.osType === 'windows') ?? seededInstances[0];
+    assert.ok(targetInst);
+
+    const badMatchRes = await apiRequest<{ error: string }>(
+      baseUrl,
+      '/api/setup/apply-discovery',
+      {
+        method: 'POST',
+        jar: adminJar,
+        body: {
+          matches: [{ instanceId: targetInst.id, tailscaleIp: '198.51.100.44' }],
+        },
+      },
+    );
+    assert.equal(badMatchRes.status, 400);
+
+    const applyRes = await apiRequest<{ updatedCount: number; instances: VpsInstance[] }>(
+      baseUrl,
+      '/api/setup/apply-discovery',
+      {
+        method: 'POST',
+        jar: adminJar,
+        body: {
+          matches: [
+            {
+              instanceId: targetInst.id,
+              tailscaleIp: '100.77.88.99',
+              tailscaleHostname: 'win-hnmo.example-tailnet.ts.net',
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(applyRes.status, 200);
+    assert.equal(applyRes.data.updatedCount, 1);
+    assert.equal(applyRes.data.instances[0]?.tailscaleIp, '100.77.88.99');
+
+    // Verify auto-discovery peer matching & loopback-only HNMO AdminPanel tunnel detection with mocked probes.
+    const mockServices: AppServices = {
+      config: ctx.config,
+      repos: ctx.repos,
+      vault: ctx.vault,
+      alertEngine: ctx.alertEngine,
+      syncWorker: ctx.syncWorker,
+      safetyLocks: ctx.safetyLocks,
+      hnmoBridge: new HnmoBridgeClient(),
+      sshTickets: ctx.sshTickets,
+      loginLimiter: new SlidingRateLimiter(),
+      stepUpLimiter: new SlidingRateLimiter(),
+    };
+    const mockApp = express();
+    mockApp.use(express.json());
+    mockApp.use(
+      '/api/setup',
+      createSetupRouter(mockServices, {
+        detectTailscale: async () => ({
+          installed: true,
+          running: true,
+          dnsName: 'controller.example-tailnet.ts.net',
+          tailscaleIp: '100.64.0.1',
+          peers: [
+            {
+              hostName: 'win-hnmo-box',
+              dnsName: 'win-hnmo-box.example-tailnet.ts.net',
+              tailscaleIp: '100.77.88.99',
+              os: 'windows',
+              online: true,
+            },
+          ],
+        }),
+        probeHttp: async (url: string) => {
+          if (url === 'http://127.0.0.1:8095') {
+            return { reachable: true, statusCode: 200 };
+          }
+          if (url === 'http://100.77.88.99:8080/api/control/status') {
+            return { reachable: true, statusCode: 401 };
+          }
+          return { reachable: false, statusCode: null };
+        },
+      }),
+    );
+
+    const mockServer = createServer(mockApp);
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const mockAddr = mockServer.address();
+      assert.ok(mockAddr && typeof mockAddr === 'object');
+      const mockUrl = `http://127.0.0.1:${mockAddr.port}`;
+      const mockDiscover = await apiRequest<AutoDiscoveryReport>(
+        mockUrl,
+        '/api/setup/auto-discover',
+        { method: 'POST', jar: adminJar },
+      );
+      assert.equal(mockDiscover.status, 200);
+      assert.equal(mockDiscover.data.peers.length, 1);
+      assert.ok(
+        mockDiscover.data.hnmoEndpoints.some(
+          (e) => e.source === 'localhost' && e.kind === 'admin_panel' && e.port === 8095,
+        ),
+      );
+      assert.ok(
+        mockDiscover.data.hnmoEndpoints.some(
+          (e) => e.source === 'tailscale_peer' && e.kind === 'bridge' && e.host === '100.77.88.99',
+        ),
+      );
+      assert.ok(
+        mockDiscover.data.hnmoEndpoints.some(
+          (e) =>
+            e.source === 'tailscale_peer' &&
+            e.kind === 'admin_panel' &&
+            e.requiresTunnel === true &&
+            e.host === '100.77.88.99',
+        ),
+      );
+      assert.ok(
+        mockDiscover.data.suggestedInstanceMatches.some(
+          (m) => m.instanceId === targetInst.id && m.tailscaleIp === '100.77.88.99',
+        ),
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });

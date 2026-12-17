@@ -79,3 +79,31 @@ public sealed record HelperSshConnectRequest
     [JsonPropertyName("rows")]
     public int? Rows { get; init; } = 36;
 }
+
+/// <summary>
+/// Request payload to open an SSH local port-forward tunnel from <c>127.0.0.1</c>
+/// to a remote VPS's loopback-bound HNMO AdminPanel (default port 8095).
+/// </summary>
+public sealed record HelperAdminTunnelRequest
+{
+    [JsonPropertyName("instanceId")]
+    public string InstanceId { get; init; } = string.Empty;
+
+    [JsonPropertyName("displayName")]
+    public string DisplayName { get; init; } = string.Empty;
+
+    [JsonPropertyName("host")]
+    public string Host { get; init; } = string.Empty;
+
+    [JsonPropertyName("sshPort")]
+    public int SshPort { get; init; } = 22;
+
+    [JsonPropertyName("username")]
+    public string Username { get; init; } = string.Empty;
+
+    [JsonPropertyName("keyId")]
+    public string? KeyId { get; init; }
+
+    [JsonPropertyName("remoteAdminPort")]
+    public int RemoteAdminPort { get; init; } = 8095;
+}

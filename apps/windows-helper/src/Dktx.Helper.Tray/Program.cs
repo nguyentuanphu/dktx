@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Runtime.Versioning;
+using Dktx.Helper.Core;
 
 namespace Dktx.Helper.Tray;
 
@@ -17,6 +19,10 @@ internal static class Program
             return;
         }
 
+        var trayOnly = args.Any(a =>
+            string.Equals(a, "--tray-only", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
+
         int? portOverride = null;
         foreach (var arg in args)
         {
@@ -32,17 +38,34 @@ internal static class Program
         using var instanceMutex = new Mutex(initiallyOwned: true, mutexName, out var createdNew);
         if (!createdNew)
         {
-            MessageBox.Show(
-                "dktx Windows Helper is already running in the system tray.",
-                "dktx Helper",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+            if (!trayOnly)
+            {
+                var config = new HelperConfigStore(HelperConfigStore.GetDefaultDataDirectory(), new DpapiSecretProtector());
+                var url = config.GetDashboardUrl();
+                var answer = MessageBox.Show(
+                    "HNMO VPS Remote (HVR) is already running in the system tray.\r\n\r\nOpen the Web Console now?",
+                    "HNMO VPS Remote (HVR)",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+                if (answer == DialogResult.Yes && HelperConfigStore.IsSafeWebUrl(url))
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                    }
+                    catch
+                    {
+                        // Ignore browser launch errors if default handler fails.
+                    }
+                }
+            }
+
             return;
         }
 
         try
         {
-            using var context = new TrayApplicationContext(portOverride);
+            using var context = new TrayApplicationContext(portOverride, openBrowserOnReady: !trayOnly);
             Application.Run(context);
         }
         finally

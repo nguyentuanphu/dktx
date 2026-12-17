@@ -65,28 +65,114 @@ public sealed class SshSessionBridge : IAsyncDisposable, IDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        var endpoint = TailscaleGuard.ValidateEndpoint(request.Host, request.Port, allowLoopback);
+        var cols = (uint)Math.Clamp(request.Cols ?? 120, MinCols, MaxCols);
+        var rows = (uint)Math.Clamp(request.Rows ?? 36, MinRows, MaxRows);
+
+        var (client, authMethod, keyFile) = await ConnectClientAsync(
+            request.Host,
+            request.Port,
+            request.Username,
+            request.KeyId,
+            vault,
+            ephemeralPasswordOrPassphrase,
+            hostKeyVerifier,
+            allowLoopback,
+            cancellationToken).ConfigureAwait(false);
+
+        ShellStream? shell = null;
+        try
+        {
+            shell = client.CreateShellStream("xterm-256color", cols, rows, 0, 0, 8192);
+            return new SshSessionBridge(client, shell, authMethod, keyFile);
+        }
+        catch
+        {
+            shell?.Dispose();
+            client.Dispose();
+            authMethod.Dispose();
+            keyFile?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Opens an SSH local loopback tunnel (<c>127.0.0.1:&lt;ephemeralPort&gt;</c> -&gt; remote <c>127.0.0.1:&lt;remoteAdminPort&gt;</c>)
+    /// over Tailscale SSH so HNMO AdminPanel can be accessed securely even when bound strictly to loopback.
+    /// </summary>
+    public static async Task<SshPortForwardTunnel> OpenLocalPortForwardAsync(
+        HelperAdminTunnelRequest request,
+        LocalKeyVault? vault = null,
+        string? ephemeralPasswordOrPassphrase = null,
+        HostKeyVerificationCallback? hostKeyVerifier = null,
+        bool allowLoopback = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.RemoteAdminPort is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "Remote admin port must be between 1 and 65535.");
+        }
+
+        var (client, authMethod, keyFile) = await ConnectClientAsync(
+            request.Host,
+            request.SshPort,
+            request.Username,
+            request.KeyId,
+            vault,
+            ephemeralPasswordOrPassphrase,
+            hostKeyVerifier,
+            allowLoopback,
+            cancellationToken).ConfigureAwait(false);
+
+        ForwardedPortLocal? forwarded = null;
+        try
+        {
+            forwarded = new ForwardedPortLocal("127.0.0.1", 0, "127.0.0.1", (uint)request.RemoteAdminPort);
+            client.AddForwardedPort(forwarded);
+            forwarded.Start();
+            return new SshPortForwardTunnel(client, forwarded, authMethod, keyFile, request.RemoteAdminPort);
+        }
+        catch
+        {
+            try { forwarded?.Stop(); } catch { /* ignore */ }
+            forwarded?.Dispose();
+            client.Dispose();
+            authMethod.Dispose();
+            keyFile?.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task<(SshClient Client, IDisposable AuthMethod, PrivateKeyFile? KeyFile)> ConnectClientAsync(
+        string host,
+        int port,
+        string rawUsername,
+        string? keyId,
+        LocalKeyVault? vault,
+        string? ephemeralPasswordOrPassphrase,
+        HostKeyVerificationCallback? hostKeyVerifier,
+        bool allowLoopback,
+        CancellationToken cancellationToken)
+    {
+        var endpoint = TailscaleGuard.ValidateEndpoint(host, port, allowLoopback);
         if (!endpoint.Valid || endpoint.NormalizedHost is null)
         {
             throw new InvalidOperationException(endpoint.Reason ?? "SSH target host is not on an allowed private mesh.");
         }
 
-        if (string.IsNullOrWhiteSpace(request.Username) || request.Username.Trim().Length > 128)
+        if (string.IsNullOrWhiteSpace(rawUsername) || rawUsername.Trim().Length > 128)
         {
-            throw new ArgumentException("SSH username is required.", nameof(request));
+            throw new ArgumentException("SSH username is required.", nameof(rawUsername));
         }
 
-        var username = request.Username.Trim();
+        var username = rawUsername.Trim();
         foreach (var ch in username)
         {
             if (char.IsControl(ch))
             {
-                throw new ArgumentException("SSH username contains disallowed control characters.", nameof(request));
+                throw new ArgumentException("SSH username contains disallowed control characters.", nameof(rawUsername));
             }
         }
-
-        var cols = (uint)Math.Clamp(request.Cols ?? 120, MinCols, MaxCols);
-        var rows = (uint)Math.Clamp(request.Rows ?? 36, MinRows, MaxRows);
 
         PrivateKeyFile? keyFile = null;
         AuthenticationMethod authMethod;
@@ -94,14 +180,14 @@ public sealed class SshSessionBridge : IAsyncDisposable, IDisposable
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(request.KeyId))
+            if (!string.IsNullOrWhiteSpace(keyId))
             {
                 if (vault is null)
                 {
                     throw new InvalidOperationException("LocalKeyVault is required when authenticating with keyId.");
                 }
 
-                keyFile = vault.UsePrivateKey(request.KeyId, (rawKeyBytes, storedPassphrase) =>
+                keyFile = vault.UsePrivateKey(keyId, (rawKeyBytes, storedPassphrase) =>
                 {
                     using var ms = new MemoryStream(rawKeyBytes, writable: false);
                     var passphrase = !string.IsNullOrEmpty(ephemeralPasswordOrPassphrase)
@@ -169,16 +255,13 @@ public sealed class SshSessionBridge : IAsyncDisposable, IDisposable
                 e.KeyLength));
         };
 
-        ShellStream? shell = null;
         try
         {
             await client.ConnectAsync(cancellationToken).ConfigureAwait(false);
-            shell = client.CreateShellStream("xterm-256color", cols, rows, 0, 0, 8192);
-            return new SshSessionBridge(client, shell, authMethod, keyFile);
+            return (client, authMethod, keyFile);
         }
         catch
         {
-            shell?.Dispose();
             client.Dispose();
             authMethod.Dispose();
             keyFile?.Dispose();
@@ -256,6 +339,62 @@ public sealed class SshSessionBridge : IAsyncDisposable, IDisposable
         try { _authMethod.Dispose(); } catch { /* ignore */ }
         try { _keyFile?.Dispose(); } catch { /* ignore */ }
         _writeLock.Dispose();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Active local loopback SSH tunnel forwarding <c>127.0.0.1:&lt;LocalPort&gt;</c>
+/// to a remote VPS's loopback-bound HNMO AdminPanel.
+/// </summary>
+public sealed class SshPortForwardTunnel : IAsyncDisposable, IDisposable
+{
+    private readonly SshClient _client;
+    private readonly ForwardedPortLocal _forwarded;
+    private readonly IDisposable _authMethod;
+    private readonly PrivateKeyFile? _keyFile;
+    private int _disposed;
+
+    internal SshPortForwardTunnel(
+        SshClient client,
+        ForwardedPortLocal forwarded,
+        IDisposable authMethod,
+        PrivateKeyFile? keyFile,
+        int remoteAdminPort)
+    {
+        _client = client;
+        _forwarded = forwarded;
+        _authMethod = authMethod;
+        _keyFile = keyFile;
+        RemoteAdminPort = remoteAdminPort;
+    }
+
+    public int LocalPort => (int)_forwarded.BoundPort;
+
+    public int RemoteAdminPort { get; }
+
+    public string LocalUrl => $"http://127.0.0.1:{LocalPort}";
+
+    public bool IsConnected => Volatile.Read(ref _disposed) == 0 && _client.IsConnected && _forwarded.IsStarted;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try { _forwarded.Stop(); } catch { /* ignore */ }
+        try { _forwarded.Dispose(); } catch { /* ignore */ }
+        try { if (_client.IsConnected) { _client.Disconnect(); } } catch { /* ignore */ }
+        try { _client.Dispose(); } catch { /* ignore */ }
+        try { _authMethod.Dispose(); } catch { /* ignore */ }
+        try { _keyFile?.Dispose(); } catch { /* ignore */ }
     }
 
     public ValueTask DisposeAsync()

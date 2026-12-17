@@ -4,18 +4,30 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Dktx.Helper.Core;
+using Microsoft.Win32;
 
 namespace Dktx.Helper.Tray;
 
 /// <summary>
-/// Persists helper configuration, allowed browser origins, pinned SSH host keys,
-/// and the DPAPI-protected pairing token in the current user's local app data folder.
+/// Persists HNMO VPS Remote (HVR) configuration, allowed browser origins, pinned SSH host keys,
+/// workspace path, and the DPAPI-protected pairing token in the current user's local app data folder.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class HelperConfigStore
 {
     public const int DefaultPort = 47390;
-    public const string DefaultDashboardUrl = "http://127.0.0.1:5173";
+    public const int DefaultLocalControlPlanePort = 3410;
+    public const string DefaultDashboardUrl = "http://localhost:3410";
+    private const string StartupRunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string StartupValueName = "HNMO_VPS_Remote_HVR";
+
+    private static readonly string[] DefaultAllowedOrigins =
+    [
+        "http://localhost:3410",
+        "http://127.0.0.1:3410",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ];
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -39,6 +51,7 @@ public sealed class HelperConfigStore
         }
 
         DataDirectory = Path.GetFullPath(dataDirectory);
+        MigrateLegacyDataDirectoryIfNeeded(DataDirectory);
         Directory.CreateDirectory(DataDirectory);
         _settingsPath = Path.Combine(DataDirectory, "settings.json");
         _knownHostsPath = Path.Combine(DataDirectory, "known-hosts.json");
@@ -56,7 +69,40 @@ public sealed class HelperConfigStore
     public static string GetDefaultDataDirectory()
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "dktx-helper");
+        return Path.Combine(localAppData, "HVR-Remote");
+    }
+
+    private static void MigrateLegacyDataDirectoryIfNeeded(string targetDir)
+    {
+        if (Directory.Exists(targetDir))
+        {
+            return;
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var legacyDir = Path.Combine(localAppData, "dktx-helper");
+        if (!Directory.Exists(legacyDir))
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(targetDir);
+            foreach (var fileName in new[] { "settings.json", "known-hosts.json", "keys.vault.json" })
+            {
+                var src = Path.Combine(legacyDir, fileName);
+                var dst = Path.Combine(targetDir, fileName);
+                if (File.Exists(src) && !File.Exists(dst))
+                {
+                    File.Copy(src, dst);
+                }
+            }
+        }
+        catch
+        {
+            // Non-fatal fallback: fresh defaults will be initialized.
+        }
     }
 
     public int GetEffectivePort(int? cliPortOverride = null)
@@ -86,6 +132,23 @@ public sealed class HelperConfigStore
         }
     }
 
+    public string? GetWorkspacePath()
+    {
+        lock (_sync)
+        {
+            return _settings.WorkspacePath;
+        }
+    }
+
+    public void SetWorkspacePath(string? workspacePath)
+    {
+        lock (_sync)
+        {
+            _settings = _settings with { WorkspacePath = string.IsNullOrWhiteSpace(workspacePath) ? null : workspacePath.Trim() };
+            SaveSettingsLocked();
+        }
+    }
+
     public OriginPolicyOptions GetOriginPolicy()
     {
         lock (_sync)
@@ -100,19 +163,20 @@ public sealed class HelperConfigStore
         }
     }
 
-    public (string DashboardUrl, IReadOnlyList<string> AllowedOrigins, bool AllowTailscaleHttpsOrigins) GetSettingsSnapshot()
+    public (string DashboardUrl, IReadOnlyList<string> AllowedOrigins, bool AllowTailscaleHttpsOrigins, string? WorkspacePath) GetSettingsSnapshot()
     {
         lock (_sync)
         {
             var url = IsSafeWebUrl(_settings.DashboardUrl) ? _settings.DashboardUrl! : DefaultDashboardUrl;
-            return (url, _settings.AllowedOrigins.ToList().AsReadOnly(), _settings.AllowTailscaleHttpsOrigins);
+            return (url, _settings.AllowedOrigins.ToList().AsReadOnly(), _settings.AllowTailscaleHttpsOrigins, _settings.WorkspacePath);
         }
     }
 
     public void UpdateOriginAndDashboardSettings(
         string dashboardUrl,
         IEnumerable<string> allowedOrigins,
-        bool allowTailscaleHttpsOrigins)
+        bool allowTailscaleHttpsOrigins,
+        string? workspacePath = null)
     {
         if (!IsSafeWebUrl(dashboardUrl))
         {
@@ -145,8 +209,52 @@ public sealed class HelperConfigStore
                 DashboardUrl = dashboardUrl.Trim(),
                 AllowedOrigins = normalizedOrigins,
                 AllowTailscaleHttpsOrigins = allowTailscaleHttpsOrigins,
+                WorkspacePath = workspacePath is null ? _settings.WorkspacePath : (string.IsNullOrWhiteSpace(workspacePath) ? null : workspacePath.Trim()),
             };
             SaveSettingsLocked();
+        }
+    }
+
+    public static bool IsStartWithWindowsEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(StartupRunRegistryKey, writable: false);
+            return key?.GetValue(StartupValueName) is string raw && !string.IsNullOrWhiteSpace(raw);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void SetStartWithWindowsEnabled(bool enabled)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(StartupRunRegistryKey, writable: true)
+                ?? Registry.CurrentUser.CreateSubKey(StartupRunRegistryKey, writable: true);
+            if (key is null)
+            {
+                return;
+            }
+
+            if (enabled)
+            {
+                var exePath = Environment.ProcessPath;
+                if (!string.IsNullOrWhiteSpace(exePath))
+                {
+                    key.SetValue(StartupValueName, $"\"{exePath}\" --tray-only");
+                }
+            }
+            else
+            {
+                key.DeleteValue(StartupValueName, throwOnMissingValue: false);
+            }
+        }
+        catch
+        {
+            // Ignore registry errors under restricted profiles.
         }
     }
 
@@ -257,9 +365,48 @@ public sealed class HelperConfigStore
             var json = File.ReadAllText(_settingsPath, Encoding.UTF8);
             var parsed = JsonSerializer.Deserialize<StoredSettings>(json, JsonOptions);
             _settings = parsed ?? new StoredSettings();
+
+            var needsSave = false;
+
+            // Upgrade legacy port 5173 defaults automatically so Open Dashboard always hits Control Plane :3410.
+            if (string.Equals(_settings.DashboardUrl?.TrimEnd('/'), "http://127.0.0.1:5173", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(_settings.DashboardUrl?.TrimEnd('/'), "http://localhost:5173", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(_settings.DashboardUrl))
+            {
+                _settings = _settings with { DashboardUrl = DefaultDashboardUrl };
+                needsSave = true;
+            }
+
+            var updatedOrigins = new List<string>(_settings.AllowedOrigins);
+            foreach (var origin in DefaultAllowedOrigins)
+            {
+                if (!updatedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase))
+                {
+                    updatedOrigins.Add(origin);
+                    needsSave = true;
+                }
+            }
+
+            if (!_settings.AllowTailscaleHttpsOrigins)
+            {
+                _settings = _settings with { AllowTailscaleHttpsOrigins = true };
+                needsSave = true;
+            }
+
+            if (updatedOrigins.Count != _settings.AllowedOrigins.Count)
+            {
+                _settings = _settings with { AllowedOrigins = updatedOrigins };
+            }
+
             if (string.IsNullOrWhiteSpace(_settings.ProtectedPairingTokenBase64))
             {
                 RotatePairingTokenLocked();
+                needsSave = false;
+            }
+
+            if (needsSave)
+            {
+                SaveSettingsLocked();
             }
         }
         catch
@@ -329,14 +476,13 @@ public sealed class HelperConfigStore
         public string? DashboardUrl { get; init; } = DefaultDashboardUrl;
 
         [JsonPropertyName("allowedOrigins")]
-        public List<string> AllowedOrigins { get; init; } =
-        [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-        ];
+        public List<string> AllowedOrigins { get; init; } = [.. DefaultAllowedOrigins];
 
         [JsonPropertyName("allowTailscaleHttpsOrigins")]
-        public bool AllowTailscaleHttpsOrigins { get; init; }
+        public bool AllowTailscaleHttpsOrigins { get; init; } = true;
+
+        [JsonPropertyName("workspacePath")]
+        public string? WorkspacePath { get; init; }
 
         [JsonPropertyName("protectedPairingTokenBase64")]
         public string? ProtectedPairingTokenBase64 { get; init; }

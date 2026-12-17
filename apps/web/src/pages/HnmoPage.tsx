@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import {
   canPerform,
   validatePrivateBridgeUrl,
+  type AutoDiscoveryReport,
   type HnmoBackupEntry,
   type HnmoControlStatus,
   type HnmoLinkSummary,
@@ -10,7 +11,13 @@ import {
   type UserProfile,
   type VpsInstance,
 } from '@dktx/shared';
-import { ApiError, api } from '../api/client';
+import {
+  ApiError,
+  api,
+  type AppTab,
+  type HelperBridge,
+  type LocalHnmoDetection,
+} from '../api/client';
 import { SafeSecretInput } from '../components/SafeSecretInput';
 import { StepUpDialog } from '../components/StepUpDialog';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
@@ -18,6 +25,8 @@ import { formatShortTimestamp } from '../utils/dashboardFilters';
 export interface HnmoPageProps {
   user: UserProfile;
   instances: VpsInstance[];
+  helperBridge?: HelperBridge;
+  onNavigate?: (tab: AppTab) => void;
 }
 
 type PendingHnmoDialog =
@@ -132,11 +141,27 @@ function ServicePill({
 /**
  * HNMO Phase 3 Private Game Fleet Console aligned with Bridge `/api/control/*` endpoints.
  */
-export function HnmoPage({ user, instances }: HnmoPageProps) {
+export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPageProps) {
   const [links, setLinks] = useState<HnmoLinkSummary[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [polling, setPolling] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discovery, setDiscovery] = useState<AutoDiscoveryReport | null>(null);
+  const [localHnmo, setLocalHnmo] = useState<LocalHnmoDetection | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [prefilledBridgeUrl, setPrefilledBridgeUrl] = useState<string | null>(() => {
+    try {
+      const value = sessionStorage.getItem('hvr_prefill_bridge_url');
+      if (value) {
+        sessionStorage.removeItem('hvr_prefill_bridge_url');
+        return value;
+      }
+    } catch {
+      // Ignore storage access restrictions.
+    }
+    return null;
+  });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'success' | 'info' | 'warning' | 'error'; text: string } | null>(null);
@@ -221,6 +246,11 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
       setBridgeBaseUrl(selectedLink.bridgeBaseUrl);
       setBridgeEnabled(selectedLink.enabled);
       setHostToken('');
+    } else if (prefilledBridgeUrl) {
+      setBridgeBaseUrl(prefilledBridgeUrl);
+      setBridgeEnabled(true);
+      setHostToken('');
+      setPrefilledBridgeUrl(null);
     } else if (selectedInstance) {
       const candidateHost =
         selectedInstance.tailscaleIp ||
@@ -238,7 +268,7 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
     setRestoreTarget(null);
     setTypedRestoreFileName('');
     setLogLines([]);
-  }, [selectedInstance, selectedLink]);
+  }, [selectedInstance, selectedLink, prefilledBridgeUrl]);
 
   const status: HnmoControlStatus | null = selectedLink?.lastStatus ?? null;
 
@@ -314,6 +344,101 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
       confirmLabel: 'Save HNMO Link',
       requiredTargetName: selectedInstance.displayName,
     });
+  };
+
+  const handleAutoDetect = async () => {
+    setDiscovering(true);
+    setBanner(null);
+    try {
+      const [report, local] = await Promise.all([
+        api.autoDiscover(),
+        helperBridge ? helperBridge.detectLocalHnmo().catch(() => null) : Promise.resolve(null),
+      ]);
+      setDiscovery(report);
+      if (local) {
+        setLocalHnmo(local);
+      }
+
+      const detectedBridge =
+        report.hnmoEndpoints.find((ep) => ep.kind === 'bridge')?.url ??
+        local?.bridgeUrl ??
+        null;
+      if (detectedBridge && !selectedLink) {
+        setBridgeBaseUrl(detectedBridge);
+      }
+
+      const totalFound = report.hnmoEndpoints.length + (local?.found ? 1 : 0);
+      setBanner({
+        kind: totalFound > 0 ? 'success' : 'info',
+        text:
+          totalFound > 0
+            ? `Auto-detected ${report.hnmoEndpoints.length} mesh HNMO endpoint(s)${local?.found ? ' + local HNMO on this PC' : ''}.`
+            : 'No running HNMO Bridge or AdminPanel responded on localhost or Tailscale peers.',
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Auto-detect failed.',
+      });
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleOpenTunnelAdminPanel = async (opts: {
+    host: string;
+    remoteAdminPort?: number;
+    displayName: string;
+    instanceId?: string;
+    sshPort?: number;
+    sshUsername?: string;
+  }) => {
+    if (!helperBridge) {
+      setBanner({
+        kind: 'warning',
+        text: 'Windows Helper (HVR.exe) bridge is unavailable in this view. Open HVR.exe on your PC first.',
+      });
+      return;
+    }
+
+    const username =
+      opts.sshUsername ||
+      window.prompt(
+        `SSH username on "${opts.displayName}" (${opts.host}) for HNMO Admin Panel tunnel:`,
+        'ubuntu',
+      )?.trim() ||
+      '';
+    if (!username) return;
+
+    setTunnelBusy(true);
+    setBanner(null);
+    try {
+      const helperStatus = await helperBridge.getStatus().catch(() => null);
+      const res = await helperBridge.openAdminTunnel({
+        instanceId: opts.instanceId,
+        displayName: opts.displayName,
+        host: opts.host,
+        sshPort: opts.sshPort ?? 22,
+        username,
+        keyId: helperStatus?.keys?.[0]?.id,
+        remoteAdminPort: opts.remoteAdminPort ?? 8095,
+      });
+      window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+      setBanner({
+        kind: 'success',
+        text: `Opened HNMO Admin Panel via HVR SSH Tunnel at ${res.localUrl}.`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text:
+          err instanceof Error
+            ? `${err.message} Ensure HVR.exe is running & paired in Setup & Guide.`
+            : 'Failed to launch HVR SSH Tunnel.',
+      });
+    } finally {
+      setTunnelBusy(false);
+    }
   };
 
   const handlePollNow = async () => {
@@ -543,6 +668,23 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
           <button
             type="button"
             className="dktx-btn dktx-btn-secondary"
+            disabled={discovering}
+            onClick={() => void handleAutoDetect()}
+          >
+            {discovering ? 'Auto-Detecting…' : '⚡ Auto-Detect HNMO'}
+          </button>
+          {onNavigate && (
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-ghost"
+              onClick={() => onNavigate('guide')}
+            >
+              Setup &amp; Auto-Discovery →
+            </button>
+          )}
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary"
             disabled={loading}
             onClick={() => void loadLinks()}
           >
@@ -560,6 +702,94 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
           )}
         </div>
       </div>
+
+      {(localHnmo?.found || (discovery && discovery.hnmoEndpoints.length > 0)) && (
+        <section className="dktx-card" aria-label="Auto-Detected HNMO Endpoints">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">Auto-Detected HNMO Endpoints</h2>
+              <div className="dktx-hint">
+                Click a detected Bridge to pre-fill the form below, or connect directly to Admin Panel (or via HVR SSH Tunnel if bound to 127.0.0.1).
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {localHnmo?.adminUrl && (
+              <a
+                href={localHnmo.adminUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="dktx-btn dktx-btn-primary dktx-btn-sm"
+              >
+                Open Local Admin Panel ({localHnmo.adminUrl}) ↗
+              </a>
+            )}
+            {localHnmo?.bridgeUrl && (
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                onClick={() => {
+                  setBridgeBaseUrl(localHnmo.bridgeUrl!);
+                  setUrlValidationError(null);
+                }}
+              >
+                Fill Local Bridge ({localHnmo.bridgeUrl})
+              </button>
+            )}
+            {discovery?.hnmoEndpoints.map((ep) => {
+              const matchingInst = instances.find(
+                (i) => i.tailscaleIp === ep.host || i.tailscaleHostname === ep.host || i.privateIp === ep.host,
+              );
+              if (ep.kind === 'bridge') {
+                return (
+                  <button
+                    key={`${ep.kind}:${ep.host}:${ep.port}`}
+                    type="button"
+                    className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                    onClick={() => {
+                      if (matchingInst) setSelectedInstanceId(matchingInst.id);
+                      setBridgeBaseUrl(ep.url);
+                      setUrlValidationError(null);
+                    }}
+                  >
+                    Fill Bridge: {ep.peerName} ({ep.url})
+                  </button>
+                );
+              }
+              return ep.reachable && !ep.requiresTunnel ? (
+                <a
+                  key={`${ep.kind}:${ep.host}:${ep.port}`}
+                  href={ep.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                >
+                  Open {ep.peerName} Admin Panel ↗
+                </a>
+              ) : (
+                <button
+                  key={`${ep.kind}:${ep.host}:${ep.port}`}
+                  type="button"
+                  className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                  disabled={tunnelBusy}
+                  onClick={() =>
+                    void handleOpenTunnelAdminPanel({
+                      host: ep.host,
+                      remoteAdminPort: ep.port,
+                      displayName: matchingInst?.displayName ?? ep.peerName,
+                      instanceId: matchingInst?.id,
+                      sshPort: matchingInst?.sshPort,
+                      sshUsername: matchingInst?.sshUsername,
+                    })
+                  }
+                >
+                  {tunnelBusy ? 'Tunneling…' : `⚡ SSH Tunnel Admin Panel: ${ep.peerName}`}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {error && (
         <div className="dktx-alert-banner dktx-alert-error" role="alert">
@@ -726,7 +956,7 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
                         kind: 'unlink',
                         instanceId: selectedInstance.id,
                         title: `Unlink HNMO Bridge from "${selectedInstance.displayName}"`,
-                        description: 'Remove the stored HNMO Bridge URL and encrypted Host Token from dktx.',
+                        description: 'Remove the stored HNMO Bridge URL and encrypted Host Token from HVR.',
                         confirmLabel: 'Unlink Bridge',
                         requiredTargetName: selectedInstance.displayName,
                       });
@@ -791,16 +1021,46 @@ export function HnmoPage({ user, instances }: HnmoPageProps) {
                     candidateAdmin && validatePrivateBridgeUrl(candidateAdmin, true).valid
                       ? candidateAdmin
                       : null;
-                  return safeAdmin ? (
-                    <a
-                      href={safeAdmin}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="dktx-btn dktx-btn-primary dktx-btn-sm"
-                    >
-                      Open HNMO Admin Panel ↗
-                    </a>
-                  ) : null;
+                  return (
+                    <>
+                      {safeAdmin && (
+                        <a
+                          href={safeAdmin}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                        >
+                          Open HNMO Admin Panel ↗
+                        </a>
+                      )}
+                      {helperBridge &&
+                        selectedInstance &&
+                        (selectedInstance.tailscaleIp ||
+                          selectedInstance.tailscaleHostname ||
+                          selectedInstance.privateIp) && (
+                          <button
+                            type="button"
+                            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                            disabled={tunnelBusy}
+                            onClick={() =>
+                              void handleOpenTunnelAdminPanel({
+                                host:
+                                  selectedInstance.tailscaleIp ||
+                                  selectedInstance.tailscaleHostname ||
+                                  selectedInstance.privateIp!,
+                                remoteAdminPort: status.ports?.admin ?? 8095,
+                                displayName: selectedInstance.displayName,
+                                instanceId: selectedInstance.id,
+                                sshPort: selectedInstance.sshPort,
+                                sshUsername: selectedInstance.sshUsername,
+                              })
+                            }
+                          >
+                            {tunnelBusy ? 'Opening Tunnel…' : '⚡ SSH Tunnel Admin Panel'}
+                          </button>
+                        )}
+                    </>
+                  );
                 })()}
                 <button
                   type="button"
