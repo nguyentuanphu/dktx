@@ -64,6 +64,7 @@ function makeSampleInstance(overrides: Partial<VpsInstance> = {}): VpsInstance {
     lifecycleState: 'RUNNING',
     tailscaleIp: '100.64.10.11',
     tailscaleHostname: 'arm-node-01.tailnet.ts.net',
+    tailscaleNodeId: null,
     privateIp: '10.0.1.11',
     publicIp: '198.51.100.11',
     sshPort: 22,
@@ -547,6 +548,7 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
     method: string;
     token: string | null;
     body: string | null;
+    redirect: RequestRedirect | undefined;
   }> = [];
 
   const mockStatus: HnmoControlStatus = {
@@ -581,7 +583,9 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
     crashWatch: null,
   };
 
+  let redirectForceFail = false;
   const client = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
     fetchFn: async (input, init) => {
       fetchCalled = true;
       const headers = new Headers(init?.headers);
@@ -590,7 +594,15 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
         method: init?.method ?? 'GET',
         token: headers.get('X-HNMO-Host-Token'),
         body: typeof init?.body === 'string' ? init.body : null,
+        redirect: init?.redirect,
       });
+
+      if (redirectForceFail) {
+        if (init?.redirect !== 'error') {
+          return new Response(null, { status: 302, headers: { location: 'https://evil.example/' } });
+        }
+        throw new TypeError('fetch failed: unexpected redirect');
+      }
 
       return new Response(JSON.stringify(mockStatus), {
         status: 200,
@@ -631,6 +643,17 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
   assert.equal(seenRequests[0].url, 'https://100.64.0.10:8080/api/control/status');
   assert.equal(seenRequests[0].method, 'GET');
   assert.equal(seenRequests[0].token, 'bridge-test-token');
+  assert.equal(seenRequests[0].redirect, 'error');
+
+  await assert.rejects(
+    () =>
+      client.getStatus({
+        bridgeBaseUrl: 'https://rogue-host.foreign-tailnet.ts.net:8443',
+        hostToken: 'secret-token-value',
+      }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError && err.code === 'INVALID_BRIDGE_URL',
+  );
 
   await client.controlRealm(
     {
@@ -681,6 +704,19 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
   assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/restart-countdown/cancel')));
   assert.ok(requestedPaths.some((u) => u.includes('/api/control/logs?lines=100')));
   assert.ok(seenRequests.every((r) => r.token === 'bridge-test-token'));
+  assert.ok(seenRequests.every((r) => r.redirect === 'error'));
+
+  // Item 8: Redirect responses must fail closed because redirect='error' is passed alongside X-HNMO-Host-Token
+  redirectForceFail = true;
+  await assert.rejects(
+    () =>
+      client.getStatus({
+        bridgeBaseUrl: 'https://hnmo-host.tailnet.ts.net:8443',
+        hostToken: 'bridge-test-token',
+      }),
+    (err: unknown) => err instanceof HnmoBridgeError && err.code === 'BRIDGE_UNREACHABLE',
+  );
+  redirectForceFail = false;
 
   const failingClient = new HnmoBridgeClient({
     fetchFn: async () => {

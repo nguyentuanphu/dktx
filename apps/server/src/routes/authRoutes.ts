@@ -23,6 +23,10 @@ import {
   type RegistrationResponseJSON,
 } from '../security/auth.js';
 import { computeLockoutEnd } from '../security/rateLimit.js';
+import {
+  invalidateBootstrapSetupToken,
+  verifyBootstrapSetupToken,
+} from '../security/setupToken.js';
 import type { UserAuthRecord } from '../db/repositories.js';
 import {
   buildGoogleAuthorizationUrl,
@@ -208,6 +212,14 @@ export function createAuthRouter(services: AppServices): Router {
   router.post(
     '/bootstrap',
     asyncRoute((req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const ipLimit = services.loginLimiter.check(`bootstrap:ip:${sourceIp}`, 10, 60_000);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
+        res.status(429).json({ error: 'Too many bootstrap attempts. Please wait and retry.' });
+        return;
+      }
+
       if (services.repos.users.countUsers() > 0) {
         res.status(409).json({
           error: 'Control plane is already initialized with an Administrator account.',
@@ -216,10 +228,31 @@ export function createAuthRouter(services: AppServices): Router {
       }
 
       const body = (req.body ?? {}) as {
+        setupToken?: unknown;
         loginName?: unknown;
         password?: unknown;
         deviceLabel?: unknown;
       };
+      const setupToken = typeof body.setupToken === 'string' ? body.setupToken.trim() : '';
+      if (!verifyBootstrapSetupToken(services.config.setupTokenPath, setupToken)) {
+        services.repos.audit.log({
+          actorUserId: null,
+          actorLoginName: typeof body.loginName === 'string' ? body.loginName.trim() || 'bootstrap' : 'bootstrap',
+          actorRole: 'Unknown',
+          sourceIp,
+          operation: 'auth.bootstrap',
+          targetType: 'bootstrap',
+          targetId: 'setup_token',
+          outcome: 'denied',
+          details: { reason: 'invalid_or_missing_setup_token' },
+        });
+        res.status(403).json({
+          error:
+            'Valid one-time setup token is required to initialize the Control Plane (check the startup console or 0600 bootstrap.token file).',
+        });
+        return;
+      }
+
       const loginName = typeof body.loginName === 'string' ? body.loginName.trim() : '';
       const password = typeof body.password === 'string' ? body.password : '';
 
@@ -242,6 +275,8 @@ export function createAuthRouter(services: AppServices): Router {
         passwordHash,
         role: 'Administrator',
       });
+      invalidateBootstrapSetupToken(services.config.setupTokenPath);
+      services.loginLimiter.reset(`bootstrap:ip:${sourceIp}`);
 
       const secret = generateTotpSecret();
       services.repos.users.setTotpSecret(user.id, secret, false);
@@ -683,7 +718,7 @@ export function createAuthRouter(services: AppServices): Router {
         const verification = await verifyPasskeyRegistration({
           response: body.response as RegistrationResponseJSON,
           expectedChallenge: stored.challenge,
-          expectedOrigin: getAllowedOrigins(req, services.config),
+          expectedOrigin: getAllowedOrigins(services.config, req.socket.localPort),
           expectedRPID: services.config.rpId,
         });
 
@@ -833,7 +868,7 @@ export function createAuthRouter(services: AppServices): Router {
         const verification = await verifyPasskeyAuthentication({
           response: assertion,
           expectedChallenge: stored.challenge,
-          expectedOrigin: getAllowedOrigins(req, services.config),
+          expectedOrigin: getAllowedOrigins(services.config, req.socket.localPort),
           expectedRPID: services.config.rpId,
           credential: {
             id: passkey.credentialId,
@@ -1410,183 +1445,6 @@ export function createAuthRouter(services: AppServices): Router {
         targetId: user.id,
         outcome: 'success',
         details: { method: 'google+totp' },
-      });
-
-      const refreshedProfile = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);
-      res.json({ authenticated: true, user: refreshedProfile });
-    }),
-  );
-
-  router.post(
-    '/google/token',
-    asyncRoute(async (req, res) => {
-      const sourceIp = extractSourceIp(req);
-      const ipLimit = services.loginLimiter.check(`login:ip:${sourceIp}`, 15, 60_000);
-      if (!ipLimit.allowed) {
-        res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
-        res.status(429).json({ error: 'Too many login attempts. Please wait and retry.' });
-        return;
-      }
-
-      const runtime = resolveGoogleRuntimeConfig(
-        services.config,
-        services.repos.kvConfig,
-      );
-      if (!runtime.enabled || !runtime.clientId) {
-        res.status(400).json({ error: 'Google Sign-In is not enabled.' });
-        return;
-      }
-
-      const body = (req.body ?? {}) as {
-        idToken?: unknown;
-        totpCode?: unknown;
-        recoveryCode?: unknown;
-        deviceLabel?: unknown;
-      };
-      const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
-      if (!idToken) {
-        res.status(400).json({ error: 'idToken is required.' });
-        return;
-      }
-
-      let claims;
-      try {
-        claims = await verifyGoogleIdToken(runtime, idToken);
-      } catch (err) {
-        services.repos.audit.log({
-          actorUserId: null,
-          actorLoginName: 'google-token',
-          actorRole: 'Unknown',
-          sourceIp,
-          operation: 'auth.login.google_token',
-          targetType: 'google_oauth',
-          targetId: 'tokeninfo',
-          outcome: 'failed',
-          details: {
-            reason: err instanceof Error ? err.message : 'invalid_id_token',
-          },
-        });
-        res.status(401).json({
-          error: err instanceof Error ? err.message : 'Invalid Google ID token.',
-        });
-        return;
-      }
-
-      const lookup = matchAndPinAllowlistedGoogleUser(
-        services.repos.users,
-        claims,
-      );
-      if (lookup.status !== 'matched') {
-        services.repos.audit.log({
-          actorUserId: lookup.status === 'sub_mismatch' ? lookup.user.id : null,
-          actorLoginName:
-            lookup.status === 'sub_mismatch' ? lookup.user.loginName : claims.email,
-          actorRole:
-            lookup.status === 'sub_mismatch' ? lookup.user.role : 'Unknown',
-          sourceIp,
-          operation: 'auth.login.google_token',
-          targetType: 'user',
-          targetId: claims.email,
-          outcome: 'denied',
-          details: { reason: lookup.status },
-        });
-        res.status(403).json({
-          error:
-            lookup.status === 'sub_mismatch'
-              ? 'Google account identity does not match the pinned Google subject for this user.'
-              : 'Google account is not on the dktx allowlist. Ask an Administrator to link your email.',
-        });
-        return;
-      }
-
-      const user = lookup.user;
-      if (user.lockedUntil && Date.parse(user.lockedUntil) > Date.now()) {
-        res.status(429).json({
-          error: 'Account temporarily locked due to repeated failed attempts.',
-          lockedUntil: user.lockedUntil,
-        });
-        return;
-      }
-      if (user.isDisabled) {
-        res.status(403).json({ error: 'User account is disabled.' });
-        return;
-      }
-
-      if (user.totpEnabled) {
-        const totpCode = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
-        const recoveryCode =
-          typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
-
-        if (!totpCode && !recoveryCode) {
-          const pendingToken = generateRandomToken(24);
-          setChallenge(
-            `gmfa:${pendingToken}`,
-            {
-              challenge: JSON.stringify({
-                newlyPinned: lookup.newlyPinned,
-                flow: 'token',
-              }),
-              userId: user.id,
-              purpose: 'authenticate',
-            },
-            5 * 60_000,
-          );
-          res.json({
-            authenticated: false,
-            user: null,
-            requiresTwoFactor: true,
-            methods: user.passkeyCount > 0 ? ['totp', 'passkey'] : ['totp'],
-            pendingToken,
-          });
-          return;
-        }
-
-        const twoFactorOk = verifyUserSecondFactor(services, user, totpCode, recoveryCode);
-        if (!twoFactorOk) {
-          const nextFailed = user.failedLoginCount + 1;
-          const lockedUntil = computeLockoutEnd(nextFailed);
-          services.repos.users.recordFailedLogin(user.id, nextFailed, lockedUntil);
-          services.repos.audit.log({
-            actorUserId: user.id,
-            actorLoginName: user.loginName,
-            actorRole: user.role,
-            sourceIp,
-            operation: 'auth.login.google_token',
-            targetType: 'user',
-            targetId: user.id,
-            outcome: 'failed',
-            details: { reason: 'invalid_or_replayed_2fa' },
-          });
-          res.status(401).json({ error: 'Invalid or already-used 2FA code.' });
-          return;
-        }
-      }
-
-      services.repos.users.recordSuccessfulLogin(user.id);
-      services.loginLimiter.reset(`login:ip:${sourceIp}`);
-      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
-      createIssuedSession(
-        services,
-        req,
-        res,
-        user.id,
-        sanitizeDeviceLabel(body.deviceLabel, ua),
-        user.totpEnabled,
-      );
-
-      services.repos.audit.log({
-        actorUserId: user.id,
-        actorLoginName: user.loginName,
-        actorRole: user.role,
-        sourceIp,
-        operation: 'auth.login.google_token',
-        targetType: 'user',
-        targetId: user.id,
-        outcome: 'success',
-        details: {
-          method: user.totpEnabled ? 'google_token+totp' : 'google_token',
-          newlyPinned: lookup.newlyPinned,
-        },
       });
 
       const refreshedProfile = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);

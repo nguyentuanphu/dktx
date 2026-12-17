@@ -7,6 +7,37 @@ import type {
   UsersRepository,
 } from '../db/repositories.js';
 
+const consumedGoogleTokenDigests = new Map<string, number>();
+
+function recordSingleUseGoogleToken(idToken: string, expSec: number, jti?: unknown): boolean {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (consumedGoogleTokenDigests.size > 1000) {
+    for (const [k, exp] of consumedGoogleTokenDigests) {
+      if (exp <= nowSec) consumedGoogleTokenDigests.delete(k);
+    }
+  }
+
+  const tokenDigest = createHash('sha256').update(idToken).digest('hex');
+  if (consumedGoogleTokenDigests.has(tokenDigest)) {
+    return false;
+  }
+
+  const jtiKey =
+    typeof jti === 'string' && jti.trim().length > 0
+      ? `jti:${createHash('sha256').update(jti.trim()).digest('hex')}`
+      : null;
+  if (jtiKey && consumedGoogleTokenDigests.has(jtiKey)) {
+    return false;
+  }
+
+  const expiry = Math.max(expSec + 60, nowSec + 300);
+  consumedGoogleTokenDigests.set(tokenDigest, expiry);
+  if (jtiKey) {
+    consumedGoogleTokenDigests.set(jtiKey, expiry);
+  }
+  return true;
+}
+
 export const KV_GOOGLE_ENABLED = 'auth.google.enabled';
 export const KV_GOOGLE_CLIENT_ID = 'auth.google.client_id';
 export const KV_GOOGLE_CLIENT_SECRET = 'auth.google.client_secret';
@@ -212,15 +243,19 @@ export async function exchangeGoogleAuthCode(
 
 /**
  * Verifies a Google ID token via Google's `tokeninfo` endpoint (mirroring HNMO Portal.cs),
- * enforcing audience match, verified email, expiration, issuer, and optional nonce.
+ * enforcing mandatory issuer (`iss`), mandatory expiration (`exp`), mandatory single-use `nonce`,
+ * single-use token replay rejection, audience match, and verified email.
  */
 export async function verifyGoogleIdToken(
   runtime: GoogleOAuthRuntimeConfig,
   idToken: string,
-  expectedNonce?: string,
+  expectedNonce: string,
 ): Promise<VerifiedGoogleClaims> {
   if (!runtime.clientId) {
     throw new Error('Google Client ID is not configured.');
+  }
+  if (!expectedNonce || !expectedNonce.trim()) {
+    throw new Error('Single-use Google OAuth nonce is required.');
   }
   const verifyUrl = new URL(runtime.tokenInfoUrl);
   verifyUrl.searchParams.set('id_token', idToken);
@@ -228,6 +263,7 @@ export async function verifyGoogleIdToken(
   const res = await fetch(verifyUrl, {
     method: 'GET',
     headers: { Accept: 'application/json' },
+    redirect: 'error',
     signal: AbortSignal.timeout(8_000),
   });
 
@@ -243,6 +279,7 @@ export async function verifyGoogleIdToken(
     iss?: unknown;
     exp?: unknown;
     nonce?: unknown;
+    jti?: unknown;
     name?: unknown;
   };
 
@@ -261,20 +298,27 @@ export async function verifyGoogleIdToken(
   if (!emailVerified) {
     throw new Error('Google email address must be verified.');
   }
-  if (typeof claims.iss === 'string' && !VALID_GOOGLE_ISSUERS.has(claims.iss)) {
-    throw new Error('Invalid Google token issuer.');
+  if (typeof claims.iss !== 'string' || !VALID_GOOGLE_ISSUERS.has(claims.iss)) {
+    throw new Error('Google token is missing or has an invalid issuer.');
   }
-  if (claims.exp !== undefined) {
-    const expSec = Number(claims.exp);
-    if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000) - 30) {
-      throw new Error('Google token has expired.');
-    }
+  if (
+    claims.exp === undefined ||
+    claims.exp === null ||
+    (typeof claims.exp !== 'number' &&
+      (typeof claims.exp !== 'string' || claims.exp.trim().length === 0))
+  ) {
+    throw new Error('Google token is missing a required expiration claim.');
   }
-  if (expectedNonce) {
-    const tokenNonce = typeof claims.nonce === 'string' ? claims.nonce : '';
-    if (!tokenNonce || !constantTimeStringEquals(tokenNonce, expectedNonce)) {
-      throw new Error('Google token nonce mismatch.');
-    }
+  const expSec = Number(claims.exp);
+  if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000) - 30) {
+    throw new Error('Google token has expired or has an invalid expiration.');
+  }
+  const tokenNonce = typeof claims.nonce === 'string' ? claims.nonce : '';
+  if (!tokenNonce || !constantTimeStringEquals(tokenNonce, expectedNonce)) {
+    throw new Error('Google token nonce mismatch.');
+  }
+  if (!recordSingleUseGoogleToken(idToken, expSec, claims.jti)) {
+    throw new Error('Google token replay detected; sign in again.');
   }
 
   return {

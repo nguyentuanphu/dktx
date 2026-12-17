@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   canPerform,
+  extractTailnetSuffix,
   validatePrivateBridgeUrl,
   type AutoDiscoveryReport,
   type HnmoBackupEntry,
@@ -149,6 +150,9 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
   const [discovering, setDiscovering] = useState(false);
   const [discovery, setDiscovery] = useState<AutoDiscoveryReport | null>(null);
   const [localHnmo, setLocalHnmo] = useState<LocalHnmoDetection | null>(null);
+  const [tailnetSuffix, setTailnetSuffix] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? extractTailnetSuffix(window.location.hostname) : null,
+  );
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [prefilledBridgeUrl, setPrefilledBridgeUrl] = useState<string | null>(() => {
     try {
@@ -204,8 +208,18 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
     setLoading(true);
     setError(null);
     try {
-      const list = await api.listHnmoLinks();
+      const [list, setup] = await Promise.all([
+        api.listHnmoLinks(),
+        api.getSetupStatus().catch(() => null),
+      ]);
       setLinks(list);
+      if (setup) {
+        const discoveredSuffix =
+          setup.tailnetSuffix ?? extractTailnetSuffix(setup.tailscale.dnsName);
+        if (discoveredSuffix) {
+          setTailnetSuffix(discoveredSuffix);
+        }
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load HNMO bridge links.');
     } finally {
@@ -319,7 +333,10 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
 
     setUrlValidationError(null);
     const trimmedUrl = bridgeBaseUrl.trim();
-    const validation = validatePrivateBridgeUrl(trimmedUrl, true);
+    const validation = validatePrivateBridgeUrl(trimmedUrl, {
+      allowLoopback: true,
+      allowedTailnetSuffix: tailnetSuffix,
+    });
     if (!validation.valid) {
       setUrlValidationError(
         validation.reason ?? 'Bridge URL must point to Tailscale, private mesh, or loopback.',
@@ -1018,7 +1035,11 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
                         })()
                       : null);
                   const safeAdmin =
-                    candidateAdmin && validatePrivateBridgeUrl(candidateAdmin, true).valid
+                    candidateAdmin &&
+                    validatePrivateBridgeUrl(candidateAdmin, {
+                      allowLoopback: true,
+                      allowedTailnetSuffix: tailnetSuffix,
+                    }).valid
                       ? candidateAdmin
                       : null;
                   return (

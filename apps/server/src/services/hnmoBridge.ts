@@ -15,6 +15,8 @@ export interface HnmoBridgeClientOptions {
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   mockMode?: boolean;
+  /** Optional configured tailnet suffix (`<tailnet>.ts.net`) required for `.ts.net` Bridge URLs. */
+  allowedTailnetSuffix?: string | null;
 }
 
 export type HnmoBridgeErrorCode =
@@ -142,17 +144,22 @@ export class HnmoBridgeClient {
   private readonly customFetch: typeof fetch | undefined;
   private readonly timeoutMs: number;
   private readonly defaultMockMode: boolean;
+  private readonly allowedTailnetSuffix: string | null;
   private readonly mockStates = new Map<string, MockBridgeState>();
 
   constructor(options: HnmoBridgeClientOptions = {}) {
     this.customFetch = options.fetchFn;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.defaultMockMode = options.mockMode ?? false;
+    this.allowedTailnetSuffix = options.allowedTailnetSuffix ?? null;
   }
 
   private validateAndNormalizeBaseUrl(rawUrl: string, endpoint: string): string {
     const trimmed = rawUrl.trim();
-    const validation = validatePrivateBridgeUrl(trimmed, true);
+    const validation = validatePrivateBridgeUrl(trimmed, {
+      allowLoopback: true,
+      allowedTailnetSuffix: this.allowedTailnetSuffix,
+    });
     if (!validation.valid) {
       throw new HnmoBridgeError(
         'INVALID_BRIDGE_URL',
@@ -214,6 +221,7 @@ export class HnmoBridgeClient {
         method,
         headers,
         body: serializedBody,
+        redirect: 'error',
         signal: controller.signal,
       });
     } catch (err) {

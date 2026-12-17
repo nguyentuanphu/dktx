@@ -2,7 +2,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Router } from 'express';
 import {
+  extractTailnetSuffix,
   isPrivateMeshHost,
+  normalizeTailnetSuffix,
   type AutoDiscoveryReport,
   type DiscoveredHnmoEndpoint,
   type DiscoveredTailscalePeer,
@@ -53,8 +55,13 @@ function normalizeTailscaleOs(raw: unknown): DiscoveredTailscalePeer['os'] {
   return 'other';
 }
 
-function normalizeNameToken(raw: string): string {
-  return raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const TAILSCALE_NODE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+
+function normalizeTailscaleDns(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/\.$/, '').toLowerCase();
+  return cleaned || null;
 }
 
 /**
@@ -78,6 +85,7 @@ export async function detectLocalTailscaleStatus(): Promise<DetectedTailscaleSta
       Peer?: Record<
         string,
         {
+          ID?: unknown;
           HostName?: unknown;
           DNSName?: unknown;
           TailscaleIPs?: unknown;
@@ -113,7 +121,10 @@ export async function detectLocalTailscaleStatus(): Promise<DetectedTailscaleSta
           ? peer.TailscaleIPs.filter((ip): ip is string => typeof ip === 'string')
           : [];
         const peerIp = peerIps.find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip)) ?? null;
+        const peerNodeId =
+          typeof peer.ID === 'string' && peer.ID.trim() ? peer.ID.trim() : null;
         peers.push({
+          nodeId: peerNodeId,
           hostName: peerHost,
           dnsName: peerDns,
           tailscaleIp: peerIp,
@@ -163,43 +174,89 @@ async function defaultHttpProbe(url: string, timeoutMs = 800): Promise<HttpProbe
   }
 }
 
+/**
+ * Matches Tailscale peers to tracked OCI instances strictly by exact identity:
+ * stored Tailscale node ID, exact MagicDNS FQDN (within the configured tailnet),
+ * exact hostname + tailnet suffix, or exact previously verified Tailscale IP.
+ * Never matches on substrings or OS heuristics so look-alike names are refused.
+ */
 function matchTailscalePeersToInstances(
   instances: VpsInstance[],
   peers: DiscoveredTailscalePeer[],
+  tailnetSuffix: string | null = null,
 ): SuggestedInstanceMatch[] {
-  const candidates = peers.filter((p) => Boolean(p.tailscaleIp));
+  const candidates = peers
+    .filter((p) => Boolean(p.tailscaleIp))
+    .sort((a, b) => Number(b.online) - Number(a.online));
   if (instances.length === 0 || candidates.length === 0) {
     return [];
   }
 
-  const onlinePeers = candidates.filter((p) => p.online);
-  const pool = onlinePeers.length > 0 ? onlinePeers : candidates;
+  const normalizedSuffix = normalizeTailnetSuffix(tailnetSuffix);
   const matches: SuggestedInstanceMatch[] = [];
 
   for (const inst of instances) {
-    const instToken = normalizeNameToken(inst.displayName);
-    let chosen: DiscoveredTailscalePeer | undefined = pool.find((p) => {
-      if (inst.tailscaleIp && p.tailscaleIp === inst.tailscaleIp) return true;
-      if (inst.tailscaleHostname && p.dnsName === inst.tailscaleHostname) return true;
-      const pTok = normalizeNameToken(p.hostName);
-      return Boolean(instToken && pTok && (instToken.includes(pTok) || pTok.includes(instToken)));
-    });
+    const instNodeId = inst.tailscaleNodeId?.trim() || null;
+    const instHost = normalizeTailscaleDns(inst.tailscaleHostname);
+    const displayLabel = inst.displayName.trim().replace(/\.$/, '').toLowerCase();
 
-    if (!chosen && (inst.osType === 'linux' || inst.osType === 'windows')) {
-      const sameOsPeers = pool.filter((p) => p.os === inst.osType);
-      const sameOsInstances = instances.filter((i) => i.osType === inst.osType);
-      if (sameOsPeers.length === 1 && sameOsInstances.length === 1) {
-        chosen = sameOsPeers[0];
+    let chosen: DiscoveredTailscalePeer | undefined;
+    let matchBasis: SuggestedInstanceMatch['matchBasis'] | undefined;
+
+    if (instNodeId) {
+      chosen = candidates.find((p) => p.nodeId?.trim() === instNodeId);
+      if (chosen) matchBasis = 'tailscale_node_id';
+    }
+
+    if (!chosen && instHost && instHost.endsWith('.ts.net')) {
+      chosen = candidates.find((p) => {
+        const peerDns = normalizeTailscaleDns(p.dnsName);
+        if (!peerDns || peerDns !== instHost) return false;
+        if (normalizedSuffix && extractTailnetSuffix(peerDns) !== normalizedSuffix) {
+          return false;
+        }
+        return true;
+      });
+      if (chosen) matchBasis = 'tailscale_fqdn';
+    }
+
+    if (!chosen && normalizedSuffix) {
+      const candidateFqdns = new Set<string>();
+      if (instHost && DNS_LABEL_RE.test(instHost)) {
+        candidateFqdns.add(`${instHost}.${normalizedSuffix}`);
+      }
+      if (DNS_LABEL_RE.test(displayLabel)) {
+        candidateFqdns.add(`${displayLabel}.${normalizedSuffix}`);
+      } else if (
+        displayLabel.endsWith(`.${normalizedSuffix}`) &&
+        displayLabel.length > normalizedSuffix.length + 1
+      ) {
+        candidateFqdns.add(displayLabel);
+      }
+
+      if (candidateFqdns.size > 0) {
+        chosen = candidates.find((p) => {
+          const peerDns = normalizeTailscaleDns(p.dnsName);
+          return Boolean(peerDns && candidateFqdns.has(peerDns));
+        });
+        if (chosen) matchBasis = 'hostname_with_tailnet';
       }
     }
 
-    if (chosen && chosen.tailscaleIp) {
+    if (!chosen && inst.tailscaleIp) {
+      chosen = candidates.find((p) => p.tailscaleIp === inst.tailscaleIp);
+      if (chosen) matchBasis = 'tailscale_ip';
+    }
+
+    if (chosen && chosen.tailscaleIp && matchBasis) {
       matches.push({
         instanceId: inst.id,
         displayName: inst.displayName,
+        peerNodeId: chosen.nodeId ?? null,
         peerHostName: chosen.hostName,
         tailscaleIp: chosen.tailscaleIp,
         tailscaleHostname: chosen.dnsName,
+        matchBasis,
       });
     }
   }
@@ -246,6 +303,9 @@ export function createSetupRouter(
       );
       const hnmoLinksCount = services.repos.hnmoLinks.listLinks().length;
 
+      const effectiveTailnetSuffix =
+        services.config.tailnetSuffix ?? extractTailnetSuffix(tailscale.dnsName);
+
       const payload: SetupChecklistStatus = {
         platform: process.platform,
         nodeVersion: process.version,
@@ -253,6 +313,7 @@ export function createSetupRouter(
         isHttps: services.config.rpOrigin.startsWith('https://'),
         isLocalhost:
           services.config.rpId === 'localhost' || services.config.rpId === '127.0.0.1',
+        tailnetSuffix: effectiveTailnetSuffix,
         googleCallbackUri: googleRuntime.redirectUri,
         tailscale: {
           installed: tailscale.installed,
@@ -381,9 +442,13 @@ export function createSetupRouter(
         }),
       );
 
+      const effectiveTailnetSuffix =
+        services.config.tailnetSuffix ?? extractTailnetSuffix(tailscale.dnsName);
+
       const suggestedInstanceMatches = matchTailscalePeersToInstances(
         instances,
         tailscale.peers,
+        effectiveTailnetSuffix,
       );
 
       const report: AutoDiscoveryReport = {
@@ -405,14 +470,15 @@ export function createSetupRouter(
   router.post(
     '/apply-discovery',
     requireAuth(services),
-    requireRole(services, 'instance:power'),
-    asyncRoute((req, res) => {
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
       const auth = (req as RequestWithAuth).auth!;
       const body = (req.body ?? {}) as {
         matches?: Array<{
           instanceId?: unknown;
           tailscaleIp?: unknown;
           tailscaleHostname?: unknown;
+          tailscaleNodeId?: unknown;
         }>;
       };
 
@@ -420,6 +486,18 @@ export function createSetupRouter(
         res.status(400).json({ error: 'matches array is required.' });
         return;
       }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'setup_discovery',
+        targetId: 'apply-discovery',
+        targetName: 'apply-discovery',
+      });
+      if (!stepUpOk) return;
+
+      const allowedTailnetSuffix =
+        services.config.tailnetSuffix ??
+        extractTailnetSuffix((await detectTailscale()).dnsName);
 
       const updated: VpsInstance[] = [];
       for (const item of body.matches.slice(0, 50)) {
@@ -433,17 +511,30 @@ export function createSetupRouter(
           typeof item.tailscaleHostname === 'string' && item.tailscaleHostname.trim()
             ? item.tailscaleHostname.trim()
             : null;
+        const tailscaleNodeId =
+          typeof item.tailscaleNodeId === 'string' && item.tailscaleNodeId.trim()
+            ? item.tailscaleNodeId.trim()
+            : null;
 
         if (!instanceId) continue;
-        if (tailscaleIp && !isPrivateMeshHost(tailscaleIp, false)) {
+        if (tailscaleIp && !isPrivateMeshHost(tailscaleIp, false, allowedTailnetSuffix)) {
           res.status(400).json({
             error: `Invalid private mesh IP "${tailscaleIp}".`,
           });
           return;
         }
-        if (tailscaleHostname && !isPrivateMeshHost(tailscaleHostname, false)) {
+        if (
+          tailscaleHostname &&
+          !isPrivateMeshHost(tailscaleHostname, false, allowedTailnetSuffix)
+        ) {
           res.status(400).json({
             error: `Invalid private mesh hostname "${tailscaleHostname}".`,
+          });
+          return;
+        }
+        if (tailscaleNodeId && !TAILSCALE_NODE_ID_RE.test(tailscaleNodeId)) {
+          res.status(400).json({
+            error: 'Invalid Tailscale node ID format.',
           });
           return;
         }
@@ -451,6 +542,7 @@ export function createSetupRouter(
         const next = services.repos.instances.updateConnectionInfo(instanceId, {
           ...(tailscaleIp !== null ? { tailscaleIp } : {}),
           ...(tailscaleHostname !== null ? { tailscaleHostname } : {}),
+          ...(tailscaleNodeId !== null ? { tailscaleNodeId } : {}),
         });
         if (next) {
           updated.push(next);

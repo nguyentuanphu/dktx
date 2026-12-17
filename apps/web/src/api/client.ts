@@ -409,6 +409,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
     },
 
     async bootstrapAdmin(input: {
+      setupToken: string;
       loginName: string;
       password: string;
       deviceLabel?: string;
@@ -483,29 +484,6 @@ export function createApiClient(options: ApiClientOptions = {}) {
       });
       const rec = asRecord(data);
       return isUserProfileLike(rec?.user) ? rec.user : (data as UserProfile);
-    },
-
-    async loginWithGoogleToken(input: {
-      idToken: string;
-      totpCode?: string;
-      recoveryCode?: string;
-      deviceLabel?: string;
-    }): Promise<LoginResponse> {
-      const { data } = await request<unknown>('/api/auth/google/token', {
-        method: 'POST',
-        body: input,
-      });
-      const rec = asRecord(data);
-      const user = isUserProfileLike(rec?.user) ? rec.user : null;
-      return {
-        authenticated: Boolean(rec?.authenticated ?? user !== null),
-        user,
-        requiresTwoFactor: Boolean(rec?.requiresTwoFactor),
-        methods: Array.isArray(rec?.methods)
-          ? (rec.methods as Array<'totp' | 'passkey'>)
-          : undefined,
-        pendingToken: typeof rec?.pendingToken === 'string' ? rec.pendingToken : undefined,
-      };
     },
 
     async unlinkOwnGoogle(stepUp: StepUpProof): Promise<UserProfile> {
@@ -769,13 +747,15 @@ export function createApiClient(options: ApiClientOptions = {}) {
         instanceId: string;
         tailscaleIp?: string | null;
         tailscaleHostname?: string | null;
+        tailscaleNodeId?: string | null;
       }>,
+      stepUp: StepUpProof,
     ): Promise<{ updatedCount: number; instances: VpsInstance[] }> {
       const { data } = await request<{ updatedCount: number; instances: VpsInstance[] }>(
         '/api/setup/apply-discovery',
         {
           method: 'POST',
-          body: { matches },
+          body: { matches, stepUp },
         },
       );
       return data;

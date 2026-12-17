@@ -37,14 +37,18 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & npm run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+$KeyDir = "${DataDir}-keys"
+New-Item -ItemType Directory -Force -Path $DataDir, $KeyDir | Out-Null
 & icacls $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+& icacls $KeyDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 
+# Keep master.key outside $DataDir so copying $DataDir alone cannot expose encrypted secrets.
 [Environment]::SetEnvironmentVariable('HOST', '127.0.0.1', 'Machine')
 [Environment]::SetEnvironmentVariable('PORT', "$Port", 'Machine')
 [Environment]::SetEnvironmentVariable('NODE_ENV', 'production', 'Machine')
 [Environment]::SetEnvironmentVariable('DKTX_DATA_DIR', $DataDir, 'Machine')
-[Environment]::SetEnvironmentVariable('DKTX_MASTER_KEY_PATH', (Join-Path $DataDir 'master.key'), 'Machine')
+[Environment]::SetEnvironmentVariable('DKTX_MASTER_KEY_PATH', (Join-Path $KeyDir 'master.key'), 'Machine')
+[Environment]::SetEnvironmentVariable('DKTX_SETUP_TOKEN_PATH', (Join-Path $KeyDir 'bootstrap.token'), 'Machine')
 [Environment]::SetEnvironmentVariable('DKTX_RP_ID', $tsDns, 'Machine')
 [Environment]::SetEnvironmentVariable('DKTX_RP_ORIGIN', "https://$tsDns", 'Machine')
 [Environment]::SetEnvironmentVariable('DKTX_COOKIE_SECURE', 'true', 'Machine')

@@ -66,8 +66,9 @@ const PEM_PRIVATE_KEY_RE = new RegExp(
   'i',
 );
 
-const PRIVATE_REPO_OWNER = 'nguyentuan' + 'phu';
 const LEGACY_APP_NAME = 'Mu' + 'Online';
+const CLIENT_PROTECT_ABBR = 'i' + 'g' + 'c';
+const LEGACY_VENDOR_NAME = 'Web' + 'zen';
 
 const WINDOWS_PATH_RE = new RegExp(
   `\\b[A-Za-z]:(?:\\\\{1,2}|\\/)(?:(?:WorkSpace|Workspace|${LEGACY_APP_NAME}|HNMO|dktx)\\b|(?:Users|Documents|Desktop|Downloads|OneDrive|Projects|Repos|Source|Temp|Dev)(?:\\\\{1,2}|\\/)(?!\\.\\.\\.|<)[A-Za-z0-9._-]+)`,
@@ -82,15 +83,19 @@ const OCID_RE =
 const SYNTHETIC_TOKEN_RE =
   /(?:example|placeholder|dummy|fake|mock|sandbox|synthetic|sample|redacted|invalid|changeme|replace-with)/i;
 
+const HNMO_BUG_SLUG = 'hnmo' + 'bug';
 const HNMO_REPO_URL_RE = new RegExp(
-  `\\b${PRIVATE_REPO_OWNER}\\s*\\/\\s*HNMO\\b`,
+  `(?:github\\.com\\/[A-Za-z0-9_.-]+\\/(?:hnmo|${HNMO_BUG_SLUG})\\b|git@github\\.com:[A-Za-z0-9_.-]+\\/(?:hnmo|${HNMO_BUG_SLUG})\\b|\\b${HNMO_BUG_SLUG}\\b)`,
   'i',
 );
 const RELATIVE_HNMO_ESCAPE_RE = new RegExp(
   `\\.\\.[\\\\\\/]+(?:HNMO|${LEGACY_APP_NAME})\\b`,
   'i',
 );
-const LEGACY_NAME_RE = new RegExp(`\\b${LEGACY_APP_NAME}\\b`, 'i');
+const LEGACY_NAME_RE = new RegExp(
+  `\\b(?:${LEGACY_APP_NAME}|${LEGACY_VENDOR_NAME}|${CLIENT_PROTECT_ABBR})\\b`,
+  'i',
+);
 const HNMO_PROJECT_COUPLING_RE =
   /(?:\bHNMO\.(?:sln|csproj)\b|<ProjectReference[^>]*\bHNMO\b)/i;
 
@@ -269,21 +274,12 @@ function scanFile(file) {
       });
     }
 
-    if (new RegExp(PRIVATE_REPO_OWNER, 'i').test(line)) {
-      findings.push({
-        file: file.relPath,
-        line: lineNum,
-        rule: 'owner-handle-leak',
-        message: 'Personal repository owner identifier must never appear in repository or app files.',
-      });
-    }
-
     if (LEGACY_NAME_RE.test(line)) {
       findings.push({
         file: file.relPath,
         line: lineNum,
         rule: 'hnmo-legacy-leak',
-        message: 'Disallowed legacy repository reference detected.',
+        message: 'Disallowed legacy repository or third-party vendor reference detected.',
       });
     }
 

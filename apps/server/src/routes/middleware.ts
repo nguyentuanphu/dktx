@@ -265,26 +265,132 @@ function normalizeOrigin(raw: string | undefined): string | null {
   }
 }
 
-export function getAllowedOrigins(req: Request, config: ServerConfig): string[] {
+function isLoopbackConfig(config: ServerConfig): boolean {
+  const host = config.host.trim().toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function isLoopbackRpId(config: ServerConfig): boolean {
+  const rpId = config.rpId.trim().toLowerCase();
+  return rpId === '127.0.0.1' || rpId === 'localhost' || rpId === '::1';
+}
+
+/**
+ * Computes strictly configured CORS/CSRF origins from `ServerConfig` and the bound listener port.
+ * Never echoes arbitrary request `Host` headers (closes DNS rebinding & Host poisoning).
+ */
+export function getAllowedOrigins(
+  config: ServerConfig,
+  listeningPort?: number,
+): string[] {
   const allowed = new Set<string>();
   const rp = normalizeOrigin(config.rpOrigin);
   if (rp) allowed.add(rp);
 
-  const host = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
-  if (host) {
-    const proto = isHttpsRequest(req, config) ? 'https' : 'http';
-    const current = normalizeOrigin(`${proto}://${host}`);
-    if (current) allowed.add(current);
+  for (const extra of config.allowedOrigins ?? []) {
+    const normalized = normalizeOrigin(extra);
+    if (normalized) allowed.add(normalized);
+  }
 
-    if (
-      process.env.NODE_ENV !== 'production' &&
-      (host.startsWith('127.0.0.1:') || host.startsWith('localhost:'))
-    ) {
+  const effectivePort =
+    listeningPort && listeningPort > 0
+      ? listeningPort
+      : config.port > 0
+        ? config.port
+        : 0;
+
+  if (isLoopbackConfig(config) && isLoopbackRpId(config)) {
+    if (effectivePort > 0) {
+      allowed.add(`http://127.0.0.1:${effectivePort}`);
+      allowed.add(`http://localhost:${effectivePort}`);
+    }
+    if (process.env.NODE_ENV !== 'production') {
       allowed.add('http://127.0.0.1:5173');
       allowed.add('http://localhost:5173');
     }
   }
+
   return Array.from(allowed);
+}
+
+/**
+ * Computes the strict set of allowed HTTP `Host` header values (`hostname[:port]`)
+ * derived strictly from configuration and the bound local socket port.
+ */
+export function getAllowedHosts(
+  config: ServerConfig,
+  listeningPort?: number,
+): Set<string> {
+  const hosts = new Set<string>();
+
+  const addOriginHost = (raw: string | undefined) => {
+    if (!raw) return;
+    try {
+      const parsed = new URL(raw);
+      hosts.add(parsed.host.toLowerCase());
+      hosts.add(parsed.hostname.toLowerCase());
+    } catch {
+      // Ignore malformed configured origin.
+    }
+  };
+
+  addOriginHost(config.rpOrigin);
+  for (const extra of config.allowedOrigins ?? []) {
+    addOriginHost(extra);
+  }
+
+  const effectivePort =
+    listeningPort && listeningPort > 0
+      ? listeningPort
+      : config.port > 0
+        ? config.port
+        : 0;
+
+  if (isLoopbackConfig(config)) {
+    if (effectivePort > 0) {
+      hosts.add(`127.0.0.1:${effectivePort}`);
+      hosts.add(`localhost:${effectivePort}`);
+      hosts.add(`[::1]:${effectivePort}`);
+    }
+    if (isLoopbackRpId(config) && process.env.NODE_ENV !== 'production') {
+      hosts.add('127.0.0.1:5173');
+      hosts.add('localhost:5173');
+    }
+  }
+
+  return hosts;
+}
+
+export function isHostHeaderAllowed(
+  rawHost: string | undefined,
+  config: ServerConfig,
+  listeningPort?: number,
+): boolean {
+  if (!rawHost || typeof rawHost !== 'string') {
+    return false;
+  }
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed || /[\s/\\@]/.test(trimmed)) {
+    return false;
+  }
+  return getAllowedHosts(config, listeningPort).has(trimmed);
+}
+
+/**
+ * Rejects requests carrying an unrecognized `Host` header (DNS rebinding defense).
+ */
+export function hostValidationMiddleware(
+  config: ServerConfig,
+  getBoundPort?: () => number | undefined,
+): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const rawHost = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+    if (!isHostHeaderAllowed(rawHost, config, getBoundPort?.())) {
+      res.status(403).json({ error: 'Host check failed: disallowed Host header.' });
+      return;
+    }
+    next();
+  };
 }
 
 /**
@@ -323,7 +429,10 @@ export function securityHeadersMiddleware(): RequestHandler {
  * Enforces CSRF protection on all state-changing API requests (`POST`, `PUT`, `PATCH`, `DELETE`)
  * by requiring either `X-DKTX-CSRF: 1` or a matching same-origin `Origin` (or `Referer`).
  */
-export function csrfProtection(config: ServerConfig): RequestHandler {
+export function csrfProtection(
+  config: ServerConfig,
+  getBoundPort?: () => number | undefined,
+): RequestHandler {
   const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
 
   return (req: Request, res: Response, next: NextFunction) => {
@@ -332,7 +441,7 @@ export function csrfProtection(config: ServerConfig): RequestHandler {
       return;
     }
 
-    const allowedOrigins = getAllowedOrigins(req, config);
+    const allowedOrigins = getAllowedOrigins(config, getBoundPort?.());
     const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     if (rawOrigin) {
       const origin = normalizeOrigin(rawOrigin);
@@ -642,7 +751,7 @@ export async function verifyStepUp(
       const verification = await verifyPasskeyAuthentication({
         response: assertion,
         expectedChallenge: stored.challenge,
-        expectedOrigin: getAllowedOrigins(req, services.config),
+        expectedOrigin: getAllowedOrigins(services.config, req.socket.localPort),
         expectedRPID: services.config.rpId,
         credential: {
           id: passkey.credentialId,

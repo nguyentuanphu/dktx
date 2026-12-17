@@ -158,6 +158,7 @@ export interface VpsInstance {
   osType: VpsOsType;
   osName: string;
   lifecycleState: VpsLifecycleState;
+  tailscaleNodeId: string | null;
   tailscaleIp: string | null;
   tailscaleHostname: string | null;
   privateIp: string | null;
@@ -252,6 +253,7 @@ export interface SetupChecklistStatus {
   platform: string;
   nodeVersion: string;
   origin: string;
+  tailnetSuffix?: string | null;
   isHttps: boolean;
   isLocalhost: boolean;
   googleCallbackUri: string;
@@ -273,6 +275,7 @@ export interface SetupChecklistStatus {
 }
 
 export interface DiscoveredTailscalePeer {
+  nodeId?: string | null;
   hostName: string;
   dnsName: string | null;
   tailscaleIp: string | null;
@@ -296,9 +299,11 @@ export interface DiscoveredHnmoEndpoint {
 export interface SuggestedInstanceMatch {
   instanceId: string;
   displayName: string;
+  peerNodeId?: string | null;
   peerHostName: string;
   tailscaleIp: string;
   tailscaleHostname: string | null;
+  matchBasis: 'tailscale_node_id' | 'tailscale_fqdn' | 'tailscale_ip' | 'hostname_with_tailnet';
 }
 
 export interface AutoDiscoveryReport {

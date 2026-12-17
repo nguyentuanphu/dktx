@@ -2,8 +2,11 @@
 /**
  * Builds HVR release bundles for Cloudflare R2 distribution:
  *   - HVR.exe (single-file Windows app)
- *   - HVR-Windows-x64.zip (full Windows bundle: HVR.exe + prebuilt Control Plane & PWA)
- *   - HVR-linux-control-plane.tar.gz (Linux VPS bundle)
+ *   - HVR-Windows-x64.zip (full Windows bundle: HVR.exe + prebuilt Control Plane, PWA & prod node_modules)
+ *   - HVR-linux-control-plane.tar.gz (Linux VPS bundle with prebuilt Control Plane, PWA & prod node_modules)
+ *
+ * Also pins the exact SHA-256 of `package-lock.json` (`lockfileSha256`) so updaters verify supply-chain
+ * integrity without running `npm ci` over the network after manifest verification.
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -29,7 +32,7 @@ function parseArgs(argv) {
 
 function copyTree(src, dst) {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.cpSync(src, dst, { recursive: true, force: true });
+  fs.cpSync(src, dst, { recursive: true, force: true, dereference: true });
 }
 
 function sha256File(filePath) {
@@ -38,6 +41,62 @@ function sha256File(filePath) {
     sha256: createHash('sha256').update(bytes).digest('hex'),
     size: bytes.length,
   };
+}
+
+function getProdDependencyEntries() {
+  const args = ['ls', '--omit=dev', '--all', '--parseable'];
+  const npmExec = process.env.npm_execpath;
+  const raw =
+    npmExec && fs.existsSync(npmExec)
+      ? execFileSync(process.execPath, [npmExec, ...args], {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+          maxBuffer: 16 * 1024 * 1024,
+        })
+      : execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+          maxBuffer: 16 * 1024 * 1024,
+          shell: process.platform === 'win32',
+        });
+
+  const entries = new Map();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const relFromRoot = path.relative(REPO_ROOT, trimmed);
+    if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) continue;
+    const normalized = relFromRoot.replaceAll('\\', '/');
+    if (
+      normalized === 'packages/shared' ||
+      normalized === 'apps/server' ||
+      normalized === 'apps/web' ||
+      normalized === 'node_modules/@dktx/shared' ||
+      normalized === 'node_modules/@dktx/server' ||
+      normalized === 'node_modules/@dktx/web' ||
+      !normalized.includes('node_modules/')
+    ) {
+      continue;
+    }
+    entries.set(normalized, { srcDir: trimmed, relTarget: relFromRoot });
+  }
+  return Array.from(entries.values());
+}
+
+function stageProdNodeModules(stageRoot, prodDepEntries) {
+  const dstNm = path.join(stageRoot, 'node_modules');
+  fs.mkdirSync(dstNm, { recursive: true });
+
+  for (const entry of prodDepEntries) {
+    if (!fs.existsSync(entry.srcDir)) continue;
+    copyTree(entry.srcDir, path.join(stageRoot, entry.relTarget));
+  }
+
+  // Materialize @dktx/shared directly (no broken symlinks across ZIP/tar extraction)
+  const sharedDst = path.join(dstNm, '@dktx', 'shared');
+  fs.mkdirSync(sharedDst, { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, 'packages', 'shared', 'package.json'), path.join(sharedDst, 'package.json'));
+  copyTree(path.join(REPO_ROOT, 'packages', 'shared', 'dist'), path.join(sharedDst, 'dist'));
 }
 
 function createZipArchive(sourceDir, outZipPath) {
@@ -77,6 +136,7 @@ function main() {
     throw new Error(`Single-file binary not found at ${exePath}. Run npm run helper:publish first.`);
   }
   for (const required of [
+    'package-lock.json',
     'packages/shared/dist/src/index.js',
     'apps/server/dist/src/index.js',
     'apps/web/dist/index.html',
@@ -85,6 +145,9 @@ function main() {
       throw new Error(`Missing built workspace artifact: ${required}. Run npm run build first.`);
     }
   }
+
+  const lockfileMeta = sha256File(path.join(REPO_ROOT, 'package-lock.json'));
+  const prodDepEntries = getProdDependencyEntries();
 
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
@@ -100,6 +163,7 @@ function main() {
       commit,
       builtAt: new Date().toISOString(),
       channel: 'official',
+      lockfileSha256: lockfileMeta.sha256,
     },
     null,
     2,
@@ -132,6 +196,7 @@ function main() {
     for (const rel of commonDirs) {
       copyTree(path.join(REPO_ROOT, rel), path.join(stage, rel));
     }
+    stageProdNodeModules(stage, prodDepEntries);
   }
 
   // Windows-only launcher & deploy helpers
@@ -161,6 +226,7 @@ function main() {
     version: tag,
     commit,
     releaseDate: new Date().toISOString().slice(0, 10),
+    lockfileSha256: lockfileMeta.sha256,
     assets: {
       windowsExe: { file: 'HVR.exe', ...sha256File(standaloneExe) },
       windowsZip: { file: 'HVR-Windows-x64.zip', ...sha256File(winZip) },

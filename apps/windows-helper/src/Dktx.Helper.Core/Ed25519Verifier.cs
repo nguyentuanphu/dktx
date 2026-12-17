@@ -1,29 +1,19 @@
 using System.Numerics;
 using System.Security.Cryptography;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
 
 namespace Dktx.Helper.Core;
 
 /// <summary>
-/// Pure-managed RFC 8032 Ed25519 signature &amp; SPKI PEM public-key verifier (zero native deps).
-/// Supports domain-separated release manifest verification identical to Node crypto / OpenSSL.
+/// Verified RFC 8032 Ed25519 signature &amp; SPKI PEM public-key verifier backed by BouncyCastle.Cryptography.
+/// Pins a dedicated HVR release signing key ID (strictly isolated from HNMO game releases).
 /// </summary>
 public static class Ed25519Verifier
 {
-    // p = 2^255 - 19
-    private static readonly BigInteger P = (BigInteger.One << 255) - 19;
-
-    // Group order L = 2^252 + 27742317777372353535851937790883648493
+    // Group order L = 2^252 + 27742317777372353535851937790883648493 (used to validate canonical S and test malleability)
     internal static readonly BigInteger L =
         (BigInteger.One << 252) + BigInteger.Parse("27742317777372353535851937790883648493");
-
-    // sqrt(-1) mod p = 2^((p-1)/4) mod p
-    private static readonly BigInteger SqrtM1 = BigInteger.ModPow(2, (P - 1) / 4, P);
-
-    // d = -121665 / 121666 mod p
-    private static readonly BigInteger D = ModP(-121665 * ModInvP(121666));
-
-    // Base point B = (Bx, By) where By = 4/5 mod p, Bx > 0 even
-    internal static readonly ExtPoint BasePoint = BuildBasePoint();
 
     // Standard RFC 8410 X.509 SPKI DER OID header for 1.3.101.112 (id-Ed25519)
     internal static readonly byte[] SpkiHeader =
@@ -31,27 +21,29 @@ public static class Ed25519Verifier
         0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
 
-    public const string PinnedHubKeyId = "c98d42ed2e1127d3";
+    /// <summary>
+    /// Dedicated HVR Ed25519 release key ID. Left as an explicit placeholder so auto-updates fail closed
+    /// until the owner supplies the dedicated HVR public key created separately from HNMO's game release key.
+    /// </summary>
+    public const string PinnedHvrKeyId = "PLACEHOLDER-HVR-KEY-ID";
 
-    public const string PinnedHubPublicKeyPem =
+    /// <summary>
+    /// Dedicated HVR Ed25519 SPKI public key PEM (isolated from HNMO's game release key).
+    /// Fails closed until replaced with the real HVR public key supplied by the owner.
+    /// </summary>
+    public const string PinnedHvrPublicKeyPem =
         "-----BEGIN PUBLIC KEY-----\n" +
-        "MCowBQYDK2VwAyEAu7y+sRIV51zCl+kWL0ffJhnJA+f6ixPmHUHQlFOvKCw=\n" +
+        "PLACEHOLDER_SET_REAL_HVR_ED25519_PUBLIC_KEY_FROM_HUB\n" +
         "-----END PUBLIC KEY-----";
 
-    internal readonly record struct ExtPoint(BigInteger X, BigInteger Y, BigInteger Z, BigInteger T)
+    public static bool IsPlaceholderPublicKey(string? pemOrKeyId)
     {
-        public static readonly ExtPoint Neutral = new(BigInteger.Zero, BigInteger.One, BigInteger.One, BigInteger.Zero);
-    }
-
-    private static ExtPoint BuildBasePoint()
-    {
-        var by = ModP(4 * ModInvP(5));
-        if (!TryRecoverX(by, sign: 0, out var bx))
+        if (string.IsNullOrWhiteSpace(pemOrKeyId))
         {
-            throw new InvalidOperationException("Failed to initialize Ed25519 base point.");
+            return true;
         }
 
-        return new ExtPoint(bx, by, BigInteger.One, ModP(bx * by));
+        return pemOrKeyId.Contains("PLACEHOLDER", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -61,7 +53,7 @@ public static class Ed25519Verifier
     {
         rawPublicKey = [];
         keyId = string.Empty;
-        if (string.IsNullOrWhiteSpace(pem))
+        if (string.IsNullOrWhiteSpace(pem) || IsPlaceholderPublicKey(pem))
         {
             return false;
         }
@@ -98,6 +90,12 @@ public static class Ed25519Verifier
         }
 
         rawPublicKey = spkiDer.AsSpan(SpkiHeader.Length, 32).ToArray();
+        if (IsSmallOrderOrInvalidPublicKey(rawPublicKey))
+        {
+            rawPublicKey = [];
+            return false;
+        }
+
         var hash = SHA256.HashData(spkiDer);
         keyId = Convert.ToHexStringLower(hash.AsSpan(0, 8));
         return true;
@@ -113,7 +111,7 @@ public static class Ed25519Verifier
 
     /// <summary>
     /// Verifies an RFC 8032 Ed25519 signature (<paramref name="signature"/> must be 64 bytes)
-    /// over <paramref name="message"/> using the 32-byte compressed point <paramref name="publicKey"/>.
+    /// using BouncyCastle <see cref="Ed25519Signer"/> plus strict scalar/small-order guards.
     /// </summary>
     public static bool Verify(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature)
     {
@@ -122,177 +120,65 @@ public static class Ed25519Verifier
             return false;
         }
 
-        if (!TryDecodePoint(publicKey, out var aPoint) ||
-            !TryDecodePoint(signature[..32], out var rPoint))
-        {
-            return false;
-        }
-
-        var sScalar = DecodeLittleEndian(signature[32..64]);
+        // Reject canonical-S violations (S >= L) and small-order identity public keys / R values explicitly.
+        var sScalar = new BigInteger(signature[32..64], isUnsigned: true, isBigEndian: false);
         if (sScalar < BigInteger.Zero || sScalar >= L)
         {
             return false;
         }
 
-        var digestInput = new byte[32 + 32 + message.Length];
-        signature[..32].CopyTo(digestInput.AsSpan(0, 32));
-        publicKey.CopyTo(digestInput.AsSpan(32, 32));
-        message.CopyTo(digestInput.AsSpan(64));
-
-        var hDigest = SHA512.HashData(digestInput);
-        var h = DecodeLittleEndian(hDigest) % L;
-
-        // Cofactored RFC 8032 Section 5.1.7 verification: [8][S]B == [8]R + [8][k]A
-        var lhs = ScalarMult8(ScalarMult(sScalar, BasePoint));
-        var rhs = ScalarMult8(PointAdd(rPoint, ScalarMult(h, aPoint)));
-
-        return PointsEqual(lhs, rhs);
-    }
-
-    internal static BigInteger ModP(BigInteger v)
-    {
-        var r = v % P;
-        return r < 0 ? r + P : r;
-    }
-
-    private static BigInteger ModInvP(BigInteger v) => BigInteger.ModPow(ModP(v), P - 2, P);
-
-    internal static BigInteger DecodeLittleEndian(ReadOnlySpan<byte> bytes) =>
-        new(bytes, isUnsigned: true, isBigEndian: false);
-
-    internal static byte[] EncodePoint(in ExtPoint pt)
-    {
-        var invZ = ModInvP(pt.Z);
-        var x = ModP(pt.X * invZ);
-        var y = ModP(pt.Y * invZ);
-        var outBytes = new byte[32];
-        y.TryWriteBytes(outBytes, out _, isUnsigned: true, isBigEndian: false);
-        if (!x.IsEven)
-        {
-            outBytes[31] |= 0x80;
-        }
-        return outBytes;
-    }
-
-    private static bool TryDecodePoint(ReadOnlySpan<byte> encoded, out ExtPoint point)
-    {
-        point = default;
-        if (encoded.Length != 32)
+        if (IsSmallOrderOrInvalidPublicKey(publicKey))
         {
             return false;
         }
 
-        Span<byte> yBytes = stackalloc byte[32];
-        encoded.CopyTo(yBytes);
-        var sign = (yBytes[31] >> 7) & 1;
-        yBytes[31] &= 0x7F;
-
-        var y = DecodeLittleEndian(yBytes);
-        if (y >= P)
+        try
         {
-            return false;
-        }
-
-        if (!TryRecoverX(y, sign, out var x))
-        {
-            return false;
-        }
-
-        point = new ExtPoint(x, y, BigInteger.One, ModP(x * y));
-        return true;
-    }
-
-    private static bool TryRecoverX(BigInteger y, int sign, out BigInteger x)
-    {
-        x = BigInteger.Zero;
-        var y2 = ModP(y * y);
-        var u = ModP(y2 - 1);
-        var v = ModP(D * y2 + 1);
-
-        // x = (u * v^3) * (u * v^7)^((p - 5) / 8) mod p
-        var v3 = ModP(v * v * v);
-        var v7 = ModP(v3 * v3 * v);
-        var cand = ModP(u * v3 * BigInteger.ModPow(ModP(u * v7), (P - 5) / 8, P));
-
-        var check = ModP(v * cand * cand);
-        if (check != u)
-        {
-            if (check != ModP(-u))
+            var pkParams = new Ed25519PublicKeyParameters(publicKey);
+            var verifier = new Ed25519Signer();
+            verifier.Init(false, pkParams);
+            if (!message.IsEmpty)
             {
-                return false;
+                verifier.BlockUpdate(message);
             }
 
-            cand = ModP(cand * SqrtM1);
+            return verifier.VerifySignature(signature.ToArray());
         }
-
-        if (cand.IsZero && sign == 1)
+        catch
         {
             return false;
         }
+    }
 
-        if ((cand.IsEven ? 0 : 1) != sign)
+    private static bool IsSmallOrderOrInvalidPublicKey(ReadOnlySpan<byte> pk)
+    {
+        if (pk.Length != 32)
         {
-            cand = ModP(P - cand);
+            return true;
         }
 
-        x = cand;
-        return true;
-    }
-
-    private static ExtPoint PointAdd(in ExtPoint p, in ExtPoint q)
-    {
-        // Extended twisted Edwards addition (a = -1): RFC 8032 Section 5.1.4
-        var a = ModP((p.Y - p.X) * (q.Y - q.X));
-        var b = ModP((p.Y + p.X) * (q.Y + q.X));
-        var c = ModP(2 * D * p.T * q.T);
-        var d = ModP(2 * p.Z * q.Z);
-        var e = ModP(b - a);
-        var f = ModP(d - c);
-        var g = ModP(d + c);
-        var h = ModP(b + a);
-        return new ExtPoint(ModP(e * f), ModP(g * h), ModP(f * g), ModP(e * h));
-    }
-
-    private static ExtPoint PointDouble(in ExtPoint p)
-    {
-        // Fast doubling for a = -1 in extended coordinates
-        var a = ModP(p.X * p.X);
-        var b = ModP(p.Y * p.Y);
-        var c = ModP(2 * p.Z * p.Z);
-        var h = ModP(a + b);
-        var sum = ModP(p.X + p.Y);
-        var e = ModP(h - sum * sum);
-        var g = ModP(a - b);
-        var f = ModP(c + g);
-        return new ExtPoint(ModP(e * f), ModP(g * h), ModP(f * g), ModP(e * h));
-    }
-
-    internal static ExtPoint ScalarMult(BigInteger scalar, in ExtPoint pt)
-    {
-        var acc = ExtPoint.Neutral;
-        var addend = pt;
-        var k = scalar;
-        while (k > 0)
+        // Canonical identity points (0, 1) -> [0x01, 0x00*31] and (0, -1) -> [0xec, 0xff*30, 0x7f],
+        // all-zero point, and known 2/4/8-torsion compressed encodings must never validate signatures.
+        var allZero = true;
+        var restZero = true;
+        for (var i = 0; i < 32; i++)
         {
-            if (!k.IsEven)
-            {
-                acc = PointAdd(acc, addend);
-            }
-
-            k >>= 1;
-            if (k > 0)
-            {
-                addend = PointDouble(addend);
-            }
+            if (pk[i] != 0) allZero = false;
+            if (i > 0 && pk[i] != 0) restZero = false;
         }
 
-        return acc;
+        if (allZero) return true;
+        if ((pk[0] == 0x01 || pk[0] == 0x00 || pk[0] == 0xe0 || pk[0] == 0xec) && restZero) return true;
+
+        Span<byte> orderTwoY =
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ];
+        if (pk.SequenceEqual(orderTwoY)) return true;
+
+        return false;
     }
-
-    private static ExtPoint ScalarMult8(in ExtPoint pt) =>
-        PointDouble(PointDouble(PointDouble(pt)));
-
-    private static bool PointsEqual(in ExtPoint a, in ExtPoint b) =>
-        ModP(a.X * b.Z) == ModP(b.X * a.Z) &&
-        ModP(a.Y * b.Z) == ModP(b.Y * a.Z);
 }

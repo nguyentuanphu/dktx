@@ -51,34 +51,82 @@ export function isLoopbackHost(host: string | null | undefined): boolean {
 }
 
 /**
- * Checks whether a hostname or IP is a valid Tailscale host (100.64.0.0/10 or *.ts.net).
- * Mirrors HNMO TailscaleHelper.IsTailscaleHost.
+ * Extracts `<tailnet>.ts.net` from a MagicDNS FQDN (`<host>.<tailnet>.ts.net`).
+ * Returns null if the hostname does not have at least 3 DNS labels ending in `.ts.net`.
  */
-export function isTailscaleHost(host: string | null | undefined): boolean {
+export function extractTailnetSuffix(dnsName: string | null | undefined): string | null {
+  if (!dnsName || typeof dnsName !== 'string') return null;
+  const cleaned = dnsName.trim().replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (!cleaned || cleaned.length > 253 || /[\s/\\]/.test(cleaned)) return null;
+  const parts = cleaned.split('.').filter(Boolean);
+  if (parts.length < 3) return null;
+  if (parts[parts.length - 2] !== 'ts' || parts[parts.length - 1] !== 'net') return null;
+  const suffix = parts.slice(-3).join('.');
+  return /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net$/.test(suffix) ? suffix : null;
+}
+
+/**
+ * Normalizes an explicit tailnet suffix setting (either `<tailnet>.ts.net` or a full node URL/FQDN).
+ */
+export function normalizeTailnetSuffix(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let value = raw.trim().replace(/^\*\./, '').replace(/^\./, '').replace(/\.$/, '').toLowerCase();
+  if (!value) return null;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      value = new URL(value).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  return extractTailnetSuffix(value);
+}
+
+/**
+ * Checks whether a hostname or IP is a valid Tailscale host (100.64.0.0/10 or *.ts.net).
+ * When `allowedTailnetSuffix` is supplied, `.ts.net` hosts must match that exact tailnet suffix.
+ */
+export function isTailscaleHost(
+  host: string | null | undefined,
+  allowedTailnetSuffix?: string | null,
+): boolean {
   if (!host) return false;
   const trimmed = host.trim().replace(/^\[|\]$/g, '');
   if (!trimmed || trimmed.length > 253) return false;
   if (isIpLiteral(trimmed)) {
     return isTailscaleIpv4(trimmed);
   }
-  const lower = trimmed.toLowerCase();
-  return (
-    lower.endsWith('.ts.net') &&
-    lower.length > '.ts.net'.length &&
-    !lower.includes('/') &&
-    !lower.includes('\\') &&
-    !/\s/.test(lower)
-  );
+  const lower = trimmed.toLowerCase().replace(/\.$/, '');
+  if (
+    !lower.endsWith('.ts.net') ||
+    lower.length <= '.ts.net'.length ||
+    lower.includes('/') ||
+    lower.includes('\\') ||
+    /\s/.test(lower)
+  ) {
+    return false;
+  }
+
+  if (allowedTailnetSuffix !== undefined) {
+    const suffix = normalizeTailnetSuffix(allowedTailnetSuffix);
+    if (!suffix) return false;
+    return lower.endsWith(`.${suffix}`) && lower.length > suffix.length + 1;
+  }
+  return true;
 }
 
 /**
  * Checks whether a host is safe for private-network management traffic
  * (Tailscale CGNAT/MagicDNS or WireGuard RFC1918 private tunnel).
  */
-export function isPrivateMeshHost(host: string | null | undefined, allowLoopback = false): boolean {
+export function isPrivateMeshHost(
+  host: string | null | undefined,
+  allowLoopback = false,
+  allowedTailnetSuffix?: string | null,
+): boolean {
   if (!host) return false;
   if (allowLoopback && isLoopbackHost(host)) return true;
-  return isTailscaleHost(host) || isRfc1918Ipv4(host);
+  return isTailscaleHost(host, allowedTailnetSuffix) || isRfc1918Ipv4(host);
 }
 
 export interface EndpointValidationResult {
@@ -86,11 +134,28 @@ export interface EndpointValidationResult {
   reason?: string;
 }
 
+export interface ValidatePrivateBridgeUrlOptions {
+  allowLoopback?: boolean;
+  allowedTailnetSuffix?: string | null;
+}
+
 /**
- * Validates an HNMO Bridge base URL so it strictly points to Tailscale / private mesh / loopback
- * and never exposes management traffic over unencrypted public internet endpoints.
+ * Validates an HNMO Bridge base URL so it strictly points to private mesh IPs (100.64.0.0/10, RFC1918,
+ * optional loopback) or a `.ts.net` hostname belonging strictly to the configured `allowedTailnetSuffix`.
+ * Rejects arbitrary foreign `*.ts.net` domains.
  */
-export function validatePrivateBridgeUrl(rawUrl: string, allowLoopback = true): EndpointValidationResult {
+export function validatePrivateBridgeUrl(
+  rawUrl: string,
+  allowLoopbackOrOptions: boolean | ValidatePrivateBridgeUrlOptions = true,
+  maybeOptions?: ValidatePrivateBridgeUrlOptions,
+): EndpointValidationResult {
+  const opts: ValidatePrivateBridgeUrlOptions =
+    typeof allowLoopbackOrOptions === 'boolean'
+      ? { allowLoopback: allowLoopbackOrOptions, ...maybeOptions }
+      : allowLoopbackOrOptions;
+  const allowLoopback = opts.allowLoopback ?? true;
+  const normalizedSuffix = normalizeTailnetSuffix(opts.allowedTailnetSuffix);
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -103,14 +168,35 @@ export function validatePrivateBridgeUrl(rawUrl: string, allowLoopback = true): 
   if (parsed.username || parsed.password) {
     return { valid: false, reason: 'Embedded URL credentials are forbidden.' };
   }
-  if (!isPrivateMeshHost(parsed.hostname, allowLoopback)) {
-    return {
-      valid: false,
-      reason: 'Bridge URL host must be a Tailscale (100.64.0.0/10 or *.ts.net), WireGuard RFC1918 private IP, or loopback address.',
-    };
+
+  const hostname = parsed.hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (allowLoopback && isLoopbackHost(hostname)) {
+    return { valid: true };
   }
-  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname) && !isPrivateMeshHost(parsed.hostname, false)) {
-    return { valid: false, reason: 'Plain HTTP is disallowed outside loopback or encrypted private mesh.' };
+  if (isTailscaleIpv4(hostname) || isRfc1918Ipv4(hostname)) {
+    return { valid: true };
   }
-  return { valid: true };
+
+  if (hostname.endsWith('.ts.net')) {
+    if (!normalizedSuffix) {
+      return {
+        valid: false,
+        reason:
+          'Tailscale .ts.net Bridge URL requires a configured tailnet suffix; otherwise use a private mesh IP (100.64.0.0/10 or RFC1918).',
+      };
+    }
+    if (!isTailscaleHost(hostname, normalizedSuffix)) {
+      return {
+        valid: false,
+        reason: `Bridge hostname must belong to configured tailnet suffix (${normalizedSuffix}).`,
+      };
+    }
+    return { valid: true };
+  }
+
+  return {
+    valid: false,
+    reason:
+      'Bridge URL host must be a private mesh IP (Tailscale 100.64.0.0/10 or WireGuard RFC1918), allowed loopback, or configured tailnet MagicDNS host.',
+  };
 }
