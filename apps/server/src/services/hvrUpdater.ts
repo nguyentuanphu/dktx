@@ -438,7 +438,11 @@ export async function applyLinuxServerUpdate(
       ? createHash('sha256').update(fs.readFileSync(lockPath)).digest('hex')
       : '';
     if (prevLockHash !== nextLockHash || !fs.existsSync(path.join(root, 'node_modules'))) {
-      await execFileAsync('npm', ['ci', '--omit=dev'], { cwd: root, timeout: 180_000 });
+      const isSourceCheckout = fs.existsSync(path.join(root, 'apps', 'web', 'src', 'App.tsx'));
+      const npmArgs = isSourceCheckout
+        ? ['ci', '--no-audit', '--no-fund']
+        : ['ci', '--omit=dev', '--no-audit', '--no-fund'];
+      await execFileAsync('npm', npmArgs, { cwd: root, timeout: 180_000 });
     }
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });

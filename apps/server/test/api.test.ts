@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign as edSign } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -23,7 +24,7 @@ import { createApp, type DktxAppContext } from '../src/app.js';
 import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode } from '../src/security/auth.js';
-import { computeKeyId, HVR_MANIFEST_SIGN_DOMAIN } from '../src/services/hvrUpdater.js';
+import { applyLinuxServerUpdate, computeKeyId, HVR_MANIFEST_SIGN_DOMAIN } from '../src/services/hvrUpdater.js';
 import { SlidingRateLimiter } from '../src/security/rateLimit.js';
 import { HnmoBridgeClient } from '../src/services/hnmoBridge.js';
 
@@ -1978,5 +1979,114 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       body: {},
     });
     assert.equal(noStepUpApply.status, 428);
+
+    if (process.platform === 'win32') {
+      const winGuard = await applyLinuxServerUpdate({ workspaceRoot: tmpDir });
+      assert.equal(winGuard.ok, false);
+      assert.match(winGuard.message, /HVR\.exe/i);
+    } else {
+      const wsDir = mkdtempSync(join(tmpdir(), 'dktx-upd-ws-'));
+      const srcDir = mkdtempSync(join(tmpdir(), 'dktx-upd-src-'));
+      try {
+        mkdirSync(join(wsDir, 'apps', 'server', 'dist', 'src'), { recursive: true });
+        mkdirSync(join(wsDir, 'apps', 'web', 'dist'), { recursive: true });
+        mkdirSync(join(wsDir, 'node_modules'), { recursive: true });
+        writeFileSync(join(wsDir, 'package.json'), '{"name":"hvr-test","version":"0.2.0"}\n');
+        writeFileSync(join(wsDir, 'package-lock.json'), '{"lockfileVersion":3}\n');
+        writeFileSync(join(wsDir, 'version.json'), JSON.stringify({ version: '0.2.0', commit: 'old000' }));
+        writeFileSync(join(wsDir, 'apps', 'server', 'package.json'), '{"name":"@dktx/server"}\n');
+
+        mkdirSync(join(srcDir, 'apps', 'server', 'dist', 'src'), { recursive: true });
+        mkdirSync(join(srcDir, 'apps', 'web', 'dist'), { recursive: true });
+        writeFileSync(join(srcDir, 'package.json'), '{"name":"hvr-test","version":"99.2.0"}\n');
+        writeFileSync(join(srcDir, 'package-lock.json'), '{"lockfileVersion":3}\n');
+        writeFileSync(join(srcDir, 'version.json'), JSON.stringify({ version: '99.2.0', commit: 'new999' }));
+        writeFileSync(join(srcDir, 'apps', 'server', 'package.json'), '{"name":"@dktx/server"}\n');
+        writeFileSync(join(srcDir, 'apps', 'server', 'dist', 'src', 'index.js'), '// updated\n');
+        writeFileSync(join(srcDir, 'apps', 'web', 'dist', 'index.html'), '<html>99.2.0</html>\n');
+
+        const tarPath = join(tmpDir, 'HVR-linux-control-plane.tar.gz');
+        execFileSync('tar', ['-czf', tarPath, '-C', srcDir, '.']);
+        const tarBytes = readFileSync(tarPath);
+        const tarHash = createHash('sha256').update(tarBytes).digest('hex');
+
+        const linuxManBytes = Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            artifactType: 'hnmo-vps-remote',
+            channel: 'official',
+            version: '99.2.0',
+            releaseDate: '2026-12-17',
+            commit: 'new999',
+            keyId,
+            notes: { en: 'Linux updater test' },
+            assets: {
+              windowsExe: { file: 'HVR.exe', sha256: 'a'.repeat(64), size: 10 },
+              windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'b'.repeat(64), size: 10 },
+              linuxTar: { file: 'HVR-linux-control-plane.tar.gz', sha256: tarHash, size: tarBytes.length },
+            },
+          }),
+          'utf8',
+        );
+        const linuxSig = edSign(
+          null,
+          Buffer.concat([Buffer.from(HVR_MANIFEST_SIGN_DOMAIN, 'utf8'), linuxManBytes]),
+          privateKey,
+        ).toString('base64');
+
+        let serveCorruptTar = true;
+        const makeFetch = (): typeof fetch =>
+          (async (url: string) => {
+            if (url === 'https://hub.example/api/hvr/latest') {
+              return new Response(
+                JSON.stringify({
+                  tag_name: '99.2.0',
+                  manifest_url: 'https://cdn.example/hvr/hvr-manifest.json',
+                  signature_url: 'https://cdn.example/hvr/hvr-manifest.json.sig',
+                  downloads: { linux_tar: 'https://cdn.example/hvr/HVR-linux-control-plane.tar.gz' },
+                }),
+                { status: 200 },
+              );
+            }
+            if (url === 'https://cdn.example/hvr/hvr-manifest.json') {
+              return new Response(linuxManBytes, { status: 200 });
+            }
+            if (url === 'https://cdn.example/hvr/hvr-manifest.json.sig') {
+              return new Response(
+                JSON.stringify({ schemaVersion: 1, algorithm: 'ed25519', keyId, signature: linuxSig }),
+                { status: 200 },
+              );
+            }
+            if (url === 'https://cdn.example/hvr/HVR-linux-control-plane.tar.gz') {
+              const payload = serveCorruptTar ? Buffer.alloc(tarBytes.length, 0x55) : tarBytes;
+              return new Response(payload, { status: 200 });
+            }
+            return new Response(null, { status: 404 });
+          }) as typeof fetch;
+
+        const badTar = await applyLinuxServerUpdate({
+          workspaceRoot: wsDir,
+          updateUrl: 'https://hub.example/api/hvr/latest',
+          trustedPublicKeyPem: pubPem,
+          fetchImpl: makeFetch(),
+        });
+        assert.equal(badTar.ok, false);
+        assert.match(badTar.message, /SHA-256/i);
+
+        serveCorruptTar = false;
+        const okTar = await applyLinuxServerUpdate({
+          workspaceRoot: wsDir,
+          updateUrl: 'https://hub.example/api/hvr/latest',
+          trustedPublicKeyPem: pubPem,
+          fetchImpl: makeFetch(),
+        });
+        assert.equal(okTar.ok, true);
+        assert.equal(okTar.updatedTo, '99.2.0');
+        assert.equal(JSON.parse(readFileSync(join(wsDir, 'version.json'), 'utf8')).version, '99.2.0');
+      } finally {
+        rmSync(wsDir, { recursive: true, force: true });
+        rmSync(srcDir, { recursive: true, force: true });
+      }
+    }
   });
 });

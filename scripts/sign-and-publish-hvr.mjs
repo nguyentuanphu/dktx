@@ -87,8 +87,8 @@ async function runSign(dir, opts) {
     commit: meta.commit,
     keyId: keyRes.data.keyId,
     notes: {
-      en: (opts['notes-en'] || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
-      vi: (opts['notes-vi'] || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
+      en: (opts['notes-en'] || process.env.HVR_NOTES_EN || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
+      vi: (opts['notes-vi'] || process.env.HVR_NOTES_VI || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
     },
     assets: meta.assets,
   };

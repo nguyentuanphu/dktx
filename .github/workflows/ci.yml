@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -78,8 +79,12 @@ jobs:
         run: |
           base="$(tr -d '[:space:]' < VERSION)"
           majmin="${base%.*}"
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            echo "tag=${majmin}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+              echo "tag=${majmin}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            else
+              echo "tag=${base}" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "tag=${base}" >> "$GITHUB_OUTPUT"
           fi
@@ -99,7 +104,7 @@ jobs:
   release-r2:
     name: Package & Publish HVR to Cloudflare R2 + Hub
     needs: [node-workspace, windows-helper]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -166,7 +171,7 @@ jobs:
         run: |
           [ -z "$RELEASE_PUBLISH_KEY" ] || echo "::add-mask::$RELEASE_PUBLISH_KEY"
           msg="$(git log -1 --pretty=%s)"
-          node scripts/sign-and-publish-hvr.mjs sign --dir dist/release --notes-en "$msg" --notes-vi "$msg"
+          HVR_NOTES_EN="$msg" HVR_NOTES_VI="$msg" node scripts/sign-and-publish-hvr.mjs sign --dir dist/release
 
       - name: Upload verified HVR bundles to Cloudflare R2 (/hvr/releases/)
         if: steps.secrets_check.outputs.ready == '1'
@@ -176,12 +181,17 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           tag="${{ steps.pack.outputs.tag }}"
           endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           prefix="s3://${R2_BUCKET}/hvr/releases/${tag}"
-          for file in HVR.exe HVR-Windows-x64.zip HVR-linux-control-plane.tar.gz hvr-manifest.json.sig hvr-manifest.json; do
-            aws s3 cp "dist/release/${file}" "${prefix}/${file}" --endpoint-url "$endpoint"
+          for file in HVR.exe HVR-Windows-x64.zip HVR-linux-control-plane.tar.gz; do
+            aws s3 cp "dist/release/${file}" "${prefix}/${file}" --endpoint-url "$endpoint" --no-progress --only-show-errors
+          done
+          for meta in hvr-manifest.json.sig hvr-manifest.json; do
+            aws s3 cp "dist/release/${meta}" "${prefix}/${meta}" --content-type application/json --endpoint-url "$endpoint" --no-progress --only-show-errors
           done
 
       - name: Publish HVR release to Hub (/api/hvr/publish)

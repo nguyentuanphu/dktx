@@ -61,4 +61,25 @@ public sealed class Ed25519VerifierTests
         Array.Fill(sig, (byte)0xFF);
         Assert.False(Ed25519Verifier.Verify(pk, Encoding.UTF8.GetBytes("hi"), sig));
     }
+
+    [Fact]
+    public void VerifyPem_VerifiesRealNodeCryptoEd25519SignatureAndKeyId()
+    {
+        const string nodeSpkiPem =
+            "-----BEGIN PUBLIC KEY-----\n" +
+            "MCowBQYDK2VwAyEAVsms3qJurBlDXkyzq3sw0NLgzzrGYbzS2YAqHvS06zs=\n" +
+            "-----END PUBLIC KEY-----";
+        const string expectedKeyId = "0cd0456189f22e1d";
+        var msgBytes = Convert.FromBase64String("SE5NTy1IVlItTUFOSUZFU1QtVjEKe3ZlcnNpb246OTl9");
+        var sigBytes = Convert.FromBase64String(
+            "IlykYuDRsLRagEjmM5cBnKgAe/Dncsqc7zimOBYUMGefHJ6lT+vLbKu45CzweveWGuEIlLva2P4VIwiRDlRsBA==");
+
+        Assert.True(Ed25519Verifier.TryParseSpkiPem(nodeSpkiPem, out _, out var actualKeyId));
+        Assert.Equal(expectedKeyId, actualKeyId);
+        Assert.True(Ed25519Verifier.VerifyPem(nodeSpkiPem, msgBytes, sigBytes));
+
+        var altered = (byte[])msgBytes.Clone();
+        altered[^2] ^= 0x01;
+        Assert.False(Ed25519Verifier.VerifyPem(nodeSpkiPem, altered, sigBytes));
+    }
 }

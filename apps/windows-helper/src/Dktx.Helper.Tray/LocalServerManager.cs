@@ -167,7 +167,7 @@ public sealed class LocalServerManager : IDisposable
                 onProgress?.Invoke(prebuilt
                     ? "Installing runtime packages (first-time setup)..."
                     : "Installing dependencies (first-time setup)...");
-                var ciArgs = prebuilt ? "ci --omit=dev" : "ci";
+                var ciArgs = prebuilt ? "ci --omit=dev --no-audit --no-fund" : "ci --no-audit --no-fund";
                 var (okCi, ciErr) = await RunHiddenCommandAsync("npm", ciArgs, workspaceRoot, ct).ConfigureAwait(false);
                 if (!okCi)
                 {
@@ -221,7 +221,7 @@ public sealed class LocalServerManager : IDisposable
             proc.BeginErrorReadLine();
             _managedProcess = proc;
 
-            for (var i = 0; i < 50; i++)
+            for (var i = 0; i < 80; i++)
             {
                 if (proc.HasExited)
                 {

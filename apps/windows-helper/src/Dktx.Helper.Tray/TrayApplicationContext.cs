@@ -69,7 +69,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _notifyIcon = new NotifyIcon
         {
             Icon = _trayIcon,
-            Text = $"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}",
+            Text = DefaultTrayTooltip(),
             ContextMenuStrip = menu,
             Visible = true,
         };
@@ -212,7 +212,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _config.GetWorkspacePath(),
             progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
 
-        SetTrayTooltip($"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}");
+        SetTrayTooltip(DefaultTrayTooltip());
 
         if (ok)
         {
@@ -257,7 +257,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 localPort,
                 _config.GetWorkspacePath(),
                 progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
-            SetTrayTooltip($"HNMO VPS Remote (HVR) — 127.0.0.1:{_server.ListeningPort}");
+            SetTrayTooltip(DefaultTrayTooltip());
 
             if (!ok)
             {
@@ -324,6 +324,9 @@ public sealed class TrayApplicationContext : ApplicationContext
             }, null);
         }
     }
+
+    private string DefaultTrayTooltip() =>
+        $"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}";
 
     private void SetTrayTooltip(string text)
     {
@@ -548,7 +551,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         SetTrayTooltip("HVR — Checking for updates...");
         var check = await CheckForUpdateInternalAsync(CancellationToken.None).ConfigureAwait(false);
-        SetTrayTooltip($"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}");
+        SetTrayTooltip(DefaultTrayTooltip());
 
         if (!check.Ok)
         {
@@ -610,7 +613,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         var check = await CheckForUpdateInternalAsync(ct).ConfigureAwait(false);
         if (!check.Ok || !check.ManifestVerified || !check.UpdateAvailable || string.IsNullOrWhiteSpace(check.LatestVersion))
         {
-            SetTrayTooltip($"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}");
+            SetTrayTooltip(DefaultTrayTooltip());
             return (false, check.StatusMessage ?? "No verified newer release available.", null);
         }
 
@@ -624,7 +627,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         if (!staged.Ok || string.IsNullOrWhiteSpace(staged.StagedDirectory) || string.IsNullOrWhiteSpace(staged.StagedExePath))
         {
-            SetTrayTooltip($"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion} — :{_server.ListeningPort}");
+            SetTrayTooltip(DefaultTrayTooltip());
             return (false, staged.Error ?? "Failed to stage HVR update.", null);
         }
 
@@ -636,7 +639,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         var workspaceRoot = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
         var scriptPath = Path.Combine(Path.GetTempPath(), $"hvr-apply-{Guid.NewGuid():N}.ps1");
-        var scriptContent = BuildAtomicUpdaterScript(
+        var scriptContent = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
             Environment.ProcessId,
             staged.StagedDirectory,
             currentExe,
@@ -666,53 +669,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         }, CancellationToken.None);
 
         return (true, $"Installing verified v{check.LatestVersion} and restarting HVR ({origin})...", check.LatestVersion);
-    }
-
-    private static string BuildAtomicUpdaterScript(
-        int waitPid,
-        string stagedDir,
-        string targetExe,
-        string? workspaceDir)
-    {
-        static string Q(string raw) => "'" + raw.Replace("'", "''") + "'";
-        var targetWorkspace = string.IsNullOrWhiteSpace(workspaceDir) ? Path.GetDirectoryName(targetExe)! : workspaceDir;
-        return $@"
-$ErrorActionPreference = 'Stop'
-$waitPid = {waitPid}
-for ($i = 0; $i -lt 60; $i++) {{
-  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 500
-}}
-Start-Sleep -Milliseconds 400
-$staged = {Q(stagedDir)}
-$exeDst = {Q(targetExe)}
-$wsDst = {Q(targetWorkspace)}
-Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force
-$prevLock = Join-Path $wsDst 'package-lock.json'
-$prevHash = if (Test-Path $prevLock) {{ (Get-FileHash -Path $prevLock -Algorithm SHA256).Hash }} else {{ '' }}
-foreach ($rel in @('version.json', 'VERSION', 'package.json', 'package-lock.json', 'README.md', 'Start-Dktx-Local.cmd', 'Start-Dktx-Local.ps1', 'Deploy-To-Linux-Vps.cmd', 'Deploy-To-Linux-Vps.ps1')) {{
-  $srcFile = Join-Path $staged $rel
-  if (Test-Path $srcFile) {{
-    Copy-Item -Path $srcFile -Destination (Join-Path $wsDst $rel) -Force
-  }}
-}}
-foreach ($relDir in @('packages\shared\dist', 'apps\server\dist', 'apps\web\dist', 'scripts', 'docs')) {{
-  $srcDir = Join-Path $staged $relDir
-  if (Test-Path $srcDir) {{
-    $dstDir = Join-Path $wsDst $relDir
-    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
-    Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
-  }}
-}}
-$newHash = if (Test-Path $prevLock) {{ (Get-FileHash -Path $prevLock -Algorithm SHA256).Hash }} else {{ '' }}
-if ((-not (Test-Path (Join-Path $wsDst 'node_modules')) -or ($prevHash -ne $newHash)) -and (Get-Command npm -ErrorAction SilentlyContinue)) {{
-  Push-Location $wsDst
-  try {{ & npm ci --omit=dev }} catch {{ }}
-  Pop-Location
-}}
-Start-Process -FilePath $exeDst | Out-Null
-Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-";
     }
 
     private void QuitApplication()

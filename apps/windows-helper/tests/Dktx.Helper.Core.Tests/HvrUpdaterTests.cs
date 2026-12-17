@@ -238,4 +238,27 @@ public sealed class HvrUpdaterTests
             }
         }
     }
+
+    [Fact]
+    public void BuildAtomicUpdaterScript_ProtectsStandaloneExeFolderAndDetectsSourceVsBundle()
+    {
+        var standaloneScript = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
+            waitPid: 4242,
+            stagedDir: @"C:\Apps\Stage\0.2.99",
+            targetExe: @"C:\Apps\HVR\HVR.exe",
+            workspaceDir: null);
+
+        Assert.Contains("Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force", standaloneScript);
+        Assert.Contains("$wsDst = ''", standaloneScript);
+
+        var bundleScript = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
+            waitPid: 4242,
+            stagedDir: @"C:\Apps\Stage\0.2.99",
+            targetExe: @"C:\Apps\HVR\HVR.exe",
+            workspaceDir: @"C:\Apps\HVR");
+
+        Assert.Contains("$wsDst = 'C:\\Apps\\HVR'", bundleScript);
+        Assert.Contains("ci --omit=dev --no-audit --no-fund", bundleScript);
+        Assert.Contains("apps\\web\\src\\App.tsx", bundleScript);
+    }
 }

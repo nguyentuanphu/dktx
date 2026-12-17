@@ -116,9 +116,9 @@ fi
 
 cd "$INSTALL_DIR"
 if [ -f "$INSTALL_DIR/apps/server/dist/src/index.js" ] && [ -f "$INSTALL_DIR/apps/web/dist/index.html" ] && [ ! -f "$INSTALL_DIR/apps/web/src/App.tsx" ]; then
-  npm ci --omit=dev
+  npm ci --omit=dev --no-audit --no-fund
 else
-  npm ci
+  npm ci --no-audit --no-fund
   npm run build
 fi
 

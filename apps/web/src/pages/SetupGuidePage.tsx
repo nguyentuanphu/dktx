@@ -284,6 +284,29 @@ export function SetupGuidePage({
     onNavigate('hnmo');
   };
 
+  const waitForRestartAndReload = () => {
+    window.setTimeout(() => {
+      let attempts = 0;
+      const timer = window.setInterval(async () => {
+        attempts += 1;
+        try {
+          const res = await fetch('/api/health', { cache: 'no-store' });
+          if (res.ok) {
+            window.clearInterval(timer);
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // Control plane is still restarting; keep waiting cleanly.
+        }
+        if (attempts >= 75) {
+          window.clearInterval(timer);
+          window.location.reload();
+        }
+      }, 1200);
+    }, 2000);
+  };
+
   const handleStepUpConfirm = async (proof: StepUpProof) => {
     if (!pendingDialog) return;
     setStepUpBusy(true);
@@ -319,7 +342,7 @@ export function SetupGuidePage({
           text: res.message,
         });
         if (res.restarted) {
-          window.setTimeout(() => window.location.reload(), 4000);
+          waitForRestartAndReload();
         }
       }
       setPendingDialog(null);
@@ -533,7 +556,7 @@ export function SetupGuidePage({
                       text: res.message,
                     });
                     if (res.ok) {
-                      window.setTimeout(() => window.location.reload(), 5500);
+                      waitForRestartAndReload();
                     }
                   } catch (err) {
                     setBanner({
