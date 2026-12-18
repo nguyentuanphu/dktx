@@ -2347,6 +2347,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     });
     assert.equal(nonPinnedManifestCheck.status.ok, false);
     assert.equal(nonPinnedManifestCheck.status.manifestVerified, false);
+    assert.match(nonPinnedManifestCheck.status.statusMessage, /key ID does not match/i);
 
     // Different key spoofing the pinned keyId in feed/manifest/sig must still fail cryptographic signature check
     const spoofedManBytes = Buffer.from(JSON.stringify({ ...manDoc, keyId: PINNED_HVR_KEY_ID }), 'utf8');
@@ -2388,6 +2389,51 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     });
     assert.equal(spoofedKeyIdCheck.status.ok, false);
     assert.equal(spoofedKeyIdCheck.status.manifestVerified, false);
+    assert.match(spoofedKeyIdCheck.status.statusMessage, /signature verification failed/i);
+
+    // Missing manifest.keyId returns clean validation failure instead of throwing
+    const { keyId: _omittedKeyId, ...manWithoutKeyId } = manDoc;
+    const missingKeyIdManBytes = Buffer.from(JSON.stringify(manWithoutKeyId), 'utf8');
+    const missingKeyIdSig = edSign(
+      null,
+      Buffer.concat([Buffer.from(HVR_MANIFEST_SIGN_DOMAIN, 'utf8'), missingKeyIdManBytes]),
+      privateKey,
+    ).toString('base64');
+    const missingKeyIdCheck = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      trustedPublicKeyPem: pubPem,
+      fetchImpl: (async (url: string) => {
+        if (url === 'https://hub.example/api/hvr/latest') {
+          return new Response(
+            JSON.stringify({
+              tag_name: '99.1.0',
+              key_id: keyId,
+              manifest_url: 'https://cdn.example/hvr/hvr-manifest.json',
+              signature_url: 'https://cdn.example/hvr/hvr-manifest.json.sig',
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === 'https://cdn.example/hvr/hvr-manifest.json') {
+          return new Response(missingKeyIdManBytes, { status: 200 });
+        }
+        if (url === 'https://cdn.example/hvr/hvr-manifest.json.sig') {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              algorithm: 'ed25519',
+              keyId,
+              signature: missingKeyIdSig,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+    });
+    assert.equal(missingKeyIdCheck.status.ok, false);
+    assert.equal(missingKeyIdCheck.status.manifestVerified, false);
+    assert.match(missingKeyIdCheck.status.statusMessage, /failed validation/i);
 
     // Item 10: HVR_RELEASE_PUBLIC_KEY override logs explicit security warning when used
     const prevOverride = process.env.HVR_RELEASE_PUBLIC_KEY;

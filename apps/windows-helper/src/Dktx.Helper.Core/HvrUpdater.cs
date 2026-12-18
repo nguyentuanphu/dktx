@@ -28,7 +28,7 @@ public sealed record HvrReleaseManifest(
     [property: JsonPropertyName("version")] string Version,
     [property: JsonPropertyName("releaseDate")] string ReleaseDate,
     [property: JsonPropertyName("commit")] string Commit,
-    [property: JsonPropertyName("keyId")] string KeyId,
+    [property: JsonPropertyName("keyId")] string? KeyId,
     [property: JsonPropertyName("lockfileSha256")] string? LockfileSha256,
     [property: JsonPropertyName("notes")] HvrManifestNotes? Notes,
     [property: JsonPropertyName("assets")] HvrManifestAssets Assets);
@@ -315,7 +315,8 @@ public static partial class HvrUpdater
             !string.Equals(manifest.ArtifactType, "hnmo-vps-remote", StringComparison.Ordinal) ||
             !string.Equals(manifest.Channel, "official", StringComparison.Ordinal) ||
             !string.Equals(manifest.Version, feed.TagName, StringComparison.Ordinal) ||
-            !string.Equals(manifest.KeyId, expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(manifest.KeyId) ||
+            !string.Equals(manifest.KeyId.Trim(), expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(manifest.LockfileSha256) ||
             !Sha256Regex().IsMatch(manifest.LockfileSha256) ||
             manifest.Assets?.WindowsZip is null ||

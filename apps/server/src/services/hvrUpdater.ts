@@ -377,7 +377,8 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     manifest.artifactType !== 'hnmo-vps-remote' ||
     manifest.channel !== 'official' ||
     manifest.version !== feed.tag_name ||
-    manifest.keyId.toLowerCase() !== expectedKeyId.toLowerCase()
+    typeof manifest.keyId !== 'string' ||
+    manifest.keyId.trim().toLowerCase() !== expectedKeyId.toLowerCase()
   ) {
     return makeFailure('Signed manifest contents failed validation.');
   }
