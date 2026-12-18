@@ -14,10 +14,10 @@ import {
 const execFileAsync = promisify(execFile);
 
 export const HVR_MANIFEST_SIGN_DOMAIN = 'HNMO-HVR-MANIFEST-V1\n';
-export const PINNED_HVR_KEY_ID = 'PLACEHOLDER-HVR-KEY-ID';
+export const PINNED_HVR_KEY_ID = '62602187510a3e9c';
 export const PINNED_HVR_PUBLIC_KEY_PEM =
   '-----BEGIN PUBLIC KEY-----\n' +
-  'PLACEHOLDER_SET_REAL_HVR_ED25519_PUBLIC_KEY_FROM_HUB\n' +
+  'MCowBQYDK2VwAyEAl4mhk1Uk0gFti4yeGJmCLaAzrhDrqxc3DqZ1MFD0nBw=\n' +
   '-----END PUBLIC KEY-----';
 
 const PLACEHOLDER_KEY_MARKER = 'PLACEHOLDER';

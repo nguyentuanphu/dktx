@@ -25,15 +25,15 @@ public static class Ed25519Verifier
     /// Dedicated HVR Ed25519 release key ID. Left as an explicit placeholder so auto-updates fail closed
     /// until the owner supplies the dedicated HVR public key created separately from HNMO's game release key.
     /// </summary>
-    public const string PinnedHvrKeyId = "PLACEHOLDER-HVR-KEY-ID";
+    public const string PinnedHvrKeyId = "62602187510a3e9c";
 
     /// <summary>
     /// Dedicated HVR Ed25519 SPKI public key PEM (isolated from HNMO's game release key).
-    /// Fails closed until replaced with the real HVR public key supplied by the owner.
+    /// Pinned to the live Hub HVR release public key (key ID 62602187510a3e9c).
     /// </summary>
     public const string PinnedHvrPublicKeyPem =
         "-----BEGIN PUBLIC KEY-----\n" +
-        "PLACEHOLDER_SET_REAL_HVR_ED25519_PUBLIC_KEY_FROM_HUB\n" +
+        "MCowBQYDK2VwAyEAl4mhk1Uk0gFti4yeGJmCLaAzrhDrqxc3DqZ1MFD0nBw=\n" +
         "-----END PUBLIC KEY-----";
 
     public static bool IsPlaceholderPublicKey(string? pemOrKeyId)
