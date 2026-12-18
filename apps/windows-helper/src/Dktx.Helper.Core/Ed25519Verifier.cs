@@ -22,8 +22,7 @@ public static class Ed25519Verifier
     ];
 
     /// <summary>
-    /// Dedicated HVR Ed25519 release key ID. Left as an explicit placeholder so auto-updates fail closed
-    /// until the owner supplies the dedicated HVR public key created separately from HNMO's game release key.
+    /// Dedicated HVR Ed25519 release key ID (<c>62602187510a3e9c</c>), isolated from HNMO's game release key.
     /// </summary>
     public const string PinnedHvrKeyId = "62602187510a3e9c";
 

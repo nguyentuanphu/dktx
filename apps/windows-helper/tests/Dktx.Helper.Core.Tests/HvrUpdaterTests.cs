@@ -159,6 +159,7 @@ public sealed class HvrUpdaterTests
             "https://hub.example/api/hvr/latest");
         Assert.False(nonPinnedSignerCheck.Ok);
         Assert.False(nonPinnedSignerCheck.ManifestVerified);
+        Assert.Contains("key ID", nonPinnedSignerCheck.StatusMessage, StringComparison.OrdinalIgnoreCase);
 
         // 1c. Compiled production pin rejects signature from a different key even when spoofing the pinned keyId
         var spoofedManifestBytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -224,6 +225,73 @@ public sealed class HvrUpdaterTests
             "https://hub.example/api/hvr/latest");
         Assert.False(spoofedPinCheck.Ok);
         Assert.False(spoofedPinCheck.ManifestVerified);
+        Assert.Contains("signature verification failed", spoofedPinCheck.StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 1d. Signed manifest missing manifest.keyId fails structural validation cleanly
+        var missingKeyIdManifestBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schemaVersion = 1,
+            artifactType = "hnmo-vps-remote",
+            channel = "official",
+            version = "0.2.15",
+            releaseDate = "2026-12-17",
+            commit = "abcdef12",
+            lockfileSha256 = lockSha256,
+            notes = new { en = "Missing keyId test" },
+            assets = new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = zipHash, size = 100 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = zipHash, size = goodZipBytes.Length },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = zipHash, size = 100 },
+            },
+        });
+        var missingKeyIdSignedPayload = Encoding.UTF8.GetBytes(HvrUpdater.ManifestSignDomain).Concat(missingKeyIdManifestBytes).ToArray();
+        var missingKeyIdSigJson = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schemaVersion = 1,
+            algorithm = "ed25519",
+            keyId = signer.KeyId,
+            signature = Convert.ToBase64String(signer.Sign(missingKeyIdSignedPayload)),
+        });
+        using var missingKeyIdHttp = new HttpClient(new StubHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            return path switch
+            {
+                "/api/hvr/latest" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        tag_name = "0.2.15",
+                        key_id = signer.KeyId,
+                        manifest_url = "https://cdn.example/hvr/hvr-manifest.json",
+                        signature_url = "https://cdn.example/hvr/hvr-manifest.json.sig",
+                        downloads = new
+                        {
+                            windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip",
+                            windows_exe = "https://cdn.example/hvr/HVR.exe",
+                        },
+                    })),
+                },
+                "/hvr/hvr-manifest.json" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(missingKeyIdManifestBytes),
+                },
+                "/hvr/hvr-manifest.json.sig" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(missingKeyIdSigJson),
+                },
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        }));
+        var missingKeyIdCheck = await HvrUpdater.CheckForUpdateAsync(
+            "0.2.0",
+            missingKeyIdHttp,
+            "https://hub.example/api/hvr/latest",
+            signer.PublicPem);
+        Assert.False(missingKeyIdCheck.Ok);
+        Assert.False(missingKeyIdCheck.ManifestVerified);
+        Assert.Contains("structural validation", missingKeyIdCheck.StatusMessage, StringComparison.OrdinalIgnoreCase);
 
         // 2. Verified update detected when running 0.2.0 against trusted key
         var check = await HvrUpdater.CheckForUpdateAsync(
