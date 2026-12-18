@@ -23,10 +23,14 @@ function computeKeyId(spkiPem) {
 }
 
 describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
-  it('fails closed when using the default placeholder config/hvr-key-id.txt pin', async () => {
-    assert.match(PINNED_HVR_KEY_ID, /PLACEHOLDER/i);
+  it('pins the dedicated live Hub HVR key ID in config/hvr-key-id.txt and still fails closed on placeholder pin files', async () => {
+    assert.equal(PINNED_HVR_KEY_ID, '62602187510a3e9c');
+    assert.equal(getExpectedHvrKeyId(DEFAULT_KEY_ID_PATH), '62602187510a3e9c');
+
     const workDir = fs.mkdtempSync(path.join(tmpdir(), 'dktx-sign-placeholder-'));
     try {
+      const placeholderPinPath = path.join(workDir, 'placeholder-key-id.txt');
+      fs.writeFileSync(placeholderPinPath, 'PLACEHOLDER-HVR-KEY-ID\n', 'utf8');
       fs.writeFileSync(
         path.join(workDir, 'release-meta.json'),
         JSON.stringify({
@@ -43,7 +47,7 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
           runSign({
             dir: workDir,
             hubUrl: 'https://hnmo.au',
-            keyIdPath: DEFAULT_KEY_ID_PATH,
+            keyIdPath: placeholderPinPath,
             oidcToken: 'stub.jwt.token',
           }),
         /placeholder/i,
