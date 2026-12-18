@@ -36,7 +36,7 @@ import {
 import { AuditLogger } from '../security/audit.js';
 import type { AuthenticatorTransportFuture } from '../security/auth.js';
 import { CryptoVault } from '../security/cryptoVault.js';
-import { withTransaction } from './database.js';
+import { checkpointWalTruncate, withTransaction } from './database.js';
 
 type Row = Record<string, unknown>;
 
@@ -1161,8 +1161,10 @@ export class OracleAccountsRepository {
     params.push(new Date().toISOString());
     params.push(id);
 
+    let scrubbedPreviousKey = false;
     withTransaction(this.db, () => {
       if (input.privateKeyPem !== undefined && input.privateKeyPem.trim().length > 0) {
+        scrubbedPreviousKey = true;
         // Explicitly scrub previous encrypted key before writing replacement ciphertext.
         this.db
           .prepare('UPDATE oracle_accounts SET private_key_pem_enc = NULL, has_private_key = 0 WHERE id = ?')
@@ -1176,6 +1178,9 @@ export class OracleAccountsRepository {
         .prepare(`UPDATE oracle_accounts SET ${sets.join(', ')} WHERE id = ?`)
         .run(...params);
     });
+    if (scrubbedPreviousKey) {
+      checkpointWalTruncate(this.db);
+    }
 
     return this.getAccountById(id);
   }
@@ -1196,7 +1201,7 @@ export class OracleAccountsRepository {
   }
 
   deleteAccount(id: string): boolean {
-    return withTransaction(this.db, () => {
+    const deleted = withTransaction(this.db, () => {
       const existing = this.db
         .prepare('SELECT key_fingerprint FROM oracle_accounts WHERE id = ?')
         .get(id) as { key_fingerprint: string } | undefined;
@@ -1221,21 +1226,32 @@ export class OracleAccountsRepository {
         .run(id);
       return Number(res.changes) > 0;
     });
+    if (deleted) {
+      checkpointWalTruncate(this.db);
+    }
+    return deleted;
   }
 
   /**
    * Sweeps expired unconsumed generated keys and clears any lingering ciphertext on consumed rows.
    */
   purgeExpiredGeneratedKeys(nowIso: string = new Date().toISOString()): number {
-    return withTransaction(this.db, () => {
-      this.db
+    let scrubbedOrDeleted = false;
+    const purgedCount = withTransaction(this.db, () => {
+      const nulled = this.db
         .prepare('UPDATE generated_oci_keys SET private_key_pem_enc = NULL WHERE consumed_at IS NOT NULL AND private_key_pem_enc IS NOT NULL')
         .run();
       const res = this.db
         .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NULL AND expires_at <= ?')
         .run(nowIso);
-      return Number(res.changes);
+      const count = Number(res.changes);
+      scrubbedOrDeleted = Number(nulled.changes) > 0 || count > 0;
+      return count;
     });
+    if (scrubbedOrDeleted) {
+      checkpointWalTruncate(this.db);
+    }
+    return purgedCount;
   }
 
   /**
@@ -1278,6 +1294,7 @@ export class OracleAccountsRepository {
         );
     });
 
+    checkpointWalTruncate(this.db);
     return {
       keyId,
       fingerprint: input.fingerprint.trim(),
@@ -1321,10 +1338,10 @@ export class OracleAccountsRepository {
     fingerprint: string;
     privateKeyPem: string;
   } {
-    return withTransaction(this.db, () => {
+    const pending = withTransaction(this.db, () => {
       const now = new Date().toISOString();
-      const pending = this.getPendingGeneratedKey(keyId);
-      if (!pending) {
+      const found = this.getPendingGeneratedKey(keyId);
+      if (!found) {
         throw new Error('Generated OCI key handle was not found, expired, or has already been consumed.');
       }
       const res = this.db
@@ -1337,8 +1354,10 @@ export class OracleAccountsRepository {
       if (Number(res.changes) !== 1) {
         throw new Error('Generated OCI key handle has already been consumed or expired.');
       }
-      return pending;
+      return found;
     });
+    checkpointWalTruncate(this.db);
+    return pending;
   }
 
   upsertCompartments(
@@ -2605,11 +2624,7 @@ export class DktxRepositories {
         this.db.prepare(`DELETE FROM ${table}`).run();
       }
     });
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Ignore checkpoint errors on in-memory test DBs.
-    }
+    checkpointWalTruncate(this.db);
   }
 }
 

@@ -259,16 +259,27 @@ public sealed class TrayApplicationContext : ApplicationContext
                 ShowTrayBalloon("HNMO VPS Remote (HVR)", "Local Control Plane & Helper running cleanly (zero CMD window).", ToolTipIcon.Info);
             }
         }
-        else if (openBrowserOnReady)
+        else
         {
-            _uiContext.Post(_ =>
+            if (!string.IsNullOrWhiteSpace(_localServer.LastMigrationWarningEn))
             {
-                MessageBox.Show(
-                    $"Could not auto-start local HVR Control Plane:\r\n{msg}\r\n\r\nIf connecting to a remote VPS over Tailscale, set your https://*.ts.net Dashboard URL in Connection & Pairing Settings.",
-                    "HNMO VPS Remote (HVR)",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
-            }, null);
+                ShowTrayBalloon(
+                    "HVR Data Migration Warning / Cảnh báo chuyển dữ liệu",
+                    $"{_localServer.LastMigrationWarningEn}\r\n{_localServer.LastMigrationWarningVi}",
+                    ToolTipIcon.Warning);
+            }
+
+            if (openBrowserOnReady)
+            {
+                _uiContext.Post(_ =>
+                {
+                    MessageBox.Show(
+                        $"Could not auto-start local HVR Control Plane:\r\n{msg}\r\n\r\nIf connecting to a remote VPS over Tailscale, set your https://*.ts.net Dashboard URL in Connection & Pairing Settings.",
+                        "HNMO VPS Remote (HVR)",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }, null);
+            }
         }
     }
 
@@ -295,6 +306,14 @@ public sealed class TrayApplicationContext : ApplicationContext
 
             if (!ok)
             {
+                if (!string.IsNullOrWhiteSpace(_localServer.LastMigrationWarningEn))
+                {
+                    ShowTrayBalloon(
+                        "HVR Data Migration Warning / Cảnh báo chuyển dữ liệu",
+                        $"{_localServer.LastMigrationWarningEn}\r\n{_localServer.LastMigrationWarningVi}",
+                        ToolTipIcon.Warning);
+                }
+
                 if (interactiveErrors)
                 {
                     _uiContext.Post(_ =>
@@ -425,6 +444,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _keysForm?.Close();
             _localServer.StopManagedServer();
             _vault.ClearAllKeys();
+            var legacyWorkspaceDataDir = _config.GetLegacyWorkspaceServerDataDirectory();
             var removed = _config.EraseAllLocalData();
             if (_startupMenuItem is not null)
             {
@@ -432,9 +452,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
             ShowTrayBalloon(
                 "HNMO VPS Remote (HVR)",
-                $"Erased {removed} local file(s) (HVR, legacy dktx-helper & local server DB/master.key). / Đã xóa {removed} file dữ liệu cục bộ.",
+                $"Erased {removed} local file(s) (HVR, legacy dktx-helper, workspace ./data & local server DB/master.key). / Đã xóa {removed} file dữ liệu cục bộ.",
                 ToolTipIcon.Info);
-            return (true, $"EN: Erased {removed} local file(s) across {_config.DataDirectory}, {_config.ManagedServerDataDirectory}, and {_config.LegacyDataDirectory}.\r\nVI: Đã xóa {removed} file dữ liệu cục bộ (gồm thư mục cũ dktx-helper và DB/master.key cục bộ).");
+            var wsNote = string.IsNullOrWhiteSpace(legacyWorkspaceDataDir) ? string.Empty : $", {legacyWorkspaceDataDir}";
+            return (true, $"EN: Erased {removed} local file(s) across {_config.DataDirectory}, {_config.ManagedServerDataDirectory}, {_config.LegacyDataDirectory}{wsNote}.\r\nVI: Đã xóa {removed} file dữ liệu cục bộ (gồm thư mục cũ dktx-helper, dữ liệu workspace cũ và DB/master.key cục bộ).");
         }
         catch (Exception ex)
         {

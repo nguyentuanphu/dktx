@@ -357,7 +357,7 @@ export function initSchema(db: DatabaseSync): void {
         CASE WHEN consumed_at IS NOT NULL THEN NULL ELSE private_key_pem_enc END,
         created_by_user_id,
         created_at,
-        COALESCE(datetime(created_at, '+1 hour'), created_at),
+        COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+1 hour'), created_at),
         consumed_at
       FROM generated_oci_keys;
       DROP TABLE generated_oci_keys;
@@ -392,6 +392,25 @@ export function initSchema(db: DatabaseSync): void {
   );
   if (!instanceCols.has('tailscale_node_id')) {
     db.exec('ALTER TABLE instances ADD COLUMN tailscale_node_id TEXT;');
+  }
+
+  if ((encCol && encCol.notnull === 1) || !hasExpires) {
+    checkpointWalTruncate(db);
+  }
+}
+
+/**
+ * Flushes and truncates the SQLite WAL back into the main database file so
+ * scrubbed ciphertext or wiped secret pages do not linger in `-wal`.
+ */
+export function checkpointWalTruncate(db: DatabaseSync): void {
+  if (db.isTransaction) {
+    return;
+  }
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors on in-memory test DBs or busy read handles.
   }
 }
 

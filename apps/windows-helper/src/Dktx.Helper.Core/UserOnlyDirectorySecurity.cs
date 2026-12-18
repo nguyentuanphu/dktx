@@ -18,6 +18,13 @@ public sealed record FolderSecurityReport(
     string Summary,
     IReadOnlyList<string> Issues);
 
+public sealed record LegacyServerDataMigrationResult(
+    bool Migrated,
+    bool Failed,
+    int MigratedFileCount,
+    string? WarningEn,
+    string? WarningVi);
+
 /// <summary>
 /// Enforces and audits user-only filesystem permissions for HVR.exe's local app data folder,
 /// plus clean deletion of persisted local state.
@@ -138,10 +145,34 @@ public static class UserOnlyDirectorySecurity
             Issues: issues);
     }
 
-    private static bool IsReparsePointOrSymlink(FileSystemInfo info) =>
-        (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null;
+    public static readonly string[] LegacyServerDataFileNames =
+    [
+        "dktx.sqlite",
+        "dktx.sqlite-wal",
+        "dktx.sqlite-shm",
+        "master.key",
+        "bootstrap.token",
+    ];
 
-    private static void EnsurePathContainedUnderRoot(string rootFullPath, string targetFullPath)
+    public static bool IsReparsePointOrSymlink(FileSystemInfo info)
+    {
+        if (info.LinkTarget is not null)
+        {
+            return true;
+        }
+
+        // On Windows, a non-existent FileSystemInfo returns Attributes == (FileAttributes)(-1),
+        // which has the ReparsePoint bit set.
+        if (!info.Exists)
+        {
+            return false;
+        }
+
+        var attrs = info.Attributes;
+        return attrs != (FileAttributes)(-1) && (attrs & FileAttributes.ReparsePoint) != 0;
+    }
+
+    public static void EnsurePathContainedUnderRoot(string rootFullPath, string targetFullPath)
     {
         var normalizedRoot = rootFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var normalizedTarget = Path.GetFullPath(targetFullPath);
@@ -154,6 +185,211 @@ public static class UserOnlyDirectorySecurity
         {
             throw new UnauthorizedAccessException($"Refusing path outside local data folder: '{normalizedTarget}'.");
         }
+    }
+
+    /// <summary>
+    /// On first start against a managed user-local <paramref name="targetServerDataDir"/>, migrates
+    /// legacy workspace server state (<c>dktx.sqlite</c>, <c>-wal</c>, <c>-shm</c>, <c>master.key</c>,
+    /// <c>bootstrap.token</c>) atomically and cleans up migrated legacy files.
+    /// If migration fails, the old folder is kept untouched and an EN/VI warning is returned.
+    /// </summary>
+    public static LegacyServerDataMigrationResult MigrateLegacyServerDataIfNeeded(
+        string? legacyServerDataDir,
+        string targetServerDataDir)
+    {
+        if (string.IsNullOrWhiteSpace(legacyServerDataDir) || string.IsNullOrWhiteSpace(targetServerDataDir))
+        {
+            return new LegacyServerDataMigrationResult(false, false, 0, null, null);
+        }
+
+        var srcRoot = Path.GetFullPath(legacyServerDataDir)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var dstRoot = Path.GetFullPath(targetServerDataDir)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(srcRoot, dstRoot, comparison))
+        {
+            return new LegacyServerDataMigrationResult(false, false, 0, null, null);
+        }
+
+        var srcDirInfo = new DirectoryInfo(srcRoot);
+        if (IsReparsePointOrSymlink(srcDirInfo))
+        {
+            return new LegacyServerDataMigrationResult(
+                false,
+                true,
+                0,
+                $"Refused to migrate legacy server data because '{srcRoot}' is a symbolic link or junction. The old folder was kept untouched.",
+                $"Từ chối chuyển dữ liệu server cũ vì '{srcRoot}' là symlink hoặc junction. Thư mục cũ vẫn được giữ nguyên.");
+        }
+
+        if (!srcDirInfo.Exists)
+        {
+            return new LegacyServerDataMigrationResult(false, false, 0, null, null);
+        }
+
+        var filesToMigrate = new List<(string FileName, string SrcPath)>();
+        foreach (var fileName in LegacyServerDataFileNames)
+        {
+            var srcPath = Path.GetFullPath(Path.Combine(srcRoot, fileName));
+            EnsurePathContainedUnderRoot(srcRoot, srcPath);
+            var fi = new FileInfo(srcPath);
+            if (IsReparsePointOrSymlink(fi))
+            {
+                return new LegacyServerDataMigrationResult(
+                    false,
+                    true,
+                    0,
+                    $"Refused to migrate legacy server file '{srcPath}' because it is a symbolic link. The old folder '{srcRoot}' was kept untouched.",
+                    $"Từ chối chuyển file dữ liệu server cũ '{srcPath}' vì là symbolic link. Thư mục cũ '{srcRoot}' vẫn được giữ nguyên.");
+            }
+
+            if (fi.Exists)
+            {
+                filesToMigrate.Add((fileName, srcPath));
+            }
+        }
+
+        if (filesToMigrate.Count == 0)
+        {
+            return new LegacyServerDataMigrationResult(false, false, 0, null, null);
+        }
+
+        if (File.Exists(dstRoot))
+        {
+            return new LegacyServerDataMigrationResult(
+                false,
+                true,
+                0,
+                $"Could not migrate legacy server data from '{srcRoot}' because destination '{dstRoot}' is occupied by a file. The old folder was kept untouched.",
+                $"Không thể chuyển dữ liệu server cũ từ '{srcRoot}' vì đường dẫn đích '{dstRoot}' đang là file. Thư mục cũ vẫn được giữ nguyên.");
+        }
+
+        var dstDirInfo = new DirectoryInfo(dstRoot);
+        if (IsReparsePointOrSymlink(dstDirInfo))
+        {
+            return new LegacyServerDataMigrationResult(
+                false,
+                true,
+                0,
+                $"Refused to migrate legacy server data because destination '{dstRoot}' is a symbolic link or junction. The old folder '{srcRoot}' was kept untouched.",
+                $"Từ chối chuyển dữ liệu server cũ vì thư mục đích '{dstRoot}' là symlink hoặc junction. Thư mục cũ '{srcRoot}' vẫn được giữ nguyên.");
+        }
+
+        if (File.Exists(Path.Combine(dstRoot, "dktx.sqlite")) ||
+            File.Exists(Path.Combine(dstRoot, "master.key")))
+        {
+            return new LegacyServerDataMigrationResult(false, false, 0, null, null);
+        }
+
+        var stagedTemps = new List<(string TempPath, string DstPath)>();
+        var movedDestinations = new List<string>();
+        var batchId = Guid.NewGuid().ToString("N");
+
+        try
+        {
+            EnsureUserOnlyDirectory(dstRoot);
+
+            foreach (var (fileName, srcPath) in filesToMigrate)
+            {
+                EnsurePathContainedUnderRoot(srcRoot, srcPath);
+                var tmpPath = Path.GetFullPath(Path.Combine(dstRoot, $".migrate-{batchId}-{fileName}"));
+                var dstPath = Path.GetFullPath(Path.Combine(dstRoot, fileName));
+                EnsurePathContainedUnderRoot(dstRoot, tmpPath);
+                EnsurePathContainedUnderRoot(dstRoot, dstPath);
+
+                using (var srcStream = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var dstStream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    srcStream.CopyTo(dstStream);
+                    dstStream.Flush(true);
+                }
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+
+                stagedTemps.Add((tmpPath, dstPath));
+            }
+
+            foreach (var (tmpPath, dstPath) in stagedTemps)
+            {
+                EnsurePathContainedUnderRoot(dstRoot, tmpPath);
+                EnsurePathContainedUnderRoot(dstRoot, dstPath);
+                File.Move(tmpPath, dstPath, overwrite: false);
+                movedDestinations.Add(dstPath);
+            }
+
+            EnsureUserOnlyDirectory(dstRoot);
+        }
+        catch (Exception ex)
+        {
+            foreach (var moved in movedDestinations)
+            {
+                try
+                {
+                    if (File.Exists(moved)) WipeAndDeleteFile(moved);
+                }
+                catch
+                {
+                    // Best-effort rollback of staged destinations.
+                }
+            }
+
+            foreach (var (tmpPath, _) in stagedTemps)
+            {
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch
+                {
+                    // Best-effort cleanup of temp staged files.
+                }
+            }
+
+            return new LegacyServerDataMigrationResult(
+                false,
+                true,
+                0,
+                $"Failed to migrate legacy server data from '{srcRoot}' to '{dstRoot}': {ex.Message}. Your existing folder '{srcRoot}' was kept untouched.",
+                $"Không thể chuyển dữ liệu server cũ từ '{srcRoot}' sang '{dstRoot}': {ex.Message}. Thư mục dữ liệu cũ '{srcRoot}' vẫn được giữ nguyên.");
+        }
+
+        foreach (var (_, srcPath) in filesToMigrate)
+        {
+            try
+            {
+                EnsurePathContainedUnderRoot(srcRoot, srcPath);
+                var fi = new FileInfo(srcPath);
+                if (fi.Exists && !IsReparsePointOrSymlink(fi))
+                {
+                    WipeAndDeleteFile(srcPath);
+                }
+            }
+            catch
+            {
+                // Ignore cleanup failure on legacy copies once target commit succeeded.
+            }
+        }
+
+        try
+        {
+            var remainingCheck = new DirectoryInfo(srcRoot);
+            if (remainingCheck.Exists &&
+                !IsReparsePointOrSymlink(remainingCheck) &&
+                !Directory.EnumerateFileSystemEntries(srcRoot).Any())
+            {
+                Directory.Delete(srcRoot, recursive: false);
+            }
+        }
+        catch
+        {
+            // Keep folder if unrelated entries or handle lock prevent removing empty directory.
+        }
+
+        return new LegacyServerDataMigrationResult(true, false, filesToMigrate.Count, null, null);
     }
 
     /// <summary>

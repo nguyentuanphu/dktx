@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -166,6 +168,89 @@ public sealed class HelperTraySecurityTests : IDisposable
         Assert.False(File.Exists(walFile));
         Assert.False(File.Exists(masterKey));
         Assert.False(Directory.Exists(legacyDir));
+    }
+
+    [Fact]
+    public async Task LocalServerManager_MigrationFailurePreservesOldFolderWithEnViWarning_AndEraseWipesWorkspaceDataWithGuards()
+    {
+        var wsRoot = Path.Combine(_tempRoot, "fake-workspace");
+        Directory.CreateDirectory(Path.Combine(wsRoot, "apps", "server", "dist", "src"));
+        Directory.CreateDirectory(Path.Combine(wsRoot, "apps", "web", "dist"));
+        Directory.CreateDirectory(Path.Combine(wsRoot, "packages", "shared"));
+        Directory.CreateDirectory(Path.Combine(wsRoot, "node_modules"));
+        File.WriteAllText(Path.Combine(wsRoot, "apps", "server", "package.json"), "{}");
+        File.WriteAllText(Path.Combine(wsRoot, "packages", "shared", "package.json"), "{}");
+        File.WriteAllText(Path.Combine(wsRoot, "apps", "server", "dist", "src", "index.js"), "// stub");
+        File.WriteAllText(Path.Combine(wsRoot, "apps", "web", "dist", "index.html"), "<html></html>");
+
+        var legacyWsDataDir = Path.Combine(wsRoot, "data");
+        Directory.CreateDirectory(legacyWsDataDir);
+        var dbPath = Path.Combine(legacyWsDataDir, "dktx.sqlite");
+        var walPath = Path.Combine(legacyWsDataDir, "dktx.sqlite-wal");
+        var keyPath = Path.Combine(legacyWsDataDir, "master.key");
+        var tokenPath = Path.Combine(legacyWsDataDir, "bootstrap.token");
+        File.WriteAllText(dbPath, "legacy-sqlite-db");
+        File.WriteAllText(walPath, "legacy-wal");
+        File.WriteAllText(keyPath, "legacy-master-key");
+        File.WriteAllText(tokenPath, "legacy-bootstrap-token");
+
+        var hvrDir = Path.Combine(_tempRoot, "HVR-Remote-Mig");
+        var serverDataDir = Path.Combine(hvrDir, "server-data");
+
+        // Allocate guaranteed unused loopback port so EnsureRunningAsync reaches local migration
+        int unusedPort;
+        using (var probeListener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probeListener.Start();
+            unusedPort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
+        }
+
+        using (var lockStream = new FileStream(keyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            using var serverMgr = new LocalServerManager();
+            var (ok, msg) = await serverMgr.EnsureRunningAsync(unusedPort, wsRoot, serverDataDir);
+            Assert.False(ok);
+            Assert.False(string.IsNullOrWhiteSpace(serverMgr.LastMigrationWarningEn));
+            Assert.False(string.IsNullOrWhiteSpace(serverMgr.LastMigrationWarningVi));
+            Assert.Contains("untouched", msg, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("giữ nguyên", msg, StringComparison.OrdinalIgnoreCase);
+            Assert.True(File.Exists(dbPath));
+            Assert.True(File.Exists(keyPath));
+            Assert.False(File.Exists(Path.Combine(serverDataDir, "dktx.sqlite")));
+        }
+
+        // Attach an external junction inside <workspaceRoot>\data and run HelperConfigStore.EraseAllLocalData()
+        var outsideDir = Path.Combine(_tempRoot, "outside-keep");
+        Directory.CreateDirectory(outsideDir);
+        var outsideFile = Path.Combine(outsideDir, "keep.txt");
+        File.WriteAllText(outsideFile, "MUST-SURVIVE");
+
+        var linkedInside = Path.Combine(legacyWsDataDir, "linked-outside");
+        var psi = new ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = $"/d /c mklink /J \"{linkedInside}\" \"{outsideDir}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using (var p = Process.Start(psi)!)
+        {
+            p.WaitForExit(5000);
+            Assert.Equal(0, p.ExitCode);
+        }
+
+        var store = new HelperConfigStore(hvrDir, new TestMockProtector(), legacyDataDirectory: string.Empty, serverDataDirectory: serverDataDir);
+        store.SetWorkspacePath(wsRoot);
+        Assert.Equal(Path.GetFullPath(legacyWsDataDir), store.GetLegacyWorkspaceServerDataDirectory());
+
+        var removed = store.EraseAllLocalData();
+        Assert.True(removed >= 4);
+        Assert.False(File.Exists(dbPath));
+        Assert.False(File.Exists(walPath));
+        Assert.False(File.Exists(keyPath));
+        Assert.False(File.Exists(tokenPath));
+        Assert.False(Directory.Exists(legacyWsDataDir));
+        Assert.Equal("MUST-SURVIVE", File.ReadAllText(outsideFile));
     }
 
     private static void RestoreOwnerWriteAccess(string rootPath)

@@ -30,6 +30,10 @@ public sealed class LocalServerManager : IDisposable
     public bool IsManagingChildProcess =>
         _managedProcess is not null && !SafeHasExited(_managedProcess);
 
+    public string? LastMigrationWarningEn { get; private set; }
+
+    public string? LastMigrationWarningVi { get; private set; }
+
     public IReadOnlyList<string> GetRecentLogs() => [.. _recentLogs];
 
     /// <summary>
@@ -199,9 +203,23 @@ public sealed class LocalServerManager : IDisposable
             }
 
             onProgress?.Invoke($"Starting HVR backend on port {localPort}...");
+            LastMigrationWarningEn = null;
+            LastMigrationWarningVi = null;
             var effectiveServerDataDir = !string.IsNullOrWhiteSpace(serverDataDirectory)
                 ? Path.GetFullPath(serverDataDirectory)
                 : Path.Combine(HelperConfigStore.GetDefaultDataDirectory(), "server-data");
+
+            var legacyWorkspaceDataDir = Path.Combine(workspaceRoot, "data");
+            var migration = Dktx.Helper.Core.UserOnlyDirectorySecurity.MigrateLegacyServerDataIfNeeded(
+                legacyWorkspaceDataDir,
+                effectiveServerDataDir);
+            if (migration.Failed)
+            {
+                LastMigrationWarningEn = migration.WarningEn;
+                LastMigrationWarningVi = migration.WarningVi;
+                return (false, $"{migration.WarningEn}\r\n{migration.WarningVi}");
+            }
+
             Dktx.Helper.Core.UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
                 effectiveServerDataDir,
                 out _,

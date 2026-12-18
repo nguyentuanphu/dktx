@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import {
   existsSync,
   lstatSync,
@@ -1055,6 +1056,104 @@ describe('Local folder ACL audits, generated OCI key isolation, & eraseAllLocalD
       assert.equal(repos.audit.verifyChain().checkedCount, 0);
     } finally {
       db.close();
+    }
+  });
+
+  it('migrates generated_oci_keys with ISO expires_at and checkpoints WAL after key scrubs', () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-db-mig-wal-'));
+    const dbPath = join(tmpDir, 'dktx.sqlite');
+    const walPath = `${dbPath}-wal`;
+    const vault = new CryptoVault(randomBytes(32));
+
+    try {
+      // Simulate pre-migration generated_oci_keys schema (NOT NULL private_key_pem_enc, no expires_at column)
+      const legacyDb = new DatabaseSync(dbPath);
+      const pendingPair = generateOciApiKeyPair();
+      const consumedPair = generateOciApiKeyPair();
+      const pendingEnc = vault.encrypt(pendingPair.privateKeyPem);
+      const consumedEnc = vault.encrypt(consumedPair.privateKeyPem);
+      const createdAt = new Date().toISOString();
+
+      try {
+        legacyDb.exec(`
+          PRAGMA journal_mode = WAL;
+          CREATE TABLE generated_oci_keys (
+            id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            public_key_pem TEXT NOT NULL,
+            private_key_pem_enc TEXT NOT NULL,
+            created_by_user_id TEXT,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT
+          );
+        `);
+        legacyDb
+          .prepare(
+            `INSERT INTO generated_oci_keys (id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, consumed_at)
+             VALUES (?, ?, ?, ?, NULL, ?, NULL)`,
+          )
+          .run('pending-legacy-key', pendingPair.fingerprint, pendingPair.publicKeyPem, pendingEnc, createdAt);
+        legacyDb
+          .prepare(
+            `INSERT INTO generated_oci_keys (id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, consumed_at)
+             VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+          )
+          .run('consumed-legacy-key', consumedPair.fingerprint, consumedPair.publicKeyPem, consumedEnc, createdAt, createdAt);
+      } finally {
+        legacyDb.close();
+      }
+
+      const migratedDb = openDatabase(dbPath);
+      try {
+        // Migration must truncate -wal after scrubbing consumed ciphertext
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+
+        const migratedRow = migratedDb
+          .prepare('SELECT expires_at, private_key_pem_enc FROM generated_oci_keys WHERE id = ?')
+          .get('pending-legacy-key') as { expires_at: string; private_key_pem_enc: string | null };
+        assert.match(migratedRow.expires_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        assert.ok(migratedRow.expires_at > new Date().toISOString());
+
+        const consumedMigrated = migratedDb
+          .prepare('SELECT private_key_pem_enc FROM generated_oci_keys WHERE id = ?')
+          .get('consumed-legacy-key') as { private_key_pem_enc: string | null };
+        assert.equal(consumedMigrated.private_key_pem_enc, null);
+
+        // Migrated pending key must still be consumable (not falsely purged as expired by string comparison)
+        const repos = new DktxRepositories(migratedDb, vault);
+        const pendingLoaded = repos.oracleAccounts.getPendingGeneratedKey('pending-legacy-key');
+        assert.ok(pendingLoaded);
+        assert.equal(pendingLoaded.privateKeyPem, pendingPair.privateKeyPem);
+
+        const consumed = repos.oracleAccounts.consumeGeneratedKey('pending-legacy-key');
+        assert.equal(consumed.privateKeyPem, pendingPair.privateKeyPem);
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+
+        // Create account, rotate key, delete account -> each scrub checkpoints WAL back to 0 bytes
+        const account = repos.oracleAccounts.createAccount({
+          label: 'WAL Checkpoint Tenancy',
+          tenancyOcid: 'ocid1.tenancy.oc1..waltest111',
+          userOcid: 'ocid1.user.oc1..waltest222',
+          homeRegion: 'ap-singapore-1',
+          keyFingerprint: pendingPair.fingerprint,
+          privateKeyPem: consumed.privateKeyPem,
+          providerMode: 'oci',
+        });
+
+        const nextPair = generateOciApiKeyPair();
+        repos.oracleAccounts.updateAccount(account.id, {
+          keyFingerprint: nextPair.fingerprint,
+          privateKeyPem: nextPair.privateKeyPem,
+        });
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+
+        assert.equal(repos.oracleAccounts.deleteAccount(account.id), true);
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+      } finally {
+        migratedDb.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

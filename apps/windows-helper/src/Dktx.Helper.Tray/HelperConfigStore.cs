@@ -38,6 +38,7 @@ public sealed class HelperConfigStore
     private readonly string _settingsPath;
     private readonly string _knownHostsPath;
     private readonly ISecretProtector _protector;
+    private readonly string? _legacyWorkspaceDataDirOverride;
     private readonly Lock _sync = new();
 
     private StoredSettings _settings = new();
@@ -47,7 +48,8 @@ public sealed class HelperConfigStore
         string dataDirectory,
         ISecretProtector protector,
         string? legacyDataDirectory = null,
-        string? serverDataDirectory = null)
+        string? serverDataDirectory = null,
+        string? legacyWorkspaceDataDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory))
         {
@@ -61,6 +63,9 @@ public sealed class HelperConfigStore
         ManagedServerDataDirectory = !string.IsNullOrWhiteSpace(serverDataDirectory)
             ? Path.GetFullPath(serverDataDirectory)
             : Path.Combine(DataDirectory, "server-data");
+        _legacyWorkspaceDataDirOverride = legacyWorkspaceDataDirectory is not null
+            ? (string.IsNullOrWhiteSpace(legacyWorkspaceDataDirectory) ? string.Empty : Path.GetFullPath(legacyWorkspaceDataDirectory))
+            : null;
 
         MigrateLegacyDataDirectoryIfNeeded(DataDirectory, LegacyDataDirectory);
 
@@ -92,6 +97,38 @@ public sealed class HelperConfigStore
     public string ManagedServerDataDirectory { get; }
 
     public string VaultFilePath { get; }
+
+    public string? GetLegacyWorkspaceServerDataDirectory()
+    {
+        lock (_sync)
+        {
+            return ResolveLegacyWorkspaceServerDataDirectoryLocked();
+        }
+    }
+
+    private string? ResolveLegacyWorkspaceServerDataDirectoryLocked()
+    {
+        if (_legacyWorkspaceDataDirOverride is not null)
+        {
+            return string.IsNullOrWhiteSpace(_legacyWorkspaceDataDirOverride)
+                ? null
+                : _legacyWorkspaceDataDirOverride;
+        }
+
+        if (string.IsNullOrWhiteSpace(_settings.WorkspacePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.GetFullPath(Path.Combine(_settings.WorkspacePath, "data"));
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public FolderSecurityReport? StartupFolderSecurityReport { get; private set; }
 
@@ -379,31 +416,53 @@ public sealed class HelperConfigStore
     {
         lock (_sync)
         {
+            var legacyWorkspaceDataDir = ResolveLegacyWorkspaceServerDataDirectoryLocked();
+
             _knownHosts.Clear();
             _settings = new StoredSettings();
             SetStartWithWindowsEnabled(false);
 
             var removed = 0;
+            var wipedRoots = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+            void WipeCandidateRoot(string? rawPath, bool deleteEmptyLegacyDirectory)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath))
+                {
+                    return;
+                }
+
+                var fullPath = Path.GetFullPath(rawPath)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!wipedRoots.Add(fullPath))
+                {
+                    return;
+                }
+
+                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(fullPath);
+
+                if (deleteEmptyLegacyDirectory && Directory.Exists(fullPath))
+                {
+                    var dirInfo = new DirectoryInfo(fullPath);
+                    if (!UserOnlyDirectorySecurity.IsReparsePointOrSymlink(dirInfo))
+                    {
+                        try
+                        {
+                            Directory.Delete(fullPath, recursive: false);
+                        }
+                        catch
+                        {
+                            // Ignore if OS holds directory handle or non-empty files remain.
+                        }
+                    }
+                }
+            }
+
             // Wipe separate managed Control Plane server data folder first if distinct from DataDirectory.
-            if (!string.IsNullOrWhiteSpace(ManagedServerDataDirectory))
-            {
-                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(ManagedServerDataDirectory);
-            }
-
-            removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(DataDirectory);
-
-            if (!string.IsNullOrWhiteSpace(LegacyDataDirectory) && Directory.Exists(LegacyDataDirectory))
-            {
-                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(LegacyDataDirectory);
-                try
-                {
-                    Directory.Delete(LegacyDataDirectory, recursive: false);
-                }
-                catch
-                {
-                    // Ignore if OS holds directory handle.
-                }
-            }
+            WipeCandidateRoot(ManagedServerDataDirectory, deleteEmptyLegacyDirectory: false);
+            WipeCandidateRoot(DataDirectory, deleteEmptyLegacyDirectory: false);
+            WipeCandidateRoot(LegacyDataDirectory, deleteEmptyLegacyDirectory: true);
+            WipeCandidateRoot(legacyWorkspaceDataDir, deleteEmptyLegacyDirectory: true);
 
             return removed;
         }

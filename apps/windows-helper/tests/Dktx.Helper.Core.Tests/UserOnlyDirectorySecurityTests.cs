@@ -277,4 +277,99 @@ public sealed class UserOnlyDirectorySecurityTests : IDisposable
 
         Directory.CreateSymbolicLink(linkPath, targetPath);
     }
+
+    [Fact]
+    public void MigrateLegacyServerDataIfNeeded_MigratesAllServerFilesOnFirstStartAndIsIdempotent()
+    {
+        var wsRoot = Path.Combine(_tempDir, "legacy-ws");
+        var legacyDataDir = Path.Combine(wsRoot, "data");
+        var serverDataDir = Path.Combine(_tempDir, "HVR-Remote", "server-data");
+        Directory.CreateDirectory(legacyDataDir);
+
+        File.WriteAllText(Path.Combine(legacyDataDir, "dktx.sqlite"), "sqlite-main-bytes");
+        File.WriteAllText(Path.Combine(legacyDataDir, "dktx.sqlite-wal"), "wal-bytes");
+        File.WriteAllText(Path.Combine(legacyDataDir, "dktx.sqlite-shm"), "shm-bytes");
+        File.WriteAllText(Path.Combine(legacyDataDir, "master.key"), "master-key-bytes");
+        File.WriteAllText(Path.Combine(legacyDataDir, "bootstrap.token"), "bootstrap-token-bytes");
+
+        var firstRun = UserOnlyDirectorySecurity.MigrateLegacyServerDataIfNeeded(legacyDataDir, serverDataDir);
+        Assert.True(firstRun.Migrated, $"{firstRun.WarningEn} | {firstRun.WarningVi}");
+        Assert.False(firstRun.Failed);
+        Assert.Equal(5, firstRun.MigratedFileCount);
+        Assert.Null(firstRun.WarningEn);
+        Assert.Null(firstRun.WarningVi);
+
+        Assert.Equal("sqlite-main-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite")));
+        Assert.Equal("wal-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite-wal")));
+        Assert.Equal("shm-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite-shm")));
+        Assert.Equal("master-key-bytes", File.ReadAllText(Path.Combine(serverDataDir, "master.key")));
+        Assert.Equal("bootstrap-token-bytes", File.ReadAllText(Path.Combine(serverDataDir, "bootstrap.token")));
+        Assert.False(Directory.Exists(legacyDataDir));
+
+        // Second start: even if an unexpected legacy file appears, existing initialized server-data is never overwritten
+        Directory.CreateDirectory(legacyDataDir);
+        File.WriteAllText(Path.Combine(legacyDataDir, "dktx.sqlite"), "stale-overwrite-attempt");
+        var secondRun = UserOnlyDirectorySecurity.MigrateLegacyServerDataIfNeeded(legacyDataDir, serverDataDir);
+        Assert.False(secondRun.Migrated);
+        Assert.False(secondRun.Failed);
+        Assert.Equal("sqlite-main-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite")));
+    }
+
+    [Fact]
+    public void MigrateLegacyServerDataIfNeeded_WhenLockedOrSymlink_KeepsOldFolderAndReturnsEnViWarnings()
+    {
+        var wsRoot = Path.Combine(_tempDir, "fail-ws");
+        var legacyDataDir = Path.Combine(wsRoot, "data");
+        var serverDataDir = Path.Combine(_tempDir, "HVR-Remote-Fail", "server-data");
+        Directory.CreateDirectory(legacyDataDir);
+
+        var dbPath = Path.Combine(legacyDataDir, "dktx.sqlite");
+        var keyPath = Path.Combine(legacyDataDir, "master.key");
+        File.WriteAllText(dbPath, "sqlite-existing");
+        File.WriteAllText(keyPath, "master-existing");
+
+        // Hold exclusive read/write lock on master.key after dktx.sqlite succeeds to force partial-stage rollback
+        using (var exclusiveLock = new FileStream(keyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var blocked = UserOnlyDirectorySecurity.MigrateLegacyServerDataIfNeeded(legacyDataDir, serverDataDir);
+            Assert.False(blocked.Migrated);
+            Assert.True(blocked.Failed);
+            Assert.False(string.IsNullOrWhiteSpace(blocked.WarningEn));
+            Assert.False(string.IsNullOrWhiteSpace(blocked.WarningVi));
+            Assert.Contains("untouched", blocked.WarningEn, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("giữ nguyên", blocked.WarningVi, StringComparison.OrdinalIgnoreCase);
+
+            // Both legacy files remain and destination contains zero partial/stale files
+            Assert.True(File.Exists(dbPath));
+            Assert.True(File.Exists(keyPath));
+            Assert.False(File.Exists(Path.Combine(serverDataDir, "dktx.sqlite")));
+            Assert.False(File.Exists(Path.Combine(serverDataDir, "master.key")));
+            if (Directory.Exists(serverDataDir))
+            {
+                Assert.Empty(Directory.GetFiles(serverDataDir, ".migrate-*"));
+            }
+        }
+
+        // Symlink / junction guard refuses symlinked legacy data folder without copying target data
+        var outsideDir = Path.Combine(_tempDir, "outside-legacy-target");
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllText(Path.Combine(outsideDir, "master.key"), "outside-secret");
+
+        var linkedLegacyDir = Path.Combine(_tempDir, "linked-ws", "data");
+        Directory.CreateDirectory(Path.GetDirectoryName(linkedLegacyDir)!);
+        CreateDirectoryLinkSafe(linkedLegacyDir, outsideDir);
+
+        var symlinkTargetDir = Path.Combine(_tempDir, "HVR-Remote-Symlink", "server-data");
+        var symlinkBlocked = UserOnlyDirectorySecurity.MigrateLegacyServerDataIfNeeded(linkedLegacyDir, symlinkTargetDir);
+        Assert.False(symlinkBlocked.Migrated);
+        Assert.True(symlinkBlocked.Failed);
+        Assert.False(string.IsNullOrWhiteSpace(symlinkBlocked.WarningEn));
+        Assert.False(string.IsNullOrWhiteSpace(symlinkBlocked.WarningVi));
+        Assert.False(File.Exists(Path.Combine(symlinkTargetDir, "master.key")));
+        Assert.Equal("outside-secret", File.ReadAllText(Path.Combine(outsideDir, "master.key")));
+
+        // Clean up junction safely without touching outsideDir
+        UserOnlyDirectorySecurity.EraseLocalDataDirectory(linkedLegacyDir);
+        Assert.True(File.Exists(Path.Combine(outsideDir, "master.key")));
+    }
 }
