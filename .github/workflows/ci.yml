@@ -106,6 +106,9 @@ jobs:
     needs: [node-workspace, windows-helper]
     if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')) && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' }}
     environment: hvr-release
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     env:
       HUB_URL: ${{ vars.HUB_URL || 'https://hnmo.au' }}
@@ -142,34 +145,45 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           node scripts/package-hvr-release.mjs --tag "$tag" --commit "$GITHUB_SHA"
 
-      - name: Check Cloudflare R2 & Hub release secrets
+      - name: Check Cloudflare R2 secrets
         id: secrets_check
         env:
           DKTX_R2_ACCOUNT_ID: ${{ secrets.DKTX_R2_ACCOUNT_ID }}
           DKTX_R2_BUCKET: ${{ secrets.DKTX_R2_BUCKET }}
           DKTX_R2_ACCESS_KEY_ID: ${{ secrets.DKTX_R2_ACCESS_KEY_ID }}
           DKTX_R2_SECRET_ACCESS_KEY: ${{ secrets.DKTX_R2_SECRET_ACCESS_KEY }}
-          HVR_PUBLISH_KEY: ${{ secrets.HVR_PUBLISH_KEY }}
-          HVR_EXPECTED_KEY_ID: ${{ vars.HVR_EXPECTED_KEY_ID || '' }}
         run: |
           missing=()
-          for name in DKTX_R2_ACCOUNT_ID DKTX_R2_BUCKET DKTX_R2_ACCESS_KEY_ID DKTX_R2_SECRET_ACCESS_KEY HVR_PUBLISH_KEY; do
+          for name in DKTX_R2_ACCOUNT_ID DKTX_R2_BUCKET DKTX_R2_ACCESS_KEY_ID DKTX_R2_SECRET_ACCESS_KEY; do
             if [ -z "${!name:-}" ]; then missing+=("$name"); fi
           done
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "ready=0" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Cloudflare R2 upload & auto-update publish until repository/environment secrets are configured: ${missing[*]} (HUB_URL=${HUB_URL})."
+            echo "::notice::Skipping Cloudflare R2 upload & Hub release publish until R2 environment secrets are configured: ${missing[*]} (HUB_URL=${HUB_URL})."
           else
             echo "ready=1" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Request GitHub OIDC token for Hub sign
+        id: oidc_sign
+        if: steps.secrets_check.outputs.ready == '1'
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::GitHub OIDC token request variables are unavailable (requires id-token: write on non-fork branch)." >&2
+            exit 1
+          fi
+          sep='?'; case "${ACTIONS_ID_TOKEN_REQUEST_URL}" in *\?*) sep='&' ;; esac
+          audience="${HUB_URL%/}"
+          token_json="$(curl -fsSL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}")"
+          oidc_token="$(printf '%s' "$token_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const v=typeof d.value==='string'?d.value.trim():''; if(!/^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$/.test(v)) process.exit(1); process.stdout.write(v);")"
+          echo "::add-mask::$oidc_token"
+          printf 'token=%s\n' "$oidc_token" >> "$GITHUB_OUTPUT"
+
       - name: Sign HVR manifest via dedicated HVR Ed25519 key
         if: steps.secrets_check.outputs.ready == '1'
         env:
-          HVR_PUBLISH_KEY: ${{ secrets.HVR_PUBLISH_KEY }}
-          HVR_EXPECTED_KEY_ID: ${{ vars.HVR_EXPECTED_KEY_ID || '' }}
+          HVR_OIDC_TOKEN: ${{ steps.oidc_sign.outputs.token }}
         run: |
-          [ -z "$HVR_PUBLISH_KEY" ] || echo "::add-mask::$HVR_PUBLISH_KEY"
           msg="$(git log -1 --pretty=%s)"
           HVR_NOTES_EN="$msg" HVR_NOTES_VI="$msg" node scripts/sign-and-publish-hvr.mjs sign --dir dist/release
 
@@ -194,8 +208,23 @@ jobs:
             aws s3 cp "dist/release/${meta}" "${prefix}/${meta}" --content-type application/json --endpoint-url "$endpoint" --no-progress --only-show-errors
           done
 
+      - name: Request GitHub OIDC token for Hub publish
+        id: oidc_publish
+        if: steps.secrets_check.outputs.ready == '1'
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::GitHub OIDC token request variables are unavailable (requires id-token: write on non-fork branch)." >&2
+            exit 1
+          fi
+          sep='?'; case "${ACTIONS_ID_TOKEN_REQUEST_URL}" in *\?*) sep='&' ;; esac
+          audience="${HUB_URL%/}"
+          token_json="$(curl -fsSL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}")"
+          oidc_token="$(printf '%s' "$token_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const v=typeof d.value==='string'?d.value.trim():''; if(!/^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$/.test(v)) process.exit(1); process.stdout.write(v);")"
+          echo "::add-mask::$oidc_token"
+          printf 'token=%s\n' "$oidc_token" >> "$GITHUB_OUTPUT"
+
       - name: Publish HVR release to Hub (/api/hvr/publish)
         if: steps.secrets_check.outputs.ready == '1'
         env:
-          HVR_PUBLISH_KEY: ${{ secrets.HVR_PUBLISH_KEY }}
+          HVR_OIDC_TOKEN: ${{ steps.oidc_publish.outputs.token }}
         run: node scripts/sign-and-publish-hvr.mjs publish --dir dist/release
