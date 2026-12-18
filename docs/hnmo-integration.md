@@ -1,20 +1,25 @@
 # dktx and HNMO: how they connect
 
-Status: owner decisions updated (17-18 Dec 2026). HNMO keeps its own login; `dktx` opens it as a paired revocable device and supports both Mode T (Tailscale) and Mode N ("nothing installed" Cloudflare Tunnel + Access) with zero files or helper apps on the owner's personal PC.
+Status: owner decisions updated (17-18 Dec 2026). HNMO keeps its own login; `dktx` opens it as a paired revocable device and supports **all three ways to run**: (1) portable `HVR.exe` on Windows PC (local control plane), (2) 24/7 Linux VPS via Mode T (Tailscale) and/or Mode N ("nothing installed" Cloudflare Tunnel + Access), or (3) both at once.
 
 ## Split of work
-- **dktx** manages machines: Oracle accounts, VPS state, start/stop/snapshot, in-browser SSH (`xterm.js`), in-browser RDP (via a gateway on the `dktx` VPS), resources, cost, Tailscale / Cloudflare Access connectivity, alerts, audit log.
+- **dktx** manages machines: Oracle accounts, VPS state, start/stop/snapshot, SSH (`HVR.exe` / `xterm.js`), RDP (`HVR.exe` native `mstsc.exe` on PC, plus an additive browser RDP gateway on the `dktx` Linux VPS for Mode N and devices without `HVR.exe`), resources, cost, Tailscale / Cloudflare Access connectivity, alerts, audit log.
 - **HNMO** manages the game: all four realms (`S6.3`, `S9`, `Arena`, `Classic 0.97d`), players, backups, updates, logs, maintenance, game alerts. Its admin panel and its own login stay as they are.
 
-## Three layers
-1. **Network (two full modes, Mode T + Mode N).**
+## Three ways to run & Three layers
+- **Supported run modes:**
+  1. **`HVR.exe` on Windows PC (portable local):** Zero installer; runs the local control plane and tray helper on the PC, keeping its own SQLite database, AES-256-GCM encrypted vault, and Tailscale state in `HVR.exe`'s own user-only app data folder (**explicit owner exception** to the "no files on PC" rule, strictly for `HVR.exe`'s own app data). Continuous background alerts run 24/7 only on the VPS.
+  2. **24/7 Linux VPS (`Mode T` and/or `Mode N`):** Runs continuously on the Linux VPS with VPS-stored DB/vault/Tailscale state and 24/7 alerting.
+  3. **Both at once:** Keep portable `HVR.exe` on the PC alongside the 24/7 Linux VPS.
+
+1. **Network (Mode T + Mode N + local `HVR.exe`).**
    - `dktx` runs 24/7 on a Linux VPS inside the owner's tailnet (`100.64.0.0/10` / `*.ts.net`). Neither `dktx` nor VPS SSH/RDP/HNMO opens management ports to the public internet.
-   - **Mode T (Tailscale -- main network):** the owner's phone and home PC join the tailnet (signing in to the Tailscale app only; no key files) and open `dktx` via Tailscale HTTPS (`*.ts.net`).
+   - **Mode T (Tailscale -- main network):** the owner's phone and home PC join the tailnet (signing in to the Tailscale app only; no manual key files) and open `dktx` via Tailscale HTTPS (`*.ts.net`).
    - **Mode N ("nothing installed" -- complete mode, not just a fallback):** every `dktx` feature works from any browser (including work PCs or unmanaged browsers) with zero client software installed. Traffic travels Browser -> Cloudflare Access (Google/email + 2FA) -> outbound-only Cloudflare Tunnel to `dktx` on the Linux VPS, where `dktx` enforces its own passkey session behind Access (two locks) and verifies `Cf-Access-Jwt-Assertion` (team audience tag and signing certs).
    - Mode T and Mode N can both run at once; a `Settings` switch turns Mode N off (stopping the tunnel so the public hostname returns nothing / no listener).
    - **Tailscale sharing boundary (required):** friends are **never** invited to the tailnet. For a home-hosted game, the host uses Tailscale **"Share"** of that single game machine only.
-   - **Tailscale ACL tags:** `tag:mgmt` covers `dktx`, VPS SSH/RDP, and admin panels (reachable only by `autogroup:owner` or the owner's user); `tag:game` exposes only game/web ports to shared users; default deny for everything else. `dktx` generates this ACL JSON (Copy button -- never a file) and checks live ACLs via the Tailscale API when a read-only token is configured, warning if `tag:mgmt` is reachable by anyone else.
-   - **Browser RDP & SSH (no `HVR.exe` on the owner's PC):** SSH uses `xterm.js` in the browser through `dktx`; RDP runs in the browser through a gateway on the `dktx` VPS reachable only through `dktx` / Tailscale (over Mode T or Mode N).
+   - **Tailscale ACL tags:** `tag:mgmt` covers `dktx`, VPS SSH/RDP, and admin panels (reachable only by `autogroup:owner` or the owner's user); `tag:game` exposes only game/web ports to shared users; default deny for everything else. `dktx` generates this ACL JSON (Copy button -- never a manual file) and checks live ACLs via the Tailscale API when a read-only token is configured, warning if `tag:mgmt` is reachable by anyone else.
+   - **SSH & RDP across modes (keeping `HVR.exe`):** `HVR.exe` stays supported on the PC (native `mstsc.exe` + local SSH/AdminPanel tunnels). As an **addition** (not a replacement) for Mode N and for devices without `HVR.exe`, `dktx` provides browser `xterm.js` SSH and a browser RDP gateway on the `dktx` Linux VPS reachable only through `dktx` / Tailscale.
    - **Mode N HNMO admin-panel proxying & step-up gate:** `dktx` proxies paired HNMO admin panels strictly over the VPS private link to paired hosts (no open proxy; HNMO's own login stays required). Dangerous actions (stop/delete VPS, firewall changes, starting SSH/RDP sessions, HNMO update/restore/emergency lock) are available in full and require a **fresh second factor inside `dktx`** (passkey or TOTP within the last 5 minutes) plus **typing the machine name**.
 2. **Identity.** HNMO has its own login. `dktx` is paired to each HNMO host once (one-time code or QR shown on the host) and then holds its own revocable device key with a role: view only, operator, administrator. Dangerous actions require typing the machine name and a fresh second factor (within 5 minutes).
 3. **Contract.** HNMO publishes a versioned management API covering all four realms (**S6.3**, **S9**, **Arena**, and **Classic 0.97d**) per realm (`status`, `players`, `backups`, `logs`, `updates`), with `realm` as an explicit field. `dktx` calls only that API and never reads HNMO files or its database. Both repos run a contract test.
@@ -36,7 +41,13 @@ A machine card per VPS. A machine that runs HNMO shows a game server card (state
 - Versioned management API covering all four realms (**S6.3**, **S9**, **Arena**, and **Classic 0.97d**) per realm (`status`, `players`, `backups`, `logs`) with `realm` as an explicit field, plus a contract test shared with `dktx`.
 
 ## Safety rules
-- **Owner PC rule:** nothing is created, downloaded, or required to be installed on the owner's personal PC (no key files, no downloads, and no `HVR.exe`/local helper required on the owner's PC); Mode T uses Tailscale login only and Mode N requires zero client apps.
+- **Owner PC rule & `HVR.exe` exception:** nothing is created or downloaded by hand on the owner's personal PC (never create or download key files); all manual secrets/keys are generated inside services and pasted web-to-web. The **only approved exception** on the PC is portable **`HVR.exe`'s own app data** (local SQLite DB, encrypted vault, and Tailscale state), protected with:
+  - Vault encrypted at rest (AES-256-GCM + Windows DPAPI);
+  - User-only file/folder ACL permissions on `HVR.exe`'s app data folder;
+  - Code signing when available, and Hub-signed Ed25519 + SHA-256 checksum verification on every HVR update;
+  - An **"Erase local data"** button in Settings.
+- **24/7 alerting boundary:** background alert monitoring runs 24/7 only on the Linux VPS deployment (local `HVR.exe` pauses checks when closed).
+- **Zero-install browser guarantee (Mode N):** Mode N still requires zero software or files on any browser device (`HVR.exe` is never needed on work/unmanaged PCs).
 - **Tailscale isolation:** friends are never added to the tailnet; `tag:mgmt` is strictly restricted to the owner (`autogroup:owner` / owner user) and monitored by `dktx`'s live ACL audit check; home game sharing uses single-machine Share (`tag:game`).
 - **Two locks in Mode N:** Cloudflare Access (Google/email + 2FA) + `Cf-Access-Jwt-Assertion` signature/audience verification in `dktx` + `dktx` passkey session. Requests missing valid Access JWTs are refused when Mode N is active; disabling Mode N stops the tunnel listener completely.
 - **Oracle API keys:** generated inside `dktx` (never via Oracle's *"Generate key pair"* download); `dktx` stores the private key encrypted and shows only the public key for pasting into Oracle Console (*"Paste a public key"*). Keys are read-only by default, least privilege, one per Oracle account (verify current Oracle documentation for what can be granted and what the free tier allows).

@@ -1,29 +1,33 @@
-# Private Network & Zero-Client Access Guide (Mode T: Tailscale + Mode N: Cloudflare Tunnel & Access)
+# Private Network & Zero-Client Access Guide (Mode T: Tailscale + Mode N: Cloudflare Tunnel & Access + Portable `HVR.exe`)
 
-This guide covers deploying `dktx` on your 24/7 **Linux VPS** with **zero public management ports** and two complete, coexisting access modes (pick either mode per device, or disable Mode N whenever unwanted):
+This guide covers all **three supported ways to run `dktx`** with **zero public management ports**:
 
-- **Mode T (Tailscale -- main private mesh):** Your phone and home PC sign in to the Tailscale app (no key files) and reach `dktx`, SSH/RDP gateways, and paired HNMO hosts over encrypted `*.ts.net` HTTPS / `100.64.0.0/10`.
-- **Mode N ("Nothing Installed" -- complete Cloudflare Tunnel + Access mode):** Every `dktx` feature works from any browser (including work PCs with zero client software installed) through **Cloudflare Access** -> **outbound-only Cloudflare Tunnel** -> **`dktx` (`Cf-Access-Jwt-Assertion` + passkey session)**, with browser `xterm.js` SSH, browser RDP gateway, and private-link HNMO admin-panel proxying.
+1. **Portable `HVR.exe` on Windows PC (local control plane):** Zero install; stores its own local SQLite DB, encrypted vault, DPAPI-protected local keys, and Tailscale state in a user-only app data folder (`HVR.exe`'s own app data is an explicit owner exception to the "no PC files" rule; includes Hub-signed SHA-256 update verification and a **Settings -> Erase local data** button; see `docs/SETUP_GUIDE.md`).
+2. **24/7 Linux VPS (`Mode T` and/or `Mode N`):** Keeps its DB, `master.key`, Tailscale state, and Mode N config on the Linux VPS and runs **24/7 continuous monitoring & alerts**:
+   - **Mode T (Tailscale -- main private mesh):** Your phone and home PC sign in to the Tailscale app (no manual key files) and reach `dktx`, SSH/RDP, and paired HNMO hosts over encrypted `*.ts.net` HTTPS / `100.64.0.0/10`.
+   - **Mode N ("Nothing Installed" -- complete Cloudflare Tunnel + Access mode):** Every `dktx` feature works from any browser (including work PCs with zero client software installed) through **Cloudflare Access** -> **outbound-only Cloudflare Tunnel** -> **`dktx` (`Cf-Access-Jwt-Assertion` + passkey session)**, with browser `xterm.js` SSH, an additive **browser RDP gateway** on the `dktx` VPS, and private-link HNMO admin-panel proxying.
+3. **Both at once:** Run `HVR.exe` on your PC alongside the 24/7 Linux VPS (`HVR.exe` keeps local `mstsc.exe`/tray convenience while the Linux VPS provides 24/7 alerts, phone access, and Mode N browser access).
 
-> **Owner PC rule (`18 Dec 2026`):** Nothing is created, downloaded, or required to be installed on your personal PC -- no private key files, no config downloads, and **no `HVR.exe` / Windows helper app on your PC**. Browser SSH (`xterm.js`) and an in-browser RDP gateway on the `dktx` VPS replace any local helper requirement.
+> **Owner PC key rule (`18 Dec 2026`):** Even when using `HVR.exe`, never create or download Oracle/SSH key files by hand — Oracle keys are still generated inside `dktx` (paste only the public key in OCI Console), and `HVR.exe`'s app data stays encrypted at rest under user-only Windows permissions with a **Settings -> Erase local data** control. The browser RDP gateway on the Linux VPS is an **addition** for Mode N and devices without `HVR.exe`, not a replacement for `HVR.exe`.
 
 ---
 
 ## Architecture Overview (Mode T + Mode N, Zero Open Ports)
 
 ```text
-  Mode T (Phone / Home PC via Tailscale app login only — no key files):
-  [ Phone / Home PC ] ──► Tailscale HTTPS (*.ts.net, tag:mgmt -> autogroup:owner only)
-                                 │
-                                 ▼
+  Mode T (Phone / Home PC via Tailscale app login; optional portable HVR.exe on Home PC):
+  [ Phone / Home PC (+ optional HVR.exe) ] ──► Tailscale HTTPS (*.ts.net, tag:mgmt -> autogroup:owner only)
+                                                      │
+                                                      ▼
   [ Any Browser (Work/Unmanaged PC — zero apps installed) ]
         │   Mode N (when enabled in Settings):
         └──► Cloudflare Access (Google/Email + 2FA)
                    └──► Outbound-only Cloudflare Tunnel (cloudflared)
                               └──► [ dktx Linux VPS: Caddy / Loopback Control Plane ]
-                                         │  (Verifies Cf-Access-Jwt-Assertion + dktx Passkey)
+                                         │  (Verifies Cf-Access-Jwt-Assertion + dktx Passkey; 24/7 Alerts)
                                          ├──► Browser SSH (xterm.js) -> VPS :22 over Tailscale
                                          ├──► Browser RDP Gateway     -> Win VPS :3389 over Tailscale
+                                         │    (addition for Mode N / non-HVR devices; HVR.exe keeps mstsc.exe)
                                          └──► Proxied HNMO AdminPanel -> Paired HNMO host over Tailscale
                                                                         (HNMO's own login stays required)
 
@@ -281,9 +285,9 @@ Google OAuth **rejects** raw Tailscale IP addresses (`100.64.x.y`), so HTTPS via
 
 ---
 
-## Step 7: Configure Mode N ("Nothing Installed" via Cloudflare Tunnel + Access) & Browser SSH/RDP
+## Step 7: Configure Mode N ("Nothing Installed" via Cloudflare Tunnel + Access) & Browser SSH/RDP Addition
 
-Mode N is a **full access mode**, not a stripped-down fallback: any browser without Tailscale (for example a work PC) gets every `dktx` capability with **zero local files and zero `HVR.exe` / helper apps installed on the owner's PC**.
+Mode N is a **full access mode**, not a stripped-down fallback: any browser without Tailscale or `HVR.exe` (for example a work PC) gets every `dktx` capability with **zero local files**. This sits alongside portable `HVR.exe` (not replacing it).
 
 1. **Follow `dktx`'s built-in EN/VI Mode N Wizard (web-to-web setup, zero PC files):**
    - **Cloudflare Zero Trust -> Networks -> Tunnels:** Create a Tunnel (`cloudflared`) routing your chosen hostname (for example `dktx.<your-domain>`) strictly to `http://127.0.0.1:3001` on the `dktx` Linux VPS (outbound-only tunnel; zero public inbound ports on VCN/firewall). Copy the Tunnel token and paste it into `dktx`'s `SafeSecretInput`.
@@ -292,7 +296,7 @@ Mode N is a **full access mode**, not a stripped-down fallback: any browser with
    - When Mode N traffic arrives through the tunnel, `dktx` verifies the `Cf-Access-Jwt-Assertion` header against your Cloudflare Access team's public JWK certs and AUD tag (refusing any Mode N request lacking a valid Access JWT) **and** still requires your independent `dktx` **Passkey / TOTP session** behind Access.
 3. **Full features + fresh second factor on dangerous actions:**
    - **SSH (`xterm.js`):** opens in-browser through `dktx` over the VPS's Tailscale link to `<vps-ts>:22`.
-   - **RDP (browser RDP gateway on `dktx` VPS):** opens directly in your browser through the `dktx` VPS gateway to `<win-vps-ts>:3389` (no `HVR.exe` or local helper app on your PC).
+   - **RDP (browser RDP gateway on `dktx` VPS):** additive browser RDP gateway through the `dktx` Linux VPS to `<win-vps-ts>:3389` for Mode N and non-`HVR.exe` devices (`HVR.exe` continues supporting native `mstsc.exe` on Windows PC).
    - **HNMO AdminPanel proxy:** proxied strictly over the VPS private link to paired HNMO hosts (no open proxy; HNMO's own AdminPanel login remains required).
    - **Step-up gate:** dangerous actions (**stop/delete VPS**, **firewall edits**, **starting an SSH or RDP session**, and **HNMO update/restore/emergency lock**) require a **fresh second factor inside `dktx`** (passkey or TOTP verified within the **last 5 minutes**) plus **typing the machine name**.
 4. **Built-in self-test & independent Mode N off switch:**
