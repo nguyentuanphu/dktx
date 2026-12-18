@@ -181,6 +181,37 @@ public sealed class LocalKeyVault
     }
 
     /// <summary>
+    /// Clears all stored SSH keys in memory and wipes the encrypted vault file from disk.
+    /// </summary>
+    public void ClearAllKeys()
+    {
+        lock (_sync)
+        {
+            _records.Clear();
+            try
+            {
+                if (File.Exists(_vaultFilePath))
+                {
+                    var dir = Path.GetDirectoryName(_vaultFilePath);
+                    File.WriteAllText(_vaultFilePath, string.Empty, Encoding.UTF8);
+                    File.Delete(_vaultFilePath);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        foreach (var tmp in Directory.EnumerateFiles(dir, $"{Path.GetFileName(_vaultFilePath)}.*.tmp"))
+                        {
+                            File.Delete(tmp);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort file cleanup when folder wipe follows immediately.
+            }
+        }
+    }
+
+    /// <summary>
     /// Temporarily unprotects a key in memory for internal SSH authentication and zeros decrypted buffers immediately.
     /// Intentionally <c>internal</c> so private keys are never exported outside <c>Dktx.Helper.Core</c>.
     /// </summary>
@@ -285,7 +316,7 @@ public sealed class LocalKeyVault
         var dir = Path.GetDirectoryName(_vaultFilePath);
         if (!string.IsNullOrEmpty(dir))
         {
-            Directory.CreateDirectory(dir);
+            UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(dir);
         }
 
         var doc = new VaultDocument(1, [.. _records]);

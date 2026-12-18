@@ -1,6 +1,8 @@
 import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import path, { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { restrictDirectoryPermissions } from '../security/cryptoVault.js';
 
 let savepointSeq = 0;
 
@@ -10,7 +12,11 @@ let savepointSeq = 0;
  */
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:' && !dbPath.startsWith('file:')) {
-    mkdirSync(dirname(dbPath), { recursive: true });
+    const parent = dirname(dbPath);
+    mkdirSync(parent, { recursive: true });
+    if (path.resolve(parent) !== path.resolve(tmpdir())) {
+      restrictDirectoryPermissions(parent);
+    }
   }
 
   const db = new DatabaseSync(dbPath);
@@ -18,6 +24,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA secure_delete = ON;
   `);
 
   initSchema(db);
@@ -309,7 +316,56 @@ export function initSchema(db: DatabaseSync): void {
       is_encrypted INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS generated_oci_keys (
+      id TEXT PRIMARY KEY,
+      fingerprint TEXT NOT NULL,
+      public_key_pem TEXT NOT NULL,
+      private_key_pem_enc TEXT,
+      created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_created ON generated_oci_keys(created_at DESC);
   `);
+
+  const genKeyCols = db
+    .prepare('PRAGMA table_info(generated_oci_keys)')
+    .all() as Array<{ name: string; notnull: number }>;
+  const encCol = genKeyCols.find((c) => c.name === 'private_key_pem_enc');
+  const hasExpires = genKeyCols.some((c) => c.name === 'expires_at');
+  if ((encCol && encCol.notnull === 1) || !hasExpires) {
+    db.exec(`
+      CREATE TABLE generated_oci_keys_migrated (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        public_key_pem TEXT NOT NULL,
+        private_key_pem_enc TEXT,
+        created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      INSERT INTO generated_oci_keys_migrated (
+        id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, expires_at, consumed_at
+      )
+      SELECT
+        id,
+        fingerprint,
+        public_key_pem,
+        CASE WHEN consumed_at IS NOT NULL THEN NULL ELSE private_key_pem_enc END,
+        created_by_user_id,
+        created_at,
+        COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+1 hour'), created_at),
+        consumed_at
+      FROM generated_oci_keys;
+      DROP TABLE generated_oci_keys;
+      ALTER TABLE generated_oci_keys_migrated RENAME TO generated_oci_keys;
+      CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_created ON generated_oci_keys(created_at DESC);
+    `);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_expires ON generated_oci_keys(expires_at);');
 
   const userCols = new Set(
     (
@@ -336,6 +392,25 @@ export function initSchema(db: DatabaseSync): void {
   );
   if (!instanceCols.has('tailscale_node_id')) {
     db.exec('ALTER TABLE instances ADD COLUMN tailscale_node_id TEXT;');
+  }
+
+  if ((encCol && encCol.notnull === 1) || !hasExpires) {
+    checkpointWalTruncate(db);
+  }
+}
+
+/**
+ * Flushes and truncates the SQLite WAL back into the main database file so
+ * scrubbed ciphertext or wiped secret pages do not linger in `-wal`.
+ */
+export function checkpointWalTruncate(db: DatabaseSync): void {
+  if (db.isTransaction) {
+    return;
+  }
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore checkpoint errors on in-memory test DBs or busy read handles.
   }
 }
 

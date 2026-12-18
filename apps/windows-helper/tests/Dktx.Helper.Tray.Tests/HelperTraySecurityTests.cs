@@ -1,0 +1,295 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Dktx.Helper.Core;
+using Dktx.Helper.Tray;
+using Xunit;
+
+namespace Dktx.Helper.Tray.Tests;
+
+[SupportedOSPlatform("windows")]
+public sealed class HelperTraySecurityTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public HelperTraySecurityTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"dktx-tray-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            RestoreOwnerWriteAccess(_tempRoot);
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup.
+        }
+    }
+
+    [Fact]
+    public async Task LoopbackServer_EraseLocalData_RequiresValidPairingToken()
+    {
+        var dataDir = Path.Combine(_tempRoot, "hvr-data");
+        Directory.CreateDirectory(dataDir);
+        var protector = new TestMockProtector();
+        var vault = new LocalKeyVault(Path.Combine(dataDir, "keys.vault.json"), protector);
+
+        const string pairingToken = "pair-test-token-value-123456";
+        var eraseCalls = 0;
+        var consentRequests = 0;
+
+        await using var server = new LoopbackServer(
+            port: 0,
+            vault: vault,
+            getPairingToken: () => pairingToken,
+            getOriginPolicy: () => new OriginPolicyOptions
+            {
+                AllowedOrigins = ["http://localhost:3410"],
+                AllowLoopbackOrigins = false,
+                AllowTailscaleHttpsOrigins = false,
+                AllowMissingOrigin = false,
+            },
+            requestConsentAsync: (req, _) =>
+            {
+                if (req.Kind == HelperConsentKind.EraseLocalData)
+                {
+                    consentRequests++;
+                }
+                return Task.FromResult(true);
+            },
+            launchRdpAsync: (_, _, _) => Task.CompletedTask,
+            hostKeyVerifier: _ => false,
+            eraseLocalDataAsync: _ =>
+            {
+                eraseCalls++;
+                return Task.FromResult((true, "Erased ok."));
+            });
+
+        server.Start();
+        using var http = new HttpClient();
+        var url = $"http://127.0.0.1:{server.ListeningPort}/api/security/erase-local-data";
+
+        // 1. Missing pairing token -> 401 and erase handler is never called
+        using (var noTokenReq = new HttpRequestMessage(HttpMethod.Post, url))
+        {
+            noTokenReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            using var res = await http.SendAsync(noTokenReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
+            Assert.Equal(0, consentRequests);
+            Assert.Equal(0, eraseCalls);
+        }
+
+        // 2. Wrong pairing token -> 401 and erase handler is never called
+        using (var wrongReq = new HttpRequestMessage(HttpMethod.Post, url))
+        {
+            wrongReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            wrongReq.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", "wrong-token");
+            using var res = await http.SendAsync(wrongReq);
+            Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
+            Assert.Equal(0, consentRequests);
+            Assert.Equal(0, eraseCalls);
+        }
+
+        // 3. Valid pairing token -> consent + 200
+        using (var validReq = new HttpRequestMessage(HttpMethod.Post, url))
+        {
+            validReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            validReq.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", pairingToken);
+            using var res = await http.SendAsync(validReq);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            Assert.Equal(1, consentRequests);
+            Assert.Equal(1, eraseCalls);
+        }
+    }
+
+    [Fact]
+    public void HelperConfigStore_DoesNotCrashWhenAclBlocked_AndErasesCurrentLegacyAndServerData()
+    {
+        var blockedDir = Path.Combine(_tempRoot, "blocked-hvr");
+        // Occupy the data-dir path with a file so ACL setup fails deterministically on startup without crashing
+        File.WriteAllText(blockedDir, "blocking-non-directory");
+
+        try
+        {
+            // Constructor must NOT throw even if ACL enforcement fails on startup
+            var storeWithBlockedAcl = new HelperConfigStore(
+                blockedDir,
+                new TestMockProtector(),
+                legacyDataDirectory: string.Empty,
+                serverDataDirectory: Path.Combine(blockedDir, "server-data"));
+
+            Assert.True(storeWithBlockedAcl.HasStartupAclWarning);
+            Assert.False(string.IsNullOrWhiteSpace(storeWithBlockedAcl.StartupAclWarningEn));
+            Assert.False(string.IsNullOrWhiteSpace(storeWithBlockedAcl.StartupAclWarningVi));
+
+            // Removing the blocker allows Fix Permissions (EnforceUserOnlyDirectoryPermissions) to succeed and clear the warning
+            File.Delete(blockedDir);
+            var repaired = storeWithBlockedAcl.EnforceUserOnlyDirectoryPermissions();
+            Assert.True(repaired.UserOnly, string.Join(" | ", repaired.Issues));
+            Assert.False(storeWithBlockedAcl.HasStartupAclWarning);
+        }
+        finally
+        {
+            if (File.Exists(blockedDir)) File.Delete(blockedDir);
+            RestoreOwnerWriteAccess(blockedDir);
+        }
+
+        // Complete local erase across current HVR-Remote, legacy dktx-helper, and server-data
+        var hvrDir = Path.Combine(_tempRoot, "HVR-Remote");
+        var legacyDir = Path.Combine(_tempRoot, "dktx-helper");
+        var serverDataDir = Path.Combine(hvrDir, "server-data");
+        Directory.CreateDirectory(legacyDir);
+        File.WriteAllText(Path.Combine(legacyDir, "settings.json"), "{\"legacy\":true}");
+
+        var store = new HelperConfigStore(hvrDir, new TestMockProtector(), legacyDir, serverDataDir);
+        Directory.CreateDirectory(serverDataDir);
+        var dbFile = Path.Combine(serverDataDir, "dktx.sqlite");
+        var walFile = Path.Combine(serverDataDir, "dktx.sqlite-wal");
+        var masterKey = Path.Combine(serverDataDir, "master.key");
+        File.WriteAllText(dbFile, "sqlite-stub");
+        File.WriteAllText(walFile, "wal-stub");
+        File.WriteAllText(masterKey, "key-stub");
+
+        var removed = store.EraseAllLocalData();
+        Assert.True(removed >= 4);
+        Assert.False(File.Exists(dbFile));
+        Assert.False(File.Exists(walFile));
+        Assert.False(File.Exists(masterKey));
+        Assert.False(Directory.Exists(legacyDir));
+    }
+
+    [Fact]
+    public async Task LocalServerManager_MigrationFailurePreservesOldFolderWithEnViWarning_AndEraseWipesWorkspaceDataWithGuards()
+    {
+        var wsRoot = Path.Combine(_tempRoot, "fake-workspace");
+        Directory.CreateDirectory(Path.Combine(wsRoot, "apps", "server", "dist", "src"));
+        Directory.CreateDirectory(Path.Combine(wsRoot, "apps", "web", "dist"));
+        Directory.CreateDirectory(Path.Combine(wsRoot, "packages", "shared"));
+        Directory.CreateDirectory(Path.Combine(wsRoot, "node_modules"));
+        File.WriteAllText(Path.Combine(wsRoot, "apps", "server", "package.json"), "{}");
+        File.WriteAllText(Path.Combine(wsRoot, "packages", "shared", "package.json"), "{}");
+        File.WriteAllText(Path.Combine(wsRoot, "apps", "server", "dist", "src", "index.js"), "// stub");
+        File.WriteAllText(Path.Combine(wsRoot, "apps", "web", "dist", "index.html"), "<html></html>");
+
+        var legacyWsDataDir = Path.Combine(wsRoot, "data");
+        Directory.CreateDirectory(legacyWsDataDir);
+        var dbPath = Path.Combine(legacyWsDataDir, "dktx.sqlite");
+        var walPath = Path.Combine(legacyWsDataDir, "dktx.sqlite-wal");
+        var keyPath = Path.Combine(legacyWsDataDir, "master.key");
+        var tokenPath = Path.Combine(legacyWsDataDir, "bootstrap.token");
+        File.WriteAllText(dbPath, "legacy-sqlite-db");
+        File.WriteAllText(walPath, "legacy-wal");
+        File.WriteAllText(keyPath, "legacy-master-key");
+        File.WriteAllText(tokenPath, "legacy-bootstrap-token");
+
+        var hvrDir = Path.Combine(_tempRoot, "HVR-Remote-Mig");
+        var serverDataDir = Path.Combine(hvrDir, "server-data");
+
+        // Allocate guaranteed unused loopback port so EnsureRunningAsync reaches local migration
+        int unusedPort;
+        using (var probeListener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probeListener.Start();
+            unusedPort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
+        }
+
+        using (var lockStream = new FileStream(keyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            using var serverMgr = new LocalServerManager();
+            var (ok, msg) = await serverMgr.EnsureRunningAsync(unusedPort, wsRoot, serverDataDir);
+            Assert.False(ok);
+            Assert.False(string.IsNullOrWhiteSpace(serverMgr.LastMigrationWarningEn));
+            Assert.False(string.IsNullOrWhiteSpace(serverMgr.LastMigrationWarningVi));
+            Assert.Contains("untouched", msg, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("giữ nguyên", msg, StringComparison.OrdinalIgnoreCase);
+            Assert.True(File.Exists(dbPath));
+            Assert.True(File.Exists(keyPath));
+            Assert.False(File.Exists(Path.Combine(serverDataDir, "dktx.sqlite")));
+        }
+
+        // Attach an external junction inside <workspaceRoot>\data and run HelperConfigStore.EraseAllLocalData()
+        var outsideDir = Path.Combine(_tempRoot, "outside-keep");
+        Directory.CreateDirectory(outsideDir);
+        var outsideFile = Path.Combine(outsideDir, "keep.txt");
+        File.WriteAllText(outsideFile, "MUST-SURVIVE");
+
+        var linkedInside = Path.Combine(legacyWsDataDir, "linked-outside");
+        var psi = new ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = $"/d /c mklink /J \"{linkedInside}\" \"{outsideDir}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using (var p = Process.Start(psi)!)
+        {
+            p.WaitForExit(5000);
+            Assert.Equal(0, p.ExitCode);
+        }
+
+        var store = new HelperConfigStore(hvrDir, new TestMockProtector(), legacyDataDirectory: string.Empty, serverDataDirectory: serverDataDir);
+        store.SetWorkspacePath(wsRoot);
+        Assert.Equal(Path.GetFullPath(legacyWsDataDir), store.GetLegacyWorkspaceServerDataDirectory());
+
+        var removed = store.EraseAllLocalData();
+        Assert.True(removed >= 4);
+        Assert.False(File.Exists(dbPath));
+        Assert.False(File.Exists(walPath));
+        Assert.False(File.Exists(keyPath));
+        Assert.False(File.Exists(tokenPath));
+        Assert.False(Directory.Exists(legacyWsDataDir));
+        Assert.Equal("MUST-SURVIVE", File.ReadAllText(outsideFile));
+    }
+
+    private static void RestoreOwnerWriteAccess(string rootPath)
+    {
+        if (!Directory.Exists(rootPath)) return;
+        using var identity = WindowsIdentity.GetCurrent();
+        var userSid = identity.User;
+        if (userSid is null) return;
+
+        foreach (var path in new[] { rootPath }.Concat(Directory.EnumerateDirectories(rootPath, "*", SearchOption.AllDirectories)))
+        {
+            try
+            {
+                var d = new DirectoryInfo(path);
+                if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var sec = d.GetAccessControl(AccessControlSections.Access);
+                sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                foreach (FileSystemAccessRule existing in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                {
+                    sec.RemoveAccessRuleSpecific(existing);
+                }
+                sec.ResetAccessRule(new FileSystemAccessRule(
+                    userSid,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                d.SetAccessControl(sec);
+            }
+            catch
+            {
+                // Ignore cleanup edge cases.
+            }
+        }
+    }
+
+    private sealed class TestMockProtector : ISecretProtector
+    {
+        public byte[] Protect(byte[] plaintext) => plaintext.Select(b => (byte)(b ^ 0x55)).ToArray();
+        public byte[] Unprotect(byte[] protectedData) => protectedData.Select(b => (byte)(b ^ 0x55)).ToArray();
+    }
+}

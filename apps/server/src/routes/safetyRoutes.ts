@@ -1,14 +1,23 @@
+import path from 'node:path';
 import { Router } from 'express';
-import type {
-  AuditLogEntry,
-  SafetyLockKind,
-  SafetyLockStatus,
+import {
+  normalizeTargetMatch,
+  type AuditLogEntry,
+  type SafetyLockKind,
+  type SafetyLockStatus,
+  type StepUpProof,
 } from '@dktx/shared';
+import {
+  auditLocalStorageSecurity,
+  deleteSqliteDatabaseFiles,
+  wipeLocalFileIfPresent,
+} from '../security/cryptoVault.js';
 import {
   asyncRoute,
   getParam,
   requireAuth,
   requireRole,
+  SESSION_COOKIE_NAME,
   verifyStepUp,
   type AppServices,
   type RequestWithAuth,
@@ -42,10 +51,17 @@ function resolveSafetyLockTargetName(
   return kind;
 }
 
+export interface SafetyRouterOptions {
+  onLocalDataErased?: () => void;
+}
+
 /**
  * Safety Locks (`/api/safety-locks`) and Tamper-Evident Audit Log (`/api/audit`) routes.
  */
-export function createSafetyAuditRouter(services: AppServices): Router {
+export function createSafetyAuditRouter(
+  services: AppServices,
+  options: SafetyRouterOptions = {},
+): Router {
   const router = Router();
 
   router.get(
@@ -309,6 +325,101 @@ export function createSafetyAuditRouter(services: AppServices): Router {
         checkedEntries: verified.checkedCount,
         brokenAtSeq: verified.brokenAtSeq ?? null,
         reason: verified.reason,
+      });
+    }),
+  );
+
+  router.get(
+    '/security/folder-status',
+    requireAuth(services),
+    requireRole(services, 'audit:read'),
+    asyncRoute((_req, res) => {
+      res.json(
+        auditLocalStorageSecurity({
+          dataDir: services.config.dataDir,
+          masterKeyPath: services.config.masterKeyPath,
+          setupTokenPath: services.config.setupTokenPath,
+        }),
+      );
+    }),
+  );
+
+  router.post(
+    '/security/erase-local-data',
+    requireAuth(services),
+    requireRole(services, 'users:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as { stepUp?: StepUpProof };
+      if (
+        !normalizeTargetMatch(body.stepUp?.typedConfirmation, 'erase-local-data')
+      ) {
+        res.status(400).json({
+          error: 'Type exact confirmation "erase-local-data" to confirm.',
+          requiresTypedConfirmation: true,
+        });
+        return;
+      }
+
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'users:manage',
+        targetType: 'local_data',
+        targetId: 'erase-local-data',
+        targetName: 'erase-local-data',
+      });
+      if (!ok) return;
+
+      services.syncWorker.stop();
+      services.safetyLocks.dispose();
+      services.repos.eraseAllLocalData();
+      services.vault.destroy();
+
+      try {
+        services.repos.db.close();
+      } catch {
+        // Ignore if already closed.
+      }
+
+      const wipedFiles: string[] = [
+        ...deleteSqliteDatabaseFiles(services.config.dbPath),
+      ];
+      for (const candidate of [
+        services.config.setupTokenPath,
+        path.join(services.config.dataDir, 'bootstrap.log'),
+        services.config.masterKeyPath,
+      ]) {
+        if (wipeLocalFileIfPresent(candidate)) {
+          wipedFiles.push(path.basename(candidate));
+        }
+      }
+
+      const masterKeyFromEnv = Boolean(process.env.DKTX_MASTER_KEY?.trim());
+      const warnings: string[] = [];
+      if (masterKeyFromEnv) {
+        warnings.push(
+          'DKTX_MASTER_KEY environment variable is set externally; unset or rotate it in your service environment.',
+        );
+      }
+
+      res.clearCookie(SESSION_COOKIE_NAME, {
+        httpOnly: true,
+        sameSite: 'strict',
+        secure: services.config.cookieSecure,
+        path: '/',
+      });
+
+      if (options.onLocalDataErased) {
+        res.once('finish', () => {
+          options.onLocalDataErased?.();
+        });
+      }
+
+      res.json({
+        ok: true,
+        erasedAt: new Date().toISOString(),
+        wipedFiles,
+        masterKeyFromEnv,
+        processRestartPending: Boolean(options.onLocalDataErased),
+        warnings,
       });
     }),
   );

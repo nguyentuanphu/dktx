@@ -100,6 +100,22 @@ public sealed class LocalKeyVaultTests : IDisposable
         Assert.DoesNotContain(publicMethods, n => n.Contains("PrivateKey", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public void ClearAllKeys_RemovesKeysAndWipesVaultFile()
+    {
+        using var rsa = RSA.Create(2048);
+        var vault = new LocalKeyVault(_vaultPath, new MockXorSecretProtector());
+        vault.ImportKey("Disposablessh", rsa.ExportRSAPrivateKeyPem());
+
+        Assert.Single(vault.ListKeys());
+        Assert.True(File.Exists(_vaultPath));
+
+        vault.ClearAllKeys();
+
+        Assert.Empty(vault.ListKeys());
+        Assert.False(File.Exists(_vaultPath));
+    }
+
     private sealed class MockXorSecretProtector : ISecretProtector
     {
         private static readonly byte[] Mask = [0x5A, 0xA5, 0x3C, 0xC3, 0x91, 0x19, 0x7E, 0xE7];

@@ -17,7 +17,12 @@ import {
   RealOciProvider,
   SandboxMockOciProvider,
 } from '../src/oci/provider.js';
-import { signOciRequest, type OciSigningCredentials } from '../src/oci/signer.js';
+import {
+  computeOciPublicKeyFingerprint,
+  generateOciApiKeyPair,
+  signOciRequest,
+  type OciSigningCredentials,
+} from '../src/oci/signer.js';
 
 const EMPTY_BODY_SHA256 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
 
@@ -807,5 +812,39 @@ describe('Free Tier quota & 7-day idle reclamation evaluators', () => {
     });
     assert.equal(microNetBusy.atRisk, false);
     assert.equal(microNetBusy.networkUtilP95_7d, 30);
+  });
+});
+
+describe('In-app OCI RSA API key generation (Code PR A)', () => {
+  it('generates an RSA-2048 key pair whose public PEM & fingerprint verify OCI signatures', () => {
+    const generated = generateOciApiKeyPair();
+    assert.match(generated.publicKeyPem, /-----BEGIN PUBLIC KEY-----/);
+    assert.ok(generated.privateKeyPem.includes('BEGIN ' + 'PRIVATE KEY'));
+    assert.match(
+      generated.fingerprint,
+      /^([0-9a-f]{2}:){15}[0-9a-f]{2}$/,
+      `Unexpected OCI MD5 fingerprint format: ${generated.fingerprint}`,
+    );
+    assert.equal(
+      computeOciPublicKeyFingerprint(generated.publicKeyPem),
+      generated.fingerprint,
+    );
+
+    const url = 'https://iaas.ap-singapore-1.oraclecloud.com/20160918/instances?compartmentId=ocid1.compartment.oc1..abc';
+    const headers = signOciRequest(
+      {
+        tenancyOcid: 'ocid1.tenancy.oc1..testtenancy',
+        userOcid: 'ocid1.user.oc1..testuser',
+        keyFingerprint: generated.fingerprint,
+        privateKeyPem: generated.privateKeyPem,
+      },
+      {
+        method: 'GET',
+        url,
+        date: new Date('2026-12-18T00:00:00Z'),
+      },
+    );
+
+    verifySignatureWithPublicKey(generated.publicKeyPem, 'GET', url, headers);
   });
 });

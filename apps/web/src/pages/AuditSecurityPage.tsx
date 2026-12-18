@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { browserSupportsWebAuthn, startRegistration } from '@simplewebauthn/browser';
 import {
   canPerform,
   type AuditLogEntry,
   type GoogleAuthConfigSummary,
+  type LocalStorageSecurityStatus,
   type PairedHelperDevice,
   type Role,
   type SessionInfo,
@@ -13,7 +14,10 @@ import {
 import {
   ApiError,
   api,
+  createHelperBridge,
   type AuditVerifyResult,
+  type HelperBridge,
+  type HelperFolderSecurityReport,
   type PasskeySummary,
   type TotpSetupResponse,
 } from '../api/client';
@@ -23,6 +27,7 @@ import { formatShortTimestamp } from '../utils/dashboardFilters';
 
 export interface AuditSecurityPageProps {
   user: UserProfile;
+  helperBridge?: HelperBridge;
   onUserUpdated?: (updatedUser?: UserProfile) => void;
 }
 
@@ -96,6 +101,13 @@ type PendingSecurityDialog =
       title: string;
       description: string;
       confirmLabel: string;
+    }
+  | {
+      kind: 'erase_local_data';
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName: string;
     };
 
 function outcomeBadgeClass(outcome: AuditLogEntry['outcome']): string {
@@ -117,10 +129,18 @@ function outcomeBadgeClass(outcome: AuditLogEntry['outcome']): string {
  * - RBAC User management (Admin)
  * - Tamper-evident SHA-256 hash-chained Audit Log viewer + chain verification (Admin)
  */
-export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProps) {
+export function AuditSecurityPage({
+  user,
+  helperBridge: helperBridgeProp,
+  onUserUpdated,
+}: AuditSecurityPageProps) {
   const isAdmin = canPerform(user.role, 'users:manage');
   const canAudit = canPerform(user.role, 'audit:read');
   const canDevices = canPerform(user.role, 'devices:manage');
+  const helperBridge = useMemo(
+    () => helperBridgeProp ?? createHelperBridge(),
+    [helperBridgeProp],
+  );
 
   const [banner, setBanner] = useState<{ kind: 'success' | 'info' | 'warning' | 'error'; text: string } | null>(
     null,
@@ -181,6 +201,13 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
   const [pendingDialog, setPendingDialog] = useState<PendingSecurityDialog | null>(null);
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+
+  // Local folder permissions & Erase Local Data
+  const [localSecurity, setLocalSecurity] = useState<LocalStorageSecurityStatus | null>(null);
+  const [helperFolderSecurity, setHelperFolderSecurity] = useState<HelperFolderSecurityReport | null>(null);
+  const [loadingFolderSecurity, setLoadingFolderSecurity] = useState(false);
+  const [fixingHelperAcl, setFixingHelperAcl] = useState(false);
+  const [erasingHelperData, setErasingHelperData] = useState(false);
 
   const loadSelfSecurity = useCallback(async () => {
     setLoadingSessions(true);
@@ -267,10 +294,78 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
     }
   }, [canAudit]);
 
+  const loadLocalFolderSecurity = useCallback(async () => {
+    setLoadingFolderSecurity(true);
+    try {
+      const [srvSec, hlpSec] = await Promise.all([
+        canAudit ? api.getLocalSecurityStatus().catch(() => null) : Promise.resolve(null),
+        helperBridge.getFolderSecurity().catch(() => null),
+      ]);
+      setLocalSecurity(srvSec);
+      setHelperFolderSecurity(hlpSec);
+    } finally {
+      setLoadingFolderSecurity(false);
+    }
+  }, [canAudit, helperBridge]);
+
   useEffect(() => {
     void loadSelfSecurity();
     void loadAdminResources();
-  }, [loadSelfSecurity, loadAdminResources]);
+    void loadLocalFolderSecurity();
+  }, [loadSelfSecurity, loadAdminResources, loadLocalFolderSecurity]);
+
+  const handleFixHelperFolderPermissions = async () => {
+    setFixingHelperAcl(true);
+    try {
+      const report = await helperBridge.fixFolderPermissions();
+      setHelperFolderSecurity(report);
+      setBanner({
+        kind: report.userOnly ? 'success' : 'warning',
+        text: report.userOnly
+          ? `Applied strict user-only Windows ACL on ${report.directoryPath}.`
+          : `ACL updated with warnings: ${report.issues.join(' | ')}`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to apply user-only folder permissions via HVR.exe.',
+      });
+    } finally {
+      setFixingHelperAcl(false);
+    }
+  };
+
+  const handleEraseHelperLocalData = async () => {
+    setErasingHelperData(true);
+    try {
+      const res = await helperBridge.eraseLocalData();
+      await loadLocalFolderSecurity();
+      setBanner({
+        kind: res.ok ? 'success' : 'error',
+        text: res.message,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'HVR.exe cancelled or failed erasing local app data.',
+      });
+    } finally {
+      setErasingHelperData(false);
+    }
+  };
+
+  const handleRequestEraseControlPlane = () => {
+    if (!isAdmin) return;
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'erase_local_data',
+      title: 'Erase Local Control Plane Data',
+      description:
+        'Removes all local dktx accounts, encrypted Oracle API keys, Tailscale ACL audit tokens, passkeys, sessions, audit logs, master.key, and bootstrap files on this host. Oracle Cloud instances and HNMO servers are untouched.',
+      confirmLabel: 'Erase All Local Control Plane Data',
+      requiredTargetName: 'erase-local-data',
+    });
+  };
 
   useEffect(() => {
     if (!canAudit) return;
@@ -464,6 +559,20 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
           kind: 'info',
           text: `Revoked helper device "${pendingDialog.device.deviceName}".`,
         });
+      } else if (pendingDialog.kind === 'erase_local_data') {
+        const res = await api.eraseLocalData(proof);
+        setPendingDialog(null);
+        const envNote =
+          res.warnings && res.warnings.length > 0 ? ` Warning: ${res.warnings.join(' ')}` : '';
+        setBanner({
+          kind: res.masterKeyFromEnv ? 'warning' : 'success',
+          text: `Erased local control-plane database & keys (${res.wipedFiles.length} local file(s) wiped).${envNote} Reloading…`,
+        });
+        window.setTimeout(() => {
+          onUserUpdated?.();
+          window.location.reload();
+        }, res.masterKeyFromEnv ? 2200 : 900);
+        return;
       }
 
       setPendingDialog(null);
@@ -1552,11 +1661,168 @@ export function AuditSecurityPage({ user, onUserUpdated }: AuditSecurityPageProp
         </section>
       )}
 
+      {/* Settings -> Local Data & App Folder Security */}
+      <section className="dktx-card" aria-label="Local Data and App Folder Security">
+        <div className="dktx-card-header">
+          <div>
+            <h2 className="dktx-card-title">Settings → Local Data &amp; User-Only Folder Check</h2>
+            <div className="dktx-hint">
+              Verifies that local secrets, SSH keys, database, and pairing tokens are stored under strict current-user-only OS permissions, and lets you wipe local state cleanly.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+            disabled={loadingFolderSecurity}
+            onClick={() => void loadLocalFolderSecurity()}
+          >
+            {loadingFolderSecurity ? 'Checking…' : '↻ Re-Check Folders'}
+          </button>
+        </div>
+
+        <div className="dktx-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: 14 }}>
+          {/* HVR Windows App (%LOCALAPPDATA%\HVR-Remote) */}
+          <div
+            style={{
+              padding: 14,
+              borderRadius: 10,
+              background: 'rgba(15, 23, 42, 0.55)',
+              border: '1px solid rgba(148, 163, 184, 0.18)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong>Windows Helper App (<code className="dktx-code">HVR.exe</code>)</strong>
+              {helperFolderSecurity ? (
+                <span className={helperFolderSecurity.userOnly ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
+                  {helperFolderSecurity.userOnly ? '✓ User-Only NTFS ACL' : '⚠ Permission Risk'}
+                </span>
+              ) : (
+                <span className="dktx-badge dktx-badge-muted">HVR.exe Not Paired / Offline</span>
+              )}
+            </div>
+
+            {helperFolderSecurity ? (
+              <>
+                <div className="dktx-hint" style={{ fontSize: 12 }}>
+                  Folder: <code className="dktx-code">{helperFolderSecurity.directoryPath}</code>
+                  <div style={{ marginTop: 4 }}>{helperFolderSecurity.summary}</div>
+                </div>
+                {helperFolderSecurity.issues.length > 0 && (
+                  <div className="dktx-alert-banner dktx-alert-error" style={{ marginBottom: 0 }}>
+                    {helperFolderSecurity.issues.join(' | ')}
+                  </div>
+                )}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {!helperFolderSecurity.userOnly && (
+                    <button
+                      type="button"
+                      className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                      disabled={fixingHelperAcl}
+                      onClick={() => void handleFixHelperFolderPermissions()}
+                    >
+                      {fixingHelperAcl ? 'Enforcing ACL…' : 'Enforce User-Only ACL'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                    disabled={erasingHelperData}
+                    onClick={() => void handleEraseHelperLocalData()}
+                  >
+                    {erasingHelperData ? 'Erasing HVR Data…' : 'Erase Local Data (HVR.exe)…'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="dktx-hint" style={{ fontSize: 12 }}>
+                Pair or launch <code className="dktx-code">HVR.exe</code> on this Windows PC to inspect{' '}
+                <code className="dktx-code">%LOCALAPPDATA%\HVR-Remote</code> ACLs and erase local Windows vault keys.
+              </div>
+            )}
+          </div>
+
+          {/* Control Plane Storage Folders & Erase Local Data */}
+          <div
+            style={{
+              padding: 14,
+              borderRadius: 10,
+              background: 'rgba(15, 23, 42, 0.55)',
+              border: '1px solid rgba(148, 163, 184, 0.18)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong>Control Plane Server Vault &amp; Database</strong>
+              {localSecurity ? (
+                <span className={localSecurity.userOnlyOk ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
+                  {localSecurity.userOnlyOk ? '✓ User-Only Checked' : '⚠ Permission Risk'}
+                </span>
+              ) : (
+                <span className="dktx-badge dktx-badge-muted">{canAudit ? 'Unavailable' : 'Admin Only'}</span>
+              )}
+            </div>
+
+            {localSecurity && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
+                {localSecurity.folders.map((folder) => (
+                  <div
+                    key={`${folder.label}-${folder.path}`}
+                    style={{
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      background: 'rgba(9, 16, 27, 0.65)',
+                      border: '1px solid rgba(148, 163, 184, 0.14)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                      <strong>{folder.label}</strong>
+                      <span className={folder.userOnly ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
+                        {folder.userOnly ? 'User-Only' : 'Exposed'}
+                      </span>
+                    </div>
+                    <div className="dktx-hint" style={{ fontSize: 11, marginTop: 2 }}>
+                      <code className="dktx-code">{folder.path}</code> · {folder.summary}
+                    </div>
+                    {folder.issues.length > 0 && (
+                      <div style={{ color: '#fca5a5', marginTop: 3 }}>
+                        {folder.issues.join(' | ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {isAdmin && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 'auto' }}>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                  onClick={handleRequestEraseControlPlane}
+                >
+                  Erase Local Data (Control Plane)…
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       <StepUpDialog
         open={Boolean(pendingDialog)}
         title={pendingDialog?.title ?? ''}
         description={pendingDialog?.description}
         confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Execute'}
+        requiredTargetName={
+          pendingDialog?.kind === 'erase_local_data'
+            ? pendingDialog.requiredTargetName
+            : undefined
+        }
         totpEnabled={user.totpEnabled}
         passkeyCount={user.passkeyCount}
         busy={stepUpBusy}

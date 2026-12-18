@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -32,6 +43,13 @@ import {
   verifyTotpCode,
 } from '../src/security/auth.js';
 import { CryptoVault } from '../src/security/cryptoVault.js';
+import {
+  auditLocalStorageSecurity,
+  auditPosixMode,
+  auditWindowsAclOutput,
+  wipeLocalFileIfPresent,
+} from '../src/security/cryptoVault.js';
+import { generateOciApiKeyPair } from '../src/oci/signer.js';
 import {
   computeLockoutDurationMs,
   computeLockoutEnd,
@@ -870,6 +888,272 @@ describe('db/repositories.ts', () => {
       assert.equal(repos.kvConfig.get('vapid_private'), 'secret-vapid-value');
     } finally {
       db.close();
+    }
+  });
+});
+
+describe('Local folder ACL audits, generated OCI key isolation, & eraseAllLocalData', () => {
+  it('detects exposed Windows ACL / Administrators / POSIX modes, blocks symlinks, and confirms strict owner-only entries', () => {
+    const strictIcacls = [
+      'AppData\\Local\\HVR-Remote DESKTOP\\owner:(OI)(CI)(F)',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\n');
+    const strictAudit = auditWindowsAclOutput(
+      strictIcacls,
+      'DESKTOP\\owner',
+      'AppData\\Local\\HVR-Remote',
+    );
+    assert.equal(strictAudit.userOnly, true, strictAudit.issues.join('; '));
+
+    const exposedIcacls = [
+      'Shared\\HVR-Remote BUILTIN\\Users:(OI)(CI)(RX)',
+      '                   BUILTIN\\Administrators:(OI)(CI)(F)',
+      '                   NT AUTHORITY\\SYSTEM:(OI)(CI)(F)',
+      '                   Everyone:(OI)(CI)(R)',
+      '                   DESKTOP\\otherperson:(F)',
+    ].join('\n');
+    const exposedAudit = auditWindowsAclOutput(
+      exposedIcacls,
+      'DESKTOP\\owner',
+      'Shared\\HVR-Remote',
+    );
+    assert.equal(exposedAudit.userOnly, false);
+    assert.ok(exposedAudit.issues.some((i) => /BUILTIN\\Users/i.test(i)));
+    assert.ok(exposedAudit.issues.some((i) => /Administrators/i.test(i)));
+    assert.ok(exposedAudit.issues.some((i) => /SYSTEM/i.test(i)));
+    assert.ok(exposedAudit.issues.some((i) => /Everyone/i.test(i)));
+    assert.ok(exposedAudit.issues.some((i) => /otherperson/i.test(i)));
+
+    assert.equal(auditPosixMode(0o700, 1000, 1000).userOnly, true);
+    assert.equal(auditPosixMode(0o755, 1000, 1000).userOnly, false);
+    assert.equal(auditPosixMode(0o700, 1001, 1000).userOnly, false);
+
+    const dir = createTempDir();
+    const keyPath = join(dir, 'master.key');
+    const vault = CryptoVault.loadOrCreate({ masterKeyPath: keyPath });
+    assert.equal(vault.decrypt(vault.encrypt('ok')), 'ok');
+    const localCheck = auditLocalStorageSecurity({
+      dataDir: dir,
+      masterKeyPath: keyPath,
+      setupTokenPath: join(dir, 'bootstrap.token'),
+    });
+    assert.ok(localCheck.folders.length >= 1);
+
+    // Symlink/junction safety: audit flags symlinked storage directory & file symlinks do not wipe targets
+    const targetDir = createTempDir();
+    const junctionDir = join(dir, 'linked-vault');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(targetDir, junctionDir, linkType);
+    try {
+      const symlinkAudit = auditLocalStorageSecurity({
+        dataDir: junctionDir,
+        masterKeyPath: join(dir, 'master.key'),
+        setupTokenPath: join(dir, 'bootstrap.token'),
+      });
+      assert.equal(symlinkAudit.folders[0]?.userOnly, false);
+      assert.match(symlinkAudit.folders[0]?.issues.join(' ') ?? '', /symbolic link|junction/i);
+    } finally {
+      if (process.platform === 'win32') rmdirSync(junctionDir);
+      else rmSync(junctionDir, { force: true });
+    }
+
+    if (process.platform !== 'win32') {
+      const secretTarget = join(targetDir, 'keep.txt');
+      writeFileSync(secretTarget, 'do-not-overwrite');
+      const fileLink = join(dir, 'file-link.txt');
+      symlinkSync(secretTarget, fileLink, 'file');
+      assert.equal(wipeLocalFileIfPresent(fileLink), true);
+      assert.equal(lstatSync(secretTarget).isFile(), true);
+      assert.equal(readFileSync(secretTarget, 'utf8'), 'do-not-overwrite');
+    }
+
+    assert.equal(wipeLocalFileIfPresent(keyPath), true);
+    assert.equal(existsSync(keyPath), false);
+    assert.equal(wipeLocalFileIfPresent(keyPath), false);
+  });
+
+  it('stores generated OCI keys with expiry, nulls ciphertext on consume, scrubs on rotate/delete, and erases DB', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const vault = new CryptoVault(randomBytes(32));
+      const repos = new DktxRepositories(db, vault);
+      const user = repos.users.create({
+        loginName: 'OwnerAdmin',
+        passwordHash: hashPassword('Strong-Password-123!'),
+        role: 'Administrator',
+      });
+
+      // Expired key must be rejected & swept
+      const expiringPair = generateOciApiKeyPair();
+      const shortKey = repos.oracleAccounts.storeGeneratedKey({
+        fingerprint: expiringPair.fingerprint,
+        publicKeyPem: expiringPair.publicKeyPem,
+        privateKeyPem: expiringPair.privateKeyPem,
+        createdByUserId: user.id,
+        ttlMs: 15,
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      assert.equal(repos.oracleAccounts.getPendingGeneratedKey(shortKey.keyId), null);
+      assert.throws(() => repos.oracleAccounts.consumeGeneratedKey(shortKey.keyId), /expired|consumed|not found/i);
+
+      // Consume nulls private_key_pem_enc in SQLite immediately
+      const keyPair = generateOciApiKeyPair();
+      const summary = repos.oracleAccounts.storeGeneratedKey({
+        fingerprint: keyPair.fingerprint,
+        publicKeyPem: keyPair.publicKeyPem,
+        privateKeyPem: keyPair.privateKeyPem,
+        createdByUserId: user.id,
+      });
+      assert.equal('privateKeyPem' in summary, false);
+
+      const consumed = repos.oracleAccounts.consumeGeneratedKey(summary.keyId);
+      assert.equal(consumed.privateKeyPem, keyPair.privateKeyPem);
+      const dbRowAfterConsume = db
+        .prepare('SELECT private_key_pem_enc, consumed_at FROM generated_oci_keys WHERE id = ?')
+        .get(summary.keyId) as { private_key_pem_enc: string | null; consumed_at: string | null };
+      assert.equal(dbRowAfterConsume.private_key_pem_enc, null);
+      assert.ok(dbRowAfterConsume.consumed_at);
+
+      // Rotation & deletion scrub old encrypted key rows
+      const account = repos.oracleAccounts.createAccount({
+        label: 'Rotate Scrub Tenancy',
+        tenancyOcid: 'ocid1.tenancy.oc1..rotatescrub111',
+        userOcid: 'ocid1.user.oc1..rotatescrub222',
+        homeRegion: 'ap-singapore-1',
+        keyFingerprint: keyPair.fingerprint,
+        privateKeyPem: consumed.privateKeyPem,
+        providerMode: 'oci',
+      });
+      const nextPair = generateOciApiKeyPair();
+      repos.oracleAccounts.updateAccount(account.id, {
+        keyFingerprint: nextPair.fingerprint,
+        privateKeyPem: nextPair.privateKeyPem,
+      });
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS c FROM generated_oci_keys WHERE fingerprint = ?').get(keyPair.fingerprint) as unknown as { c: number } ?
+          (db.prepare('SELECT COUNT(*) AS c FROM generated_oci_keys WHERE fingerprint = ?').get(keyPair.fingerprint) as { c: number }).c : -1,
+        0,
+      );
+      assert.equal(repos.oracleAccounts.deleteAccount(account.id), true);
+      assert.equal(repos.oracleAccounts.getDecryptedAccountCredentials(account.id), null);
+
+      repos.kvConfig.set('tailscale_acl_tailnet', 'example.ts.net');
+      repos.audit.log({
+        actorUserId: user.id,
+        actorLoginName: user.loginName,
+        actorRole: user.role,
+        sourceIp: '127.0.0.1',
+        operation: 'test.seed',
+        targetType: 'system',
+        targetId: '1',
+        outcome: 'success',
+      });
+
+      assert.equal(repos.users.countUsers(), 1);
+      repos.eraseAllLocalData();
+      assert.equal(repos.users.countUsers(), 0);
+      assert.equal(repos.kvConfig.get('tailscale_acl_tailnet'), null);
+      assert.equal(repos.audit.verifyChain().checkedCount, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('migrates generated_oci_keys with ISO expires_at and checkpoints WAL after key scrubs', () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-db-mig-wal-'));
+    const dbPath = join(tmpDir, 'dktx.sqlite');
+    const walPath = `${dbPath}-wal`;
+    const vault = new CryptoVault(randomBytes(32));
+
+    try {
+      // Simulate pre-migration generated_oci_keys schema (NOT NULL private_key_pem_enc, no expires_at column)
+      const legacyDb = new DatabaseSync(dbPath);
+      const pendingPair = generateOciApiKeyPair();
+      const consumedPair = generateOciApiKeyPair();
+      const pendingEnc = vault.encrypt(pendingPair.privateKeyPem);
+      const consumedEnc = vault.encrypt(consumedPair.privateKeyPem);
+      const createdAt = new Date().toISOString();
+
+      try {
+        legacyDb.exec(`
+          PRAGMA journal_mode = WAL;
+          CREATE TABLE generated_oci_keys (
+            id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            public_key_pem TEXT NOT NULL,
+            private_key_pem_enc TEXT NOT NULL,
+            created_by_user_id TEXT,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT
+          );
+        `);
+        legacyDb
+          .prepare(
+            `INSERT INTO generated_oci_keys (id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, consumed_at)
+             VALUES (?, ?, ?, ?, NULL, ?, NULL)`,
+          )
+          .run('pending-legacy-key', pendingPair.fingerprint, pendingPair.publicKeyPem, pendingEnc, createdAt);
+        legacyDb
+          .prepare(
+            `INSERT INTO generated_oci_keys (id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, consumed_at)
+             VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+          )
+          .run('consumed-legacy-key', consumedPair.fingerprint, consumedPair.publicKeyPem, consumedEnc, createdAt, createdAt);
+      } finally {
+        legacyDb.close();
+      }
+
+      const migratedDb = openDatabase(dbPath);
+      try {
+        // Migration must truncate -wal after scrubbing consumed ciphertext
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+
+        const migratedRow = migratedDb
+          .prepare('SELECT expires_at, private_key_pem_enc FROM generated_oci_keys WHERE id = ?')
+          .get('pending-legacy-key') as { expires_at: string; private_key_pem_enc: string | null };
+        assert.match(migratedRow.expires_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        assert.ok(migratedRow.expires_at > new Date().toISOString());
+
+        const consumedMigrated = migratedDb
+          .prepare('SELECT private_key_pem_enc FROM generated_oci_keys WHERE id = ?')
+          .get('consumed-legacy-key') as { private_key_pem_enc: string | null };
+        assert.equal(consumedMigrated.private_key_pem_enc, null);
+
+        // Migrated pending key must still be consumable (not falsely purged as expired by string comparison)
+        const repos = new DktxRepositories(migratedDb, vault);
+        const pendingLoaded = repos.oracleAccounts.getPendingGeneratedKey('pending-legacy-key');
+        assert.ok(pendingLoaded);
+        assert.equal(pendingLoaded.privateKeyPem, pendingPair.privateKeyPem);
+
+        const consumed = repos.oracleAccounts.consumeGeneratedKey('pending-legacy-key');
+        assert.equal(consumed.privateKeyPem, pendingPair.privateKeyPem);
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+
+        // Create account, rotate key, delete account -> each scrub checkpoints WAL back to 0 bytes
+        const account = repos.oracleAccounts.createAccount({
+          label: 'WAL Checkpoint Tenancy',
+          tenancyOcid: 'ocid1.tenancy.oc1..waltest111',
+          userOcid: 'ocid1.user.oc1..waltest222',
+          homeRegion: 'ap-singapore-1',
+          keyFingerprint: pendingPair.fingerprint,
+          privateKeyPem: consumed.privateKeyPem,
+          providerMode: 'oci',
+        });
+
+        const nextPair = generateOciApiKeyPair();
+        repos.oracleAccounts.updateAccount(account.id, {
+          keyFingerprint: nextPair.fingerprint,
+          privateKeyPem: nextPair.privateKeyPem,
+        });
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+
+        assert.equal(repos.oracleAccounts.deleteAccount(account.id), true);
+        assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0);
+      } finally {
+        migratedDb.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

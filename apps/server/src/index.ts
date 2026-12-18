@@ -7,7 +7,27 @@ import { ensureBootstrapSetupToken } from './security/setupToken.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const ctx = createApp(config);
+  let ctx: ReturnType<typeof createApp> | null = null;
+  let shuttingDown = false;
+  const shutdown = (reason: string, exitCode = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[dktx] Shutting down (${reason})...`);
+    const closing = ctx ? ctx.close() : Promise.resolve();
+    void closing
+      .then(() => process.exit(exitCode))
+      .catch((err) => {
+        console.error('[dktx] Shutdown error:', err);
+        process.exit(1);
+      });
+  };
+
+  ctx = createApp(config, {
+    onLocalDataErased: () => {
+      // Exit shortly after response flushes so Vault keys do not remain in process RAM.
+      setTimeout(() => shutdown('local_data_erased', 0), 150);
+    },
+  });
 
   const recovery = await ctx.safetyLocks.recoverOnStartup();
   ctx.syncWorker.start(true);
@@ -39,24 +59,10 @@ async function main(): Promise<void> {
     }
   }
 
-  let shuttingDown = false;
-  const shutdown = (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`[dktx] Received ${signal}, shutting down gracefully...`);
-    void ctx
-      .close()
-      .then(() => process.exit(0))
-      .catch((err) => {
-        console.error('[dktx] Shutdown error:', err);
-        process.exit(1);
-      });
-  };
-
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT', 0));
+  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
   if (process.platform === 'win32') {
-    process.on('SIGBREAK', () => shutdown('SIGBREAK'));
+    process.on('SIGBREAK', () => shutdown('SIGBREAK', 0));
   }
 }
 

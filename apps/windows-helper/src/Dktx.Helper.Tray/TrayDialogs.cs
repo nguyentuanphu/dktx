@@ -28,8 +28,15 @@ internal static class TrayDialogs
             HelperConsentKind.Rdp => "Remote Desktop (mstsc.exe)",
             HelperConsentKind.AdminTunnel => "SSH Tunnel to Remote HNMO Admin Panel",
             HelperConsentKind.SelfUpdate => "Install Verified HVR Update & Restart",
+            HelperConsentKind.EraseLocalData =>
+                "ERASE ALL Local HVR Data (HVR-Remote, legacy dktx-helper, Local Server DB & master.key, SSH Keys, Pairing Token)\r\n" +
+                "/ XÓA TOÀN BỘ dữ liệu HVR cục bộ (bao gồm thư mục cũ dktx-helper, DB & master.key local, khóa SSH, Pairing Token)",
             _ => "SSH Terminal Session",
         };
+
+        var title = request.Kind == HelperConsentKind.EraseLocalData
+            ? "HNMO VPS Remote (HVR) — Erase Local Data / Xóa dữ liệu cục bộ"
+            : "HNMO VPS Remote (HVR) — Connection Consent";
 
         var message = new StringBuilder()
             .AppendLine($"Allow {actionLabel}?")
@@ -39,14 +46,16 @@ internal static class TrayDialogs
             .AppendLine($"Username: {request.Username}")
             .AppendLine($"Request Origin: {request.Origin}")
             .AppendLine()
-            .Append("Only approve connections you initiated from HNMO VPS Remote (HVR).")
+            .Append(request.Kind == HelperConsentKind.EraseLocalData
+                ? "EN: Oracle Cloud resources & remote 24/7 VPS are untouched.\r\nVI: Tài nguyên Oracle Cloud và VPS 24/7 từ xa KHÔNG bị ảnh hưởng."
+                : "Only approve connections you initiated from HNMO VPS Remote (HVR).")
             .ToString();
 
         var result = MessageBox.Show(
             message,
-            "HNMO VPS Remote (HVR) — Connection Consent",
+            title,
             MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question,
+            request.Kind == HelperConsentKind.EraseLocalData ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2);
         return result == DialogResult.Yes;
     }
@@ -424,9 +433,13 @@ internal sealed class PairingSettingsForm : Form
     private readonly TextBox _originsBox;
     private readonly CheckBox _tailscaleOriginsCheck;
     private readonly CheckBox _startWithWindowsCheck;
+    private readonly Label _folderAclStatusLabel;
     private bool _tokenVisible;
 
-    public PairingSettingsForm(HelperConfigStore config, int listeningPort)
+    public PairingSettingsForm(
+        HelperConfigStore config,
+        int listeningPort,
+        Func<(bool Ok, string Message)>? onEraseLocalData = null)
     {
         _config = config;
         Text = "HNMO VPS Remote (HVR) — Connection & Pairing Settings";
@@ -617,10 +630,125 @@ internal sealed class PairingSettingsForm : Form
             Text = "Launch HNMO VPS Remote (HVR) automatically when Windows starts",
             AutoSize = true,
             Checked = HelperConfigStore.IsStartWithWindowsEnabled(),
-            Margin = new Padding(0, 0, 0, 12),
+            Margin = new Padding(0, 0, 0, 10),
         };
 
-        var bottomBar = new FlowLayoutPanel
+        var aclTitleLbl = new Label
+        {
+            Text = $"App Data Folder Security ({_config.DataDirectory}):",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 0, 4),
+        };
+
+        var aclRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 2,
+            Margin = new Padding(0, 0, 0, 12),
+        };
+        aclRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        aclRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        _folderAclStatusLabel = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(460, 0),
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 6, 8, 6),
+        };
+        var fixAclBtn = TrayDialogs.MakeActionButton("Fix Permissions / Sửa quyền ACL");
+        void RefreshAclBadge()
+        {
+            var report = _config.AuditDataDirectory();
+            if (report.UserOnly && !_config.HasStartupAclWarning)
+            {
+                _folderAclStatusLabel.Text = "OK: User-only NTFS permissions & owner verified. / Đã khóa quyền chỉ cho user hiện tại.";
+                _folderAclStatusLabel.ForeColor = Color.DarkGreen;
+            }
+            else
+            {
+                var firstIssue = _config.StartupAclWarningEn
+                    ?? (report.Issues.Count > 0 ? report.Issues[0] : report.Summary);
+                _folderAclStatusLabel.Text = $"WARNING / CẢNH BÁO: {firstIssue}";
+                _folderAclStatusLabel.ForeColor = Color.DarkRed;
+            }
+        }
+        RefreshAclBadge();
+        fixAclBtn.Click += (_, _) =>
+        {
+            var repaired = _config.EnforceUserOnlyDirectoryPermissions();
+            RefreshAclBadge();
+            if (repaired.UserOnly)
+            {
+                MessageBox.Show(
+                    this,
+                    $"User-only folder permissions & owner enforced cleanly.\r\nĐã khôi phục quyền chỉ dành cho user hiện tại trên:\r\n{repaired.DirectoryPath}",
+                    "HNMO VPS Remote (HVR) — Folder Permissions / Quyền thư mục",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                var issueText = _config.StartupAclWarningEn ?? string.Join("\r\n", repaired.Issues);
+                MessageBox.Show(
+                    this,
+                    $"Could not enforce strict user-only permissions:\r\nKhông thể sửa quyền thư mục:\r\n{issueText}",
+                    "HNMO VPS Remote (HVR) — Permission Error / Lỗi quyền thư mục",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        };
+        aclRow.Controls.Add(_folderAclStatusLabel, 0, 0);
+        aclRow.Controls.Add(fixAclBtn, 1, 0);
+
+        var bottomBar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            Margin = new Padding(0),
+        };
+        bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var eraseLocalBtn = TrayDialogs.MakeActionButton("Erase Local Data... / Xóa dữ liệu...");
+        eraseLocalBtn.ForeColor = Color.DarkRed;
+        eraseLocalBtn.Margin = new Padding(0);
+        eraseLocalBtn.Visible = onEraseLocalData is not null;
+        eraseLocalBtn.Click += (_, _) =>
+        {
+            if (onEraseLocalData is null) return;
+            var confirm = MessageBox.Show(
+                this,
+                "EN: Erase ALL local HVR data (HVR-Remote, legacy dktx-helper, local Control Plane DB & master.key, SSH keys, known hosts, pairing token)?\r\n" +
+                "VI: XÓA TOÀN BỘ dữ liệu HVR cục bộ (gồm thư mục cũ dktx-helper, DB & master.key local, khóa SSH, known hosts, pairing token)?\r\n\r\n" +
+                $"Folders / Thư mục:\r\n• {_config.DataDirectory}\r\n• {_config.ManagedServerDataDirectory}\r\n• {_config.LegacyDataDirectory}\r\n\r\n" +
+                "EN: Your Oracle Cloud resources & remote 24/7 VPS are NOT touched.\r\n" +
+                "VI: Tài nguyên Oracle Cloud và VPS 24/7 từ xa KHÔNG bị ảnh hưởng.",
+                "HNMO VPS Remote (HVR) — Erase Local Data / Xóa dữ liệu cục bộ",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirm != DialogResult.Yes) return;
+
+            var res = onEraseLocalData();
+            MessageBox.Show(
+                this,
+                res.Message,
+                res.Ok
+                    ? "Local Data Erased / Đã xóa dữ liệu cục bộ"
+                    : "Erase Failed / Xóa dữ liệu thất bại",
+                MessageBoxButtons.OK,
+                res.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+            if (res.Ok)
+            {
+                Close();
+            }
+        };
+
+        var rightBtns = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
@@ -652,7 +780,9 @@ internal sealed class PairingSettingsForm : Form
             }
         };
 
-        bottomBar.Controls.AddRange([closeBtn, saveBtn]);
+        rightBtns.Controls.AddRange([closeBtn, saveBtn]);
+        bottomBar.Controls.Add(eraseLocalBtn, 0, 0);
+        bottomBar.Controls.Add(rightBtns, 1, 0);
 
         root.Controls.Add(endpointLabel);
         root.Controls.Add(tokenLbl);
@@ -665,6 +795,8 @@ internal sealed class PairingSettingsForm : Form
         root.Controls.Add(_originsBox);
         root.Controls.Add(_tailscaleOriginsCheck);
         root.Controls.Add(_startWithWindowsCheck);
+        root.Controls.Add(aclTitleLbl);
+        root.Controls.Add(aclRow);
         root.Controls.Add(bottomBar);
 
         Controls.Add(root);

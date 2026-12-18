@@ -61,7 +61,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             allowLoopbackMeshForTests: false,
             log: msg => Debug.WriteLine($"[HVR] {msg}"),
             checkForUpdateAsync: CheckForUpdateInternalAsync,
-            applyUpdateAsync: ApplyUpdateInternalAsync);
+            applyUpdateAsync: ApplyUpdateInternalAsync,
+            getFolderSecurity: () => _config.AuditDataDirectory(),
+            fixFolderSecurity: () => _config.EnforceUserOnlyDirectoryPermissions(),
+            eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternal, ct));
         _server.Start();
 
         _trayIcon = CreateTrayIcon();
@@ -74,6 +77,14 @@ public sealed class TrayApplicationContext : ApplicationContext
             Visible = true,
         };
         _notifyIcon.DoubleClick += (_, _) => _ = OpenDashboardAsync(routeSuffix: null, interactiveErrors: true);
+
+        if (_config.HasStartupAclWarning)
+        {
+            ShowTrayBalloon(
+                "HVR Folder Security Warning / Cảnh báo quyền thư mục",
+                $"{_config.StartupAclWarningEn}\r\n{_config.StartupAclWarningVi}",
+                ToolTipIcon.Warning);
+        }
 
         _ = InitializeLocalBackendAsync(openBrowserOnReady);
         _ = RunBackgroundUpdateCheckLoopAsync();
@@ -164,6 +175,26 @@ public sealed class TrayApplicationContext : ApplicationContext
         var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
         var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
         var checkUpdatesItem = new ToolStripMenuItem("Check for HVR Updates...", null, (_, _) => _ = CheckAndPromptUpdateAsync());
+        var fixAclMenuItem = new ToolStripMenuItem("Fix Folder Permissions / Sửa quyền thư mục...", null, (_, _) =>
+        {
+            var report = _config.EnforceUserOnlyDirectoryPermissions();
+            if (report.UserOnly)
+            {
+                MessageBox.Show(
+                    $"User-only NTFS ACL & owner enforced cleanly on:\r\n{report.DirectoryPath}\r\n\r\nĐã khôi phục quyền chỉ dành cho user hiện tại.",
+                    "HNMO VPS Remote (HVR) — Folder Permissions / Quyền thư mục",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                MessageBox.Show(
+                    $"Folder permission repair failed / Sửa quyền thư mục chưa thành công:\r\n{_config.StartupAclWarningEn}\r\n{_config.StartupAclWarningVi}",
+                    "HNMO VPS Remote (HVR) — Folder Security Warning",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        });
 
         _startupMenuItem = new ToolStripMenuItem("Start With Windows")
         {
@@ -187,6 +218,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             new ToolStripSeparator(),
             manageKeysItem,
             pairingItem,
+            fixAclMenuItem,
             checkUpdatesItem,
             _startupMenuItem,
             new ToolStripSeparator(),
@@ -210,6 +242,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         var (ok, msg) = await _localServer.EnsureRunningAsync(
             port,
             _config.GetWorkspacePath(),
+            _config.ManagedServerDataDirectory,
             progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
 
         SetTrayTooltip(DefaultTrayTooltip());
@@ -226,16 +259,27 @@ public sealed class TrayApplicationContext : ApplicationContext
                 ShowTrayBalloon("HNMO VPS Remote (HVR)", "Local Control Plane & Helper running cleanly (zero CMD window).", ToolTipIcon.Info);
             }
         }
-        else if (openBrowserOnReady)
+        else
         {
-            _uiContext.Post(_ =>
+            if (!string.IsNullOrWhiteSpace(_localServer.LastMigrationWarningEn))
             {
-                MessageBox.Show(
-                    $"Could not auto-start local HVR Control Plane:\r\n{msg}\r\n\r\nIf connecting to a remote VPS over Tailscale, set your https://*.ts.net Dashboard URL in Connection & Pairing Settings.",
-                    "HNMO VPS Remote (HVR)",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
-            }, null);
+                ShowTrayBalloon(
+                    "HVR Data Migration Warning / Cảnh báo chuyển dữ liệu",
+                    $"{_localServer.LastMigrationWarningEn}\r\n{_localServer.LastMigrationWarningVi}",
+                    ToolTipIcon.Warning);
+            }
+
+            if (openBrowserOnReady)
+            {
+                _uiContext.Post(_ =>
+                {
+                    MessageBox.Show(
+                        $"Could not auto-start local HVR Control Plane:\r\n{msg}\r\n\r\nIf connecting to a remote VPS over Tailscale, set your https://*.ts.net Dashboard URL in Connection & Pairing Settings.",
+                        "HNMO VPS Remote (HVR)",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }, null);
+            }
         }
     }
 
@@ -256,11 +300,20 @@ public sealed class TrayApplicationContext : ApplicationContext
             var (ok, msg) = await _localServer.EnsureRunningAsync(
                 localPort,
                 _config.GetWorkspacePath(),
+                _config.ManagedServerDataDirectory,
                 progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
             SetTrayTooltip(DefaultTrayTooltip());
 
             if (!ok)
             {
+                if (!string.IsNullOrWhiteSpace(_localServer.LastMigrationWarningEn))
+                {
+                    ShowTrayBalloon(
+                        "HVR Data Migration Warning / Cảnh báo chuyển dữ liệu",
+                        $"{_localServer.LastMigrationWarningEn}\r\n{_localServer.LastMigrationWarningVi}",
+                        ToolTipIcon.Warning);
+                }
+
                 if (interactiveErrors)
                 {
                     _uiContext.Post(_ =>
@@ -372,7 +425,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort);
+        _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort, EraseLocalDataInternal);
         _pairingForm.FormClosed += (_, _) =>
         {
             _pairingForm = null;
@@ -382,6 +435,32 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
         };
         _pairingForm.Show();
+    }
+
+    private (bool Ok, string Message) EraseLocalDataInternal()
+    {
+        try
+        {
+            _keysForm?.Close();
+            _localServer.StopManagedServer();
+            _vault.ClearAllKeys();
+            var legacyWorkspaceDataDir = _config.GetLegacyWorkspaceServerDataDirectory();
+            var removed = _config.EraseAllLocalData();
+            if (_startupMenuItem is not null)
+            {
+                _startupMenuItem.Checked = false;
+            }
+            ShowTrayBalloon(
+                "HNMO VPS Remote (HVR)",
+                $"Erased {removed} local file(s) (HVR, legacy dktx-helper, workspace ./data & local server DB/master.key). / Đã xóa {removed} file dữ liệu cục bộ.",
+                ToolTipIcon.Info);
+            var wsNote = string.IsNullOrWhiteSpace(legacyWorkspaceDataDir) ? string.Empty : $", {legacyWorkspaceDataDir}";
+            return (true, $"EN: Erased {removed} local file(s) across {_config.DataDirectory}, {_config.ManagedServerDataDirectory}, {_config.LegacyDataDirectory}{wsNote}.\r\nVI: Đã xóa {removed} file dữ liệu cục bộ (gồm thư mục cũ dktx-helper, dữ liệu workspace cũ và DB/master.key cục bộ).");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Failed to erase local HVR data / Không thể xóa dữ liệu cục bộ: {ex.Message}");
+        }
     }
 
     private Task<bool> RequestConsentOnUiThreadAsync(HelperConsentRequest request, CancellationToken ct) =>

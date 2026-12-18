@@ -9,6 +9,7 @@ import {
   type AlertItem,
   type AlertRuleConfig,
   type AlertSeverity,
+  type GeneratedOciKeySummary,
   type HnmoControlStatus,
   type HnmoLinkSummary,
   type IdleReclamationRisk,
@@ -35,7 +36,7 @@ import {
 import { AuditLogger } from '../security/audit.js';
 import type { AuthenticatorTransportFuture } from '../security/auth.js';
 import { CryptoVault } from '../security/cryptoVault.js';
-import { withTransaction } from './database.js';
+import { checkpointWalTruncate, withTransaction } from './database.js';
 
 type Row = Record<string, unknown>;
 
@@ -1160,9 +1161,26 @@ export class OracleAccountsRepository {
     params.push(new Date().toISOString());
     params.push(id);
 
-    this.db
-      .prepare(`UPDATE oracle_accounts SET ${sets.join(', ')} WHERE id = ?`)
-      .run(...params);
+    let scrubbedPreviousKey = false;
+    withTransaction(this.db, () => {
+      if (input.privateKeyPem !== undefined && input.privateKeyPem.trim().length > 0) {
+        scrubbedPreviousKey = true;
+        // Explicitly scrub previous encrypted key before writing replacement ciphertext.
+        this.db
+          .prepare('UPDATE oracle_accounts SET private_key_pem_enc = NULL, has_private_key = 0 WHERE id = ?')
+          .run(id);
+        this.db
+          .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NOT NULL AND fingerprint = ?')
+          .run(existing.keyFingerprint);
+      }
+
+      this.db
+        .prepare(`UPDATE oracle_accounts SET ${sets.join(', ')} WHERE id = ?`)
+        .run(...params);
+    });
+    if (scrubbedPreviousKey) {
+      checkpointWalTruncate(this.db);
+    }
 
     return this.getAccountById(id);
   }
@@ -1183,10 +1201,163 @@ export class OracleAccountsRepository {
   }
 
   deleteAccount(id: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM oracle_accounts WHERE id = ?')
-      .run(id);
-    return Number(res.changes) > 0;
+    const deleted = withTransaction(this.db, () => {
+      const existing = this.db
+        .prepare('SELECT key_fingerprint FROM oracle_accounts WHERE id = ?')
+        .get(id) as { key_fingerprint: string } | undefined;
+      if (!existing) return false;
+
+      // Scrub sensitive encrypted fields cleanly before deleting the account row.
+      this.db
+        .prepare(
+          `UPDATE oracle_accounts
+           SET private_key_pem_enc = NULL,
+               has_private_key = 0,
+               tenancy_ocid_enc = '',
+               user_ocid_enc = ''
+           WHERE id = ?`,
+        )
+        .run(id);
+      this.db
+        .prepare('DELETE FROM generated_oci_keys WHERE fingerprint = ?')
+        .run(existing.key_fingerprint);
+      const res = this.db
+        .prepare('DELETE FROM oracle_accounts WHERE id = ?')
+        .run(id);
+      return Number(res.changes) > 0;
+    });
+    if (deleted) {
+      checkpointWalTruncate(this.db);
+    }
+    return deleted;
+  }
+
+  /**
+   * Sweeps expired unconsumed generated keys and clears any lingering ciphertext on consumed rows.
+   */
+  purgeExpiredGeneratedKeys(nowIso: string = new Date().toISOString()): number {
+    let scrubbedOrDeleted = false;
+    const purgedCount = withTransaction(this.db, () => {
+      const nulled = this.db
+        .prepare('UPDATE generated_oci_keys SET private_key_pem_enc = NULL WHERE consumed_at IS NOT NULL AND private_key_pem_enc IS NOT NULL')
+        .run();
+      const res = this.db
+        .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NULL AND expires_at <= ?')
+        .run(nowIso);
+      const count = Number(res.changes);
+      scrubbedOrDeleted = Number(nulled.changes) > 0 || count > 0;
+      return count;
+    });
+    if (scrubbedOrDeleted) {
+      checkpointWalTruncate(this.db);
+    }
+    return purgedCount;
+  }
+
+  /**
+   * Stores an encrypted server-generated OCI API signing key pair with explicit expiry and returns
+   * strictly the non-secret public metadata (`keyId`, `fingerprint`, `publicKeyPem`, `createdAt`).
+   */
+  storeGeneratedKey(input: {
+    fingerprint: string;
+    publicKeyPem: string;
+    privateKeyPem: string;
+    createdByUserId?: string | null;
+    ttlMs?: number;
+  }): GeneratedOciKeySummary {
+    const keyId = randomUUID();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const ttlMs =
+      typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) && input.ttlMs > 0
+        ? input.ttlMs
+        : 60 * 60 * 1000;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const enc = this.vault.encrypt(input.privateKeyPem);
+
+    withTransaction(this.db, () => {
+      this.purgeExpiredGeneratedKeys(now);
+      this.db
+        .prepare(
+          `INSERT INTO generated_oci_keys (
+            id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          keyId,
+          input.fingerprint.trim(),
+          input.publicKeyPem,
+          enc,
+          input.createdByUserId ?? null,
+          now,
+          expiresAt,
+        );
+    });
+
+    checkpointWalTruncate(this.db);
+    return {
+      keyId,
+      fingerprint: input.fingerprint.trim(),
+      publicKeyPem: input.publicKeyPem,
+      createdAt: now,
+    };
+  }
+
+  /**
+   * Retrieves a non-expired pending server-generated key pair internally (for pre-save OCI testing).
+   */
+  getPendingGeneratedKey(
+    keyId: string,
+  ): { keyId: string; fingerprint: string; privateKeyPem: string } | null {
+    const now = new Date().toISOString();
+    this.purgeExpiredGeneratedKeys(now);
+    const row = this.db
+      .prepare(
+        `SELECT id, fingerprint, private_key_pem_enc
+         FROM generated_oci_keys
+         WHERE id = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?
+           AND private_key_pem_enc IS NOT NULL`,
+      )
+      .get(keyId, now) as Row | undefined;
+    if (!row) return null;
+    return {
+      keyId: String(row.id),
+      fingerprint: String(row.fingerprint),
+      privateKeyPem: this.vault.decrypt(String(row.private_key_pem_enc)),
+    };
+  }
+
+  /**
+   * Atomically marks a generated key handle as consumed, nulls `private_key_pem_enc`, and returns
+   * its decrypted private PEM + fingerprint so the key binds strictly to one `oracle_accounts` row.
+   */
+  consumeGeneratedKey(keyId: string): {
+    keyId: string;
+    fingerprint: string;
+    privateKeyPem: string;
+  } {
+    const pending = withTransaction(this.db, () => {
+      const now = new Date().toISOString();
+      const found = this.getPendingGeneratedKey(keyId);
+      if (!found) {
+        throw new Error('Generated OCI key handle was not found, expired, or has already been consumed.');
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE generated_oci_keys
+           SET consumed_at = ?, private_key_pem_enc = NULL
+           WHERE id = ? AND consumed_at IS NULL AND expires_at > ?`,
+        )
+        .run(now, keyId, now);
+      if (Number(res.changes) !== 1) {
+        throw new Error('Generated OCI key handle has already been consumed or expired.');
+      }
+      return found;
+    });
+    checkpointWalTruncate(this.db);
+    return pending;
   }
 
   upsertCompartments(
@@ -2421,6 +2592,39 @@ export class DktxRepositories {
     this.hnmoLinks = new HnmoLinksRepository(db, vault);
     this.kvConfig = new KvConfigRepository(db, vault);
     this.audit = new AuditLogger(db);
+  }
+
+  /**
+   * Erases all local database records across tables inside one transaction
+   * (used by Settings -> Erase Local Data).
+   */
+  eraseAllLocalData(): void {
+    withTransaction(this.db, () => {
+      const tables = [
+        'hnmo_links',
+        'safety_locks',
+        'push_subscriptions',
+        'alerts',
+        'alert_rules',
+        'account_usages',
+        'instance_volumes',
+        'instance_metrics',
+        'instances',
+        'oracle_compartments',
+        'oracle_accounts',
+        'generated_oci_keys',
+        'paired_devices',
+        'passkeys',
+        'sessions',
+        'users',
+        'kv_config',
+        'audit_log',
+      ];
+      for (const table of tables) {
+        this.db.prepare(`DELETE FROM ${table}`).run();
+      }
+    });
+    checkpointWalTruncate(this.db);
   }
 }
 

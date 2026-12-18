@@ -74,6 +74,10 @@ jobs:
       - name: Test Windows Helper Core
         run: dotnet test apps/windows-helper/tests/Dktx.Helper.Core.Tests/Dktx.Helper.Core.Tests.csproj --no-restore -c Release
 
+      - name: Test Windows Helper Tray (Windows only)
+        if: matrix.os == 'windows-latest'
+        run: dotnet test apps/windows-helper/tests/Dktx.Helper.Tray.Tests/Dktx.Helper.Tray.Tests.csproj --no-restore -c Release
+
       - name: Determine release version tag
         id: ver
         if: matrix.os == 'windows-latest'

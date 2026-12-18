@@ -38,12 +38,18 @@ public sealed class HelperConfigStore
     private readonly string _settingsPath;
     private readonly string _knownHostsPath;
     private readonly ISecretProtector _protector;
+    private readonly string? _legacyWorkspaceDataDirOverride;
     private readonly Lock _sync = new();
 
     private StoredSettings _settings = new();
     private Dictionary<string, string> _knownHosts = new(StringComparer.OrdinalIgnoreCase);
 
-    public HelperConfigStore(string dataDirectory, ISecretProtector protector)
+    public HelperConfigStore(
+        string dataDirectory,
+        ISecretProtector protector,
+        string? legacyDataDirectory = null,
+        string? serverDataDirectory = null,
+        string? legacyWorkspaceDataDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory))
         {
@@ -51,8 +57,30 @@ public sealed class HelperConfigStore
         }
 
         DataDirectory = Path.GetFullPath(dataDirectory);
-        MigrateLegacyDataDirectoryIfNeeded(DataDirectory);
-        Directory.CreateDirectory(DataDirectory);
+        LegacyDataDirectory = legacyDataDirectory is not null
+            ? (string.IsNullOrWhiteSpace(legacyDataDirectory) ? string.Empty : Path.GetFullPath(legacyDataDirectory))
+            : GetDefaultLegacyDataDirectory();
+        ManagedServerDataDirectory = !string.IsNullOrWhiteSpace(serverDataDirectory)
+            ? Path.GetFullPath(serverDataDirectory)
+            : Path.Combine(DataDirectory, "server-data");
+        _legacyWorkspaceDataDirOverride = legacyWorkspaceDataDirectory is not null
+            ? (string.IsNullOrWhiteSpace(legacyWorkspaceDataDirectory) ? string.Empty : Path.GetFullPath(legacyWorkspaceDataDirectory))
+            : null;
+
+        MigrateLegacyDataDirectoryIfNeeded(DataDirectory, LegacyDataDirectory);
+
+        var aclOk = UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+            DataDirectory,
+            out var aclReport,
+            out var errEn,
+            out var errVi);
+        StartupFolderSecurityReport = aclReport;
+        if (!aclOk)
+        {
+            StartupAclWarningEn = errEn;
+            StartupAclWarningVi = errVi;
+        }
+
         _settingsPath = Path.Combine(DataDirectory, "settings.json");
         _knownHostsPath = Path.Combine(DataDirectory, "known-hosts.json");
         VaultFilePath = Path.Combine(DataDirectory, "keys.vault.json");
@@ -64,7 +92,51 @@ public sealed class HelperConfigStore
 
     public string DataDirectory { get; }
 
+    public string LegacyDataDirectory { get; }
+
+    public string ManagedServerDataDirectory { get; }
+
     public string VaultFilePath { get; }
+
+    public string? GetLegacyWorkspaceServerDataDirectory()
+    {
+        lock (_sync)
+        {
+            return ResolveLegacyWorkspaceServerDataDirectoryLocked();
+        }
+    }
+
+    private string? ResolveLegacyWorkspaceServerDataDirectoryLocked()
+    {
+        if (_legacyWorkspaceDataDirOverride is not null)
+        {
+            return string.IsNullOrWhiteSpace(_legacyWorkspaceDataDirOverride)
+                ? null
+                : _legacyWorkspaceDataDirOverride;
+        }
+
+        if (string.IsNullOrWhiteSpace(_settings.WorkspacePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.GetFullPath(Path.Combine(_settings.WorkspacePath, "data"));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public FolderSecurityReport? StartupFolderSecurityReport { get; private set; }
+
+    public string? StartupAclWarningEn { get; private set; }
+
+    public string? StartupAclWarningVi { get; private set; }
+
+    public bool HasStartupAclWarning => !string.IsNullOrEmpty(StartupAclWarningEn);
 
     public static string GetDefaultDataDirectory()
     {
@@ -72,16 +144,15 @@ public sealed class HelperConfigStore
         return Path.Combine(localAppData, "HVR-Remote");
     }
 
-    private static void MigrateLegacyDataDirectoryIfNeeded(string targetDir)
+    public static string GetDefaultLegacyDataDirectory()
     {
-        if (Directory.Exists(targetDir))
-        {
-            return;
-        }
-
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var legacyDir = Path.Combine(localAppData, "dktx-helper");
-        if (!Directory.Exists(legacyDir))
+        return Path.Combine(localAppData, "dktx-helper");
+    }
+
+    private static void MigrateLegacyDataDirectoryIfNeeded(string targetDir, string legacyDir)
+    {
+        if (Directory.Exists(targetDir) || string.IsNullOrWhiteSpace(legacyDir) || !Directory.Exists(legacyDir))
         {
             return;
         }
@@ -315,6 +386,88 @@ public sealed class HelperConfigStore
         }
     }
 
+    public FolderSecurityReport AuditDataDirectory() =>
+        UserOnlyDirectorySecurity.AuditDirectory(DataDirectory);
+
+    public FolderSecurityReport EnforceUserOnlyDirectoryPermissions()
+    {
+        var ok = UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+            DataDirectory,
+            out var report,
+            out var errEn,
+            out var errVi);
+        if (!string.IsNullOrWhiteSpace(ManagedServerDataDirectory) &&
+            !string.Equals(ManagedServerDataDirectory, DataDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+                ManagedServerDataDirectory,
+                out _,
+                out _,
+                out _);
+        }
+
+        StartupFolderSecurityReport = report;
+        StartupAclWarningEn = ok ? null : errEn;
+        StartupAclWarningVi = ok ? null : errVi;
+        return report;
+    }
+
+    public int EraseAllLocalData()
+    {
+        lock (_sync)
+        {
+            var legacyWorkspaceDataDir = ResolveLegacyWorkspaceServerDataDirectoryLocked();
+
+            _knownHosts.Clear();
+            _settings = new StoredSettings();
+            SetStartWithWindowsEnabled(false);
+
+            var removed = 0;
+            var wipedRoots = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+            void WipeCandidateRoot(string? rawPath, bool deleteEmptyLegacyDirectory)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath))
+                {
+                    return;
+                }
+
+                var fullPath = Path.GetFullPath(rawPath)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!wipedRoots.Add(fullPath))
+                {
+                    return;
+                }
+
+                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(fullPath);
+
+                if (deleteEmptyLegacyDirectory && Directory.Exists(fullPath))
+                {
+                    var dirInfo = new DirectoryInfo(fullPath);
+                    if (!UserOnlyDirectorySecurity.IsReparsePointOrSymlink(dirInfo))
+                    {
+                        try
+                        {
+                            Directory.Delete(fullPath, recursive: false);
+                        }
+                        catch
+                        {
+                            // Ignore if OS holds directory handle or non-empty files remain.
+                        }
+                    }
+                }
+            }
+
+            // Wipe separate managed Control Plane server data folder first if distinct from DataDirectory.
+            WipeCandidateRoot(ManagedServerDataDirectory, deleteEmptyLegacyDirectory: false);
+            WipeCandidateRoot(DataDirectory, deleteEmptyLegacyDirectory: false);
+            WipeCandidateRoot(LegacyDataDirectory, deleteEmptyLegacyDirectory: true);
+            WipeCandidateRoot(legacyWorkspaceDataDir, deleteEmptyLegacyDirectory: true);
+
+            return removed;
+        }
+    }
+
     public string? GetPinnedHostKey(string host, int port)
     {
         var key = $"{host.Trim().ToLowerInvariant()}:{port}";
@@ -358,7 +511,14 @@ public sealed class HelperConfigStore
             {
                 ProtectedPairingTokenBase64 = Convert.ToBase64String(encrypted),
             };
-            SaveSettingsLocked();
+            try
+            {
+                SaveSettingsLocked();
+            }
+            catch
+            {
+                // Startup tolerance: if data directory permissions block writes initially, keep in-memory token cleanly.
+            }
             return token;
         }
         finally

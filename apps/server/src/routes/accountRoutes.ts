@@ -13,6 +13,8 @@ import {
 } from '@dktx/shared';
 import { evaluateFreeTierUsage } from '../oci/freeTier.js';
 import { createOciProvider } from '../oci/provider.js';
+import { generateOciApiKeyPairAsync } from '../oci/signer.js';
+import { withTransaction } from '../db/database.js';
 import {
   asyncRoute,
   getParam,
@@ -250,6 +252,57 @@ export function createAccountRouter(services: AppServices): Router {
   );
 
   router.post(
+    '/accounts/oci-keys/generate',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+
+      const keygenRate = services.stepUpLimiter.check(
+        `oci_keygen:${auth.user.id}:${auth.sourceIp}`,
+        10,
+        5 * 60_000,
+      );
+      if (!keygenRate.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(keygenRate.retryAfterMs / 1000)));
+        res.status(429).json({
+          error: 'Too many OCI key generation requests. Please wait before generating another key pair.',
+        });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'oci_api_key',
+        targetId: 'generate-oci-key',
+      });
+      if (!stepUpOk) return;
+
+      const generated = await generateOciApiKeyPairAsync();
+      const summary = services.repos.oracleAccounts.storeGeneratedKey({
+        fingerprint: generated.fingerprint,
+        publicKeyPem: generated.publicKeyPem,
+        privateKeyPem: generated.privateKeyPem,
+        createdByUserId: auth.user.id,
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'oci:key_generate',
+        targetType: 'oci_api_key',
+        targetId: summary.keyId,
+        outcome: 'success',
+        details: { fingerprint: summary.fingerprint },
+      });
+
+      res.status(201).json({ key: summary });
+    }),
+  );
+
+  router.post(
     '/accounts/test',
     requireAuth(services),
     asyncRoute(async (req, res) => {
@@ -324,19 +377,38 @@ export function createAccountRouter(services: AppServices): Router {
         return;
       }
 
+      const generatedKeyId =
+        typeof body.generatedKeyId === 'string' && body.generatedKeyId.trim()
+          ? body.generatedKeyId.trim()
+          : '';
+      const resolvedPendingKey = generatedKeyId
+        ? services.repos.oracleAccounts.getPendingGeneratedKey(generatedKeyId)
+        : null;
+      if (generatedKeyId && !resolvedPendingKey) {
+        res.status(400).json({
+          error: 'Generated OCI key handle was not found or has already been used.',
+        });
+        return;
+      }
+
+      const effectiveKeyFingerprint =
+        resolvedPendingKey?.fingerprint ??
+        (typeof body.keyFingerprint === 'string' ? body.keyFingerprint.trim() : '');
+      const effectivePrivateKeyPem =
+        resolvedPendingKey?.privateKeyPem ??
+        (typeof body.privateKeyPem === 'string' ? body.privateKeyPem : '');
+
       if (
         typeof body.tenancyOcid !== 'string' ||
         !body.tenancyOcid.trim() ||
         typeof body.userOcid !== 'string' ||
         !body.userOcid.trim() ||
-        typeof body.keyFingerprint !== 'string' ||
-        !body.keyFingerprint.trim() ||
-        typeof body.privateKeyPem !== 'string' ||
-        !body.privateKeyPem.trim()
+        !effectiveKeyFingerprint ||
+        !effectivePrivateKeyPem.trim()
       ) {
         res.status(400).json({
           error:
-            'tenancyOcid, userOcid, keyFingerprint, and privateKeyPem are required for real OCI connection tests.',
+            'tenancyOcid, userOcid, and either generatedKeyId or keyFingerprint + privateKeyPem are required for real OCI connection tests.',
         });
         return;
       }
@@ -346,8 +418,8 @@ export function createAccountRouter(services: AppServices): Router {
         {
           tenancyOcid: body.tenancyOcid.trim(),
           userOcid: body.userOcid.trim(),
-          keyFingerprint: body.keyFingerprint.trim(),
-          privateKeyPem: body.privateKeyPem,
+          keyFingerprint: effectiveKeyFingerprint,
+          privateKeyPem: effectivePrivateKeyPem,
         },
         homeRegion,
       );
@@ -393,6 +465,10 @@ export function createAccountRouter(services: AppServices): Router {
           : providerMode === 'sandbox_mock'
             ? `ocid1.user.oc1..mock${suffix}`
             : '';
+      const generatedKeyId =
+        typeof body.generatedKeyId === 'string' && body.generatedKeyId.trim()
+          ? body.generatedKeyId.trim()
+          : '';
       const keyFingerprint =
         typeof body.keyFingerprint === 'string' && body.keyFingerprint.trim()
           ? body.keyFingerprint.trim()
@@ -403,10 +479,23 @@ export function createAccountRouter(services: AppServices): Router {
         typeof body.privateKeyPem === 'string' ? body.privateKeyPem : undefined;
 
       if (providerMode === 'oci') {
-        if (!tenancyOcid || !userOcid || !keyFingerprint || !privateKeyPem?.trim()) {
+        if (!tenancyOcid || !userOcid) {
+          res.status(400).json({
+            error: 'Real OCI accounts require tenancyOcid and userOcid.',
+          });
+          return;
+        }
+        if (generatedKeyId) {
+          if (!services.repos.oracleAccounts.getPendingGeneratedKey(generatedKeyId)) {
+            res.status(400).json({
+              error: 'Generated OCI key handle was not found or has already been used.',
+            });
+            return;
+          }
+        } else if (!keyFingerprint || !privateKeyPem?.trim()) {
           res.status(400).json({
             error:
-              'Real OCI accounts require tenancyOcid, userOcid, keyFingerprint, and privateKeyPem.',
+              'Real OCI accounts require generatedKeyId or keyFingerprint and privateKeyPem.',
           });
           return;
         }
@@ -420,17 +509,22 @@ export function createAccountRouter(services: AppServices): Router {
       });
       if (!ok) return;
 
-      const created = services.repos.oracleAccounts.createAccount({
-        label,
-        tenancyOcid,
-        userOcid,
-        homeRegion,
-        regions: sanitizeRegions(body.regions, homeRegion),
-        keyFingerprint,
-        privateKeyPem,
-        privilegeMode,
-        providerMode,
-        quota: sanitizeQuotaPatch(body.quota),
+      const created = withTransaction(services.repos.db, () => {
+        const consumedKey = generatedKeyId
+          ? services.repos.oracleAccounts.consumeGeneratedKey(generatedKeyId)
+          : null;
+        return services.repos.oracleAccounts.createAccount({
+          label,
+          tenancyOcid,
+          userOcid,
+          homeRegion,
+          regions: sanitizeRegions(body.regions, homeRegion),
+          keyFingerprint: consumedKey?.fingerprint ?? keyFingerprint,
+          privateKeyPem: consumedKey?.privateKeyPem ?? privateKeyPem,
+          privilegeMode,
+          providerMode,
+          quota: sanitizeQuotaPatch(body.quota),
+        });
       });
 
       services.repos.audit.log({
@@ -510,6 +604,20 @@ export function createAccountRouter(services: AppServices): Router {
         patch.quota = quotaPatch;
       }
 
+      const generatedKeyId =
+        typeof body.generatedKeyId === 'string' && body.generatedKeyId.trim()
+          ? body.generatedKeyId.trim()
+          : '';
+      if (
+        generatedKeyId &&
+        !services.repos.oracleAccounts.getPendingGeneratedKey(generatedKeyId)
+      ) {
+        res.status(400).json({
+          error: 'Generated OCI key handle was not found or has already been used.',
+        });
+        return;
+      }
+
       const ok = await verifyStepUp(services, req, res, {
         action: 'oci:account_write',
         targetType: 'oracle_account',
@@ -518,7 +626,15 @@ export function createAccountRouter(services: AppServices): Router {
       });
       if (!ok) return;
 
-      const updated = services.repos.oracleAccounts.updateAccount(id, patch)!;
+      const updated = withTransaction(services.repos.db, () => {
+        if (generatedKeyId) {
+          const consumedKey =
+            services.repos.oracleAccounts.consumeGeneratedKey(generatedKeyId);
+          patch.keyFingerprint = consumedKey.fingerprint;
+          patch.privateKeyPem = consumedKey.privateKeyPem;
+        }
+        return services.repos.oracleAccounts.updateAccount(id, patch)!;
+      });
 
       services.repos.audit.log({
         actorUserId: auth.user.id,

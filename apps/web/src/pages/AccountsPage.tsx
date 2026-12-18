@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import {
   canPerform,
   DEFAULT_ALWAYS_FREE_QUOTA,
+  type GeneratedOciKeySummary,
   type OracleAccountCreateInput,
   type OracleAccountSummary,
   type OracleAccountUpdateInput,
@@ -32,6 +33,7 @@ interface AccountFormState {
   regionsText: string;
   keyFingerprint: string;
   privateKeyPem: string;
+  generatedKeyId: string;
   quota: OracleFreeTierQuota;
 }
 
@@ -63,6 +65,15 @@ type PendingStepUpAction =
       confirmLabel: string;
       requiredTargetName: string;
       fallbackTargetLabel: string;
+    }
+  | {
+      kind: 'generate_key';
+      target: 'add' | 'edit';
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName?: string | null;
+      fallbackTargetLabel: string;
     };
 
 function makeEmptyCreateForm(): AccountFormState {
@@ -76,6 +87,7 @@ function makeEmptyCreateForm(): AccountFormState {
     regionsText: 'ap-singapore-1',
     keyFingerprint: '',
     privateKeyPem: '',
+    generatedKeyId: '',
     quota: { ...DEFAULT_ALWAYS_FREE_QUOTA },
   };
 }
@@ -91,6 +103,7 @@ function makeEditForm(account: OracleAccountSummary): AccountFormState {
     regionsText: account.regions.join(', '),
     keyFingerprint: account.keyFingerprint,
     privateKeyPem: '',
+    generatedKeyId: '',
     quota: { ...account.quota },
   };
 }
@@ -268,6 +281,8 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
     message: string;
     compartments?: OracleCompartment[];
   } | null>(null);
+  const [addGeneratedKey, setAddGeneratedKey] = useState<GeneratedOciKeySummary | null>(null);
+  const [showManualAddKey, setShowManualAddKey] = useState(false);
 
   // Edit / Rotate Key panel
   const [editingAccount, setEditingAccount] = useState<OracleAccountSummary | null>(null);
@@ -278,6 +293,11 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
     message: string;
     compartments?: OracleCompartment[];
   } | null>(null);
+  const [editGeneratedKey, setEditGeneratedKey] = useState<GeneratedOciKeySummary | null>(null);
+  const [showManualEditKey, setShowManualEditKey] = useState(false);
+
+  const [generatingKeyFor, setGeneratingKeyFor] = useState<'add' | 'edit' | null>(null);
+  const [copiedPublicKey, setCopiedPublicKey] = useState<'add' | 'edit' | null>(null);
 
   // Per-account test & sync tracking
   const [busyAccountIds, setBusyAccountIds] = useState<Record<string, 'sync' | 'test'>>({});
@@ -330,6 +350,39 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
     }
   };
 
+  const handleCopyPublicKey = async (target: 'add' | 'edit', pem: string) => {
+    try {
+      await navigator.clipboard.writeText(pem);
+      setCopiedPublicKey(target);
+      window.setTimeout(() => {
+        setCopiedPublicKey((prev) => (prev === target ? null : prev));
+      }, 2500);
+    } catch {
+      setBanner({
+        kind: 'error',
+        text: 'Clipboard access blocked. Please select and copy the public key PEM manually.',
+      });
+    }
+  };
+
+  const handleGenerateOciKey = (target: 'add' | 'edit') => {
+    if (!isAdmin) return;
+    setStepUpError(null);
+    setPendingAction({
+      kind: 'generate_key',
+      target,
+      title:
+        target === 'add'
+          ? 'Generate RSA-2048 OCI Key Pair Inside dktx'
+          : 'Generate Replacement OCI Key Pair Inside dktx',
+      description:
+        'Verify 2FA to generate a server-side RSA-2048 OCI signing key pair encrypted at rest. Only the Public Key (PEM) and fingerprint will be shown for OCI Console ("Paste a public key").',
+      confirmLabel: 'Verify 2FA & Generate Key',
+      requiredTargetName: null,
+      fallbackTargetLabel: 'generate-oci-key',
+    });
+  };
+
   const handleTestNewAccount = async () => {
     setTestingAdd(true);
     setAddTestResult(null);
@@ -343,6 +396,9 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
         homeRegion: addForm.homeRegion.trim(),
         regions: parseRegionsInput(addForm.regionsText, addForm.homeRegion),
         keyFingerprint: addForm.keyFingerprint.trim(),
+        ...(addForm.generatedKeyId.trim()
+          ? { generatedKeyId: addForm.generatedKeyId.trim() }
+          : {}),
         privateKeyPem: addForm.privateKeyPem.trim() || undefined,
       });
       setAddTestResult(res);
@@ -397,14 +453,14 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
       if (!addForm.tenancyOcid.trim() || !addForm.userOcid.trim() || !addForm.keyFingerprint.trim()) {
         setBanner({
           kind: 'error',
-          text: 'Real OCI mode requires Tenancy OCID, User OCID, and Key Fingerprint.',
+          text: 'Real OCI mode requires Tenancy OCID, User OCID, and Key Fingerprint (generate a key inside dktx or enter manually).',
         });
         return;
       }
-      if (!addForm.privateKeyPem.trim()) {
+      if (!addForm.generatedKeyId.trim() && !addForm.privateKeyPem.trim()) {
         setBanner({
           kind: 'error',
-          text: 'Real OCI mode requires pasting or loading the RSA Private PEM Key.',
+          text: 'Real OCI mode requires clicking "Generate Key Pair Inside dktx" (recommended) or pasting an existing RSA private PEM key.',
         });
         return;
       }
@@ -420,6 +476,7 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
       homeRegion,
       regions,
       keyFingerprint: addForm.keyFingerprint.trim() || (isMock ? '00:11:22:33:44:55:66:77' : ''),
+      ...(addForm.generatedKeyId.trim() ? { generatedKeyId: addForm.generatedKeyId.trim() } : {}),
       ...(addForm.privateKeyPem.trim() ? { privateKeyPem: addForm.privateKeyPem.trim() } : {}),
       quota: { ...addForm.quota },
     };
@@ -456,6 +513,7 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
       keyFingerprint: editForm.keyFingerprint.trim() || editingAccount.keyFingerprint,
       privilegeMode: editForm.privilegeMode,
       quota: { ...editForm.quota },
+      ...(editForm.generatedKeyId.trim() ? { generatedKeyId: editForm.generatedKeyId.trim() } : {}),
       ...(editForm.privateKeyPem.trim() ? { privateKeyPem: editForm.privateKeyPem.trim() } : {}),
     };
 
@@ -464,7 +522,7 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
       kind: 'update',
       accountId: editingAccount.id,
       title: `Update Account "${editingAccount.label}"`,
-      description: payload.privateKeyPem
+      description: payload.privateKeyPem || payload.generatedKeyId
         ? 'Verify 2FA to update account settings and rotate the encrypted API private key.'
         : 'Verify 2FA to update account configuration and Always Free quota thresholds.',
       confirmLabel: 'Save Changes',
@@ -515,6 +573,8 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
       if (pendingAction.kind === 'create') {
         const created = await api.createAccount(pendingAction.payload, proof);
         setAddForm(makeEmptyCreateForm());
+        setAddGeneratedKey(null);
+        setShowManualAddKey(false);
         setAddTestResult(null);
         setShowAddForm(false);
         setBanner({
@@ -528,11 +588,45 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
           proof,
         );
         setEditingAccount(null);
+        setEditGeneratedKey(null);
+        setShowManualEditKey(false);
         setEditForm(makeEmptyCreateForm());
         setBanner({
           kind: 'success',
           text: `Updated Oracle account "${updated.label}".`,
         });
+      } else if (pendingAction.kind === 'generate_key') {
+        setGeneratingKeyFor(pendingAction.target);
+        try {
+          const key = await api.generateOciKey(proof);
+          if (pendingAction.target === 'add') {
+            setAddGeneratedKey(key);
+            setShowManualAddKey(false);
+            setAddTestResult(null);
+            setAddForm((f) => ({
+              ...f,
+              generatedKeyId: key.keyId,
+              keyFingerprint: key.fingerprint,
+              privateKeyPem: '',
+            }));
+          } else {
+            setEditGeneratedKey(key);
+            setShowManualEditKey(false);
+            setEditTestResult(null);
+            setEditForm((f) => ({
+              ...f,
+              generatedKeyId: key.keyId,
+              keyFingerprint: key.fingerprint,
+              privateKeyPem: '',
+            }));
+          }
+          setBanner({
+            kind: 'success',
+            text: 'Generated RSA-2048 OCI key pair inside dktx (private key encrypted at rest; never downloaded). Copy the Public Key PEM and paste it into OCI Console -> Paste a public key.',
+          });
+        } finally {
+          setGeneratingKeyFor(null);
+        }
       } else {
         await api.deleteAccount(pendingAction.accountId, proof);
         if (editingAccount?.id === pendingAction.accountId) {
@@ -949,27 +1043,106 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
                   id="add-fingerprint"
                   type="text"
                   className="dktx-input dktx-mono"
-                  placeholder="aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+                  placeholder="Generated automatically below or paste aa:bb:cc..."
                   value={addForm.keyFingerprint}
+                  readOnly={Boolean(addGeneratedKey && !showManualAddKey)}
                   onChange={(e) => setAddForm((f) => ({ ...f, keyFingerprint: e.target.value }))}
                   required={addForm.providerMode === 'oci'}
                 />
               </div>
             </div>
 
-            <SafeSecretInput
-              id="add-private-pem"
-              label="RSA Private Key (PEM)"
-              value={addForm.privateKeyPem}
-              onChange={(nextValue) => setAddForm((f) => ({ ...f, privateKeyPem: nextValue }))}
-              multiline={true}
-              rows={5}
-              allowFileUpload={true}
-              accept=".pem,.key,.txt"
-              required={addForm.providerMode === 'oci'}
-              placeholder="Paste RSA private key (PEM format) locally or click Load .pem file"
-              securityHint="Write-only — read locally in browser & encrypted at rest on server"
-            />
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                background: 'rgba(15, 23, 42, 0.55)',
+                border: '1px solid rgba(148, 163, 184, 0.2)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    OCI API Key Setup (Private key stays inside dktx — never downloaded to PC)
+                  </div>
+                  <div className="dktx-hint" style={{ fontSize: 12 }}>
+                    Generate RSA-2048 inside dktx and paste only the Public Key into Oracle Console, or switch to manual PEM paste.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                    disabled={generatingKeyFor === 'add'}
+                    onClick={() => void handleGenerateOciKey('add')}
+                  >
+                    {generatingKeyFor === 'add'
+                      ? 'Generating Key…'
+                      : addGeneratedKey
+                        ? '↻ Regenerate Key Inside dktx'
+                        : '⚡ Generate Key Pair Inside dktx'}
+                  </button>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                    onClick={() => setShowManualAddKey((v) => !v)}
+                  >
+                    {showManualAddKey ? 'Hide Manual Private Key' : 'Paste Existing Private Key Manually'}
+                  </button>
+                </div>
+              </div>
+
+              {addGeneratedKey && !showManualAddKey && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="dktx-alert-banner dktx-alert-success" style={{ marginBottom: 0 }}>
+                    <span>
+                      <strong>Encrypted private key stored inside dktx</strong> (handle{' '}
+                      <code className="dktx-code">{addGeneratedKey.keyId.slice(0, 8)}…</code>). In OCI Console:{' '}
+                      <strong>Identity &amp; Security → Users → your IAM user → API Keys → Add API Key → Paste a public key</strong>.
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="dktx-hint">Public Key (PEM — safe to paste in OCI Console)</span>
+                    <button
+                      type="button"
+                      className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                      onClick={() => void handleCopyPublicKey('add', addGeneratedKey.publicKeyPem)}
+                    >
+                      {copiedPublicKey === 'add' ? '✓ Copied Public Key' : 'Copy Public Key (PEM)'}
+                    </button>
+                  </div>
+                  <textarea
+                    className="dktx-input dktx-mono"
+                    rows={5}
+                    readOnly
+                    value={addGeneratedKey.publicKeyPem}
+                    aria-label="Generated OCI Public Key PEM"
+                  />
+                </div>
+              )}
+
+              {(showManualAddKey || Boolean(addForm.privateKeyPem)) && (
+                <SafeSecretInput
+                  id="add-private-pem"
+                  label="Manual Fallback: RSA Private Key (PEM)"
+                  value={addForm.privateKeyPem}
+                  onChange={(nextValue) => {
+                    setAddGeneratedKey(null);
+                    setAddForm((f) => ({ ...f, privateKeyPem: nextValue, generatedKeyId: '' }));
+                  }}
+                  multiline={true}
+                  rows={5}
+                  allowFileUpload={true}
+                  accept=".pem,.key,.txt"
+                  required={addForm.providerMode === 'oci' && !addForm.generatedKeyId}
+                  placeholder="Paste RSA private key (PEM format) locally or click Load .pem file"
+                  securityHint="Write-only — encrypted at rest on server; clear Generated Key handle if used"
+                />
+              )}
+            </div>
 
             <QuotaEditorFields
               quota={addForm.quota}
@@ -1003,6 +1176,8 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
                 className="dktx-btn dktx-btn-ghost"
                 onClick={() => {
                   setShowAddForm(false);
+                  setAddGeneratedKey(null);
+                  setShowManualAddKey(false);
                   setAddTestResult(null);
                 }}
               >
@@ -1125,24 +1300,100 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
                   type="text"
                   className="dktx-input dktx-mono"
                   value={editForm.keyFingerprint}
+                  readOnly={Boolean(editGeneratedKey && !showManualEditKey)}
                   onChange={(e) => setEditForm((f) => ({ ...f, keyFingerprint: e.target.value }))}
                 />
               </div>
             </div>
 
-            <SafeSecretInput
-              id="edit-private-pem"
-              label="Rotate RSA Private Key (PEM)"
-              value={editForm.privateKeyPem}
-              onChange={(nextValue) => setEditForm((f) => ({ ...f, privateKeyPem: nextValue }))}
-              hasExistingSecret={editingAccount.hasPrivateKey}
-              fingerprint={editingAccount.keyFingerprint}
-              multiline={true}
-              rows={5}
-              allowFileUpload={true}
-              accept=".pem,.key,.txt"
-              placeholder="Paste replacement PEM private key or click Load .pem file"
-            />
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                background: 'rgba(15, 23, 42, 0.55)',
+                border: '1px solid rgba(148, 163, 184, 0.2)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    Rotate OCI Key (Keep private key inside dktx)
+                  </div>
+                  <div className="dktx-hint" style={{ fontSize: 12 }}>
+                    Generate a fresh RSA-2048 pair inside dktx and paste the Public Key into OCI Console, or paste a private PEM manually.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                    disabled={generatingKeyFor === 'edit'}
+                    onClick={() => void handleGenerateOciKey('edit')}
+                  >
+                    {generatingKeyFor === 'edit'
+                      ? 'Generating Replacement Key…'
+                      : '⚡ Generate Replacement Key Inside dktx'}
+                  </button>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                    onClick={() => setShowManualEditKey((v) => !v)}
+                  >
+                    {showManualEditKey ? 'Hide Manual Private Key' : 'Paste Replacement Private Key'}
+                  </button>
+                </div>
+              </div>
+
+              {editGeneratedKey && !showManualEditKey && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="dktx-alert-banner dktx-alert-success" style={{ marginBottom: 0 }}>
+                    <span>
+                      <strong>New private key generated &amp; encrypted inside dktx.</strong> Paste this Public Key into OCI Console{' '}
+                      <strong>(API Keys → Add API Key → Paste a public key)</strong>, then click <strong>Save Changes</strong> below.
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="dktx-hint">Replacement Public Key (PEM)</span>
+                    <button
+                      type="button"
+                      className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                      onClick={() => void handleCopyPublicKey('edit', editGeneratedKey.publicKeyPem)}
+                    >
+                      {copiedPublicKey === 'edit' ? '✓ Copied Public Key' : 'Copy Public Key (PEM)'}
+                    </button>
+                  </div>
+                  <textarea
+                    className="dktx-input dktx-mono"
+                    rows={5}
+                    readOnly
+                    value={editGeneratedKey.publicKeyPem}
+                    aria-label="Replacement OCI Public Key PEM"
+                  />
+                </div>
+              )}
+
+              {(showManualEditKey || Boolean(editForm.privateKeyPem)) && (
+                <SafeSecretInput
+                  id="edit-private-pem"
+                  label="Rotate RSA Private Key (PEM)"
+                  value={editForm.privateKeyPem}
+                  onChange={(nextValue) => {
+                    setEditGeneratedKey(null);
+                    setEditForm((f) => ({ ...f, privateKeyPem: nextValue, generatedKeyId: '' }));
+                  }}
+                  hasExistingSecret={editingAccount.hasPrivateKey}
+                  fingerprint={editingAccount.keyFingerprint}
+                  multiline={true}
+                  rows={5}
+                  allowFileUpload={true}
+                  accept=".pem,.key,.txt"
+                  placeholder="Paste replacement PEM private key or click Load .pem file"
+                />
+              )}
+            </div>
 
             <QuotaEditorFields
               quota={editForm.quota}
@@ -1318,6 +1569,8 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
                           onClick={() => {
                             setEditingAccount(acc);
                             setEditForm(makeEditForm(acc));
+                            setEditGeneratedKey(null);
+                            setShowManualEditKey(false);
                             setEditTestResult(null);
                             setShowAddForm(false);
                           }}
