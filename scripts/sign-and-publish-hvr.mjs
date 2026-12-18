@@ -3,20 +3,42 @@
  * Signs HVR release metadata via a dedicated HVR Ed25519 key (strictly separate from HNMO's
  * game release key) and triggers HVR release publication after Cloudflare R2 upload succeeds.
  *
- * Uses dedicated `HVR_PUBLISH_KEY` (never reusing HNMO's game release key) and fails closed when the
- * HVR key ID/public key is still set to its unconfigured placeholder.
+ * Authenticates to Hub using a GitHub Actions OIDC token (`Authorization: Bearer <token>`)
+ * and verifies the Hub's HVR key ID strictly against the committed pin (`config/hvr-key-id.txt`),
+ * failing closed while placeholder or when any token/key verification check fails.
  *
  * Usage:
  *   node scripts/sign-and-publish-hvr.mjs sign --dir dist/release [--notes-en "..."] [--notes-vi "..."]
  *   node scripts/sign-and-publish-hvr.mjs publish --dir dist/release
  */
-import { createHash, createHmac, verify as edVerify } from 'node:crypto';
+import { verify as edVerify } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const DEFAULT_HVR_HUB_URL = 'https://hnmo.au';
-const HVR_SIGN_DOMAIN = 'HNMO-HVR-MANIFEST-V1\n';
-const PINNED_HVR_KEY_ID = 'PLACEHOLDER-HVR-KEY-ID';
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+export const DEFAULT_HVR_HUB_URL = 'https://hnmo.au';
+export const HVR_SIGN_DOMAIN = 'HNMO-HVR-MANIFEST-V1\n';
+export const DEFAULT_KEY_ID_PATH = path.resolve(REPO_ROOT, 'config', 'hvr-key-id.txt');
+
+export function loadPinnedHvrKeyId(keyIdPath = DEFAULT_KEY_ID_PATH) {
+  try {
+    const raw = fs.readFileSync(keyIdPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      return trimmed;
+    }
+  } catch {
+    // Fall back to fail-closed placeholder if pin file cannot be read.
+  }
+  return 'PLACEHOLDER-HVR-KEY-ID';
+}
+
+export const PINNED_HVR_KEY_ID = loadPinnedHvrKeyId();
 
 function parseArgs(argv) {
   const cmd = argv[0];
@@ -31,11 +53,7 @@ function parseArgs(argv) {
   return { cmd, opts };
 }
 
-function sha256Hex(buf) {
-  return createHash('sha256').update(buf).digest('hex');
-}
-
-function assertHubUrl(raw) {
+export function assertHubUrl(raw) {
   const hub = (raw || DEFAULT_HVR_HUB_URL).trim().replace(/\/+$/, '');
   if (!/^https:\/\//i.test(hub) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hub)) {
     throw new Error('HUB_URL must start with https:// (or loopback http:// for tests).');
@@ -43,29 +61,98 @@ function assertHubUrl(raw) {
   return hub;
 }
 
-function getHvrPublishSecret() {
-  const secret = (process.env.HVR_PUBLISH_KEY || '').trim();
-  if (secret.length < 32) {
-    throw new Error('HVR_PUBLISH_KEY is missing or shorter than 32 characters.');
+export function redactSecrets(text, secretValues = []) {
+  let out = String(text ?? '');
+  for (const s of secretValues) {
+    if (typeof s === 'string' && s.length >= 4) {
+      out = out.split(s).join('[REDACTED]');
+    }
   }
-  return secret;
+  return out;
 }
 
-function getExpectedHvrKeyId() {
-  const keyId = (process.env.HVR_EXPECTED_KEY_ID || PINNED_HVR_KEY_ID).trim();
-  if (!/^[0-9a-f]{16}$/i.test(keyId) || keyId.includes('PLACEHOLDER')) {
+const JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+export function getExpectedHvrKeyId(keyIdPath = DEFAULT_KEY_ID_PATH) {
+  const keyId = loadPinnedHvrKeyId(keyIdPath);
+  if (!/^[0-9a-f]{16}$/i.test(keyId) || /placeholder/i.test(keyId)) {
     throw new Error(
-      'Dedicated HVR key ID is still unconfigured placeholder. Supply HVR_EXPECTED_KEY_ID (or update pinned HVR key) first.',
+      'Pinned HVR key ID is still an unconfigured placeholder (config/hvr-key-id.txt). Refusing until real HVR key pin is committed.',
     );
   }
   return keyId.toLowerCase();
 }
 
-async function fetchJsonWithRetry(url, init, attempts = 4) {
+function getOidcRequestConfig(env = process.env) {
+  const reqUrl = (env.ACTIONS_ID_TOKEN_REQUEST_URL || '').trim();
+  const reqToken = (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '').trim();
+  if (!reqUrl || !reqToken) {
+    throw new Error(
+      'GitHub OIDC token unavailable (missing ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN; requires id-token: write permission). Refusing to contact Hub.',
+    );
+  }
+  return { reqUrl, reqToken };
+}
+
+function defaultMaskSecret(secret, env = process.env) {
+  if (env.GITHUB_ACTIONS === 'true') {
+    process.stdout.write(`::add-mask::${secret}\n`);
+  }
+}
+
+export async function resolveOidcToken({
+  oidcToken,
+  hub,
+  env = process.env,
+  fetchImpl = fetch,
+  maskSecret = (secret) => defaultMaskSecret(secret, env),
+}) {
+  const explicit = (oidcToken ?? '').trim();
+  if (explicit) {
+    if (!JWT_PATTERN.test(explicit)) {
+      throw new Error('GitHub OIDC token has an invalid JWT format.');
+    }
+    maskSecret(explicit);
+    return explicit;
+  }
+
+  const { reqUrl, reqToken } = getOidcRequestConfig(env);
+
+  const sep = reqUrl.includes('?') ? '&' : '?';
+  const targetUrl = `${reqUrl}${sep}audience=${encodeURIComponent(hub)}`;
+  const { status, ok, data } = await fetchJsonWithRetry(
+    targetUrl,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `bearer ${reqToken}`,
+        Accept: 'application/json',
+      },
+    },
+    { fetchImpl, secretsToRedact: [reqToken], attempts: 2 },
+  );
+
+  const value = typeof data?.value === 'string' ? data.value.trim() : '';
+  if (!ok || !JWT_PATTERN.test(value)) {
+    throw new Error(`Failed to obtain valid GitHub OIDC token (HTTP ${status}). Refusing to continue.`);
+  }
+  maskSecret(value);
+  return value;
+}
+
+async function fetchJsonWithRetry(
+  url,
+  init,
+  { fetchImpl = fetch, secretsToRedact = [], attempts = 4 } = {},
+) {
   let lastErr;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const res = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(25000) });
+      const res = await fetchImpl(url, {
+        ...init,
+        redirect: 'error',
+        signal: AbortSignal.timeout(25000),
+      });
       const text = await res.text();
       let data = {};
       try {
@@ -74,12 +161,14 @@ async function fetchJsonWithRetry(url, init, attempts = 4) {
         data = { raw: text.slice(0, 200) };
       }
       if (res.status >= 500 || res.status === 429) {
-        lastErr = new Error(`HTTP ${res.status}: ${data.error || res.statusText}`);
+        const msg = redactSecrets(data.error || res.statusText, secretsToRedact);
+        lastErr = new Error(`HTTP ${res.status}: ${msg}`);
       } else {
         return { status: res.status, ok: res.ok, data };
       }
     } catch (err) {
-      lastErr = err;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      lastErr = new Error(redactSecrets(rawMsg, secretsToRedact));
     }
     if (attempt < attempts) {
       await new Promise((r) => setTimeout(r, 1500 * attempt));
@@ -88,28 +177,63 @@ async function fetchJsonWithRetry(url, init, attempts = 4) {
   throw lastErr ?? new Error('Request failed');
 }
 
-async function runSign(dir, opts) {
-  const hub = assertHubUrl(process.env.HUB_URL);
-  const secret = getHvrPublishSecret();
-  const expectedKeyId = getExpectedHvrKeyId();
+function formatSafeHubError(prefix, status, data, secretsToRedact) {
+  const rawDetail =
+    typeof data?.error === 'string'
+      ? data.error
+      : typeof data?.message === 'string'
+        ? data.message
+        : JSON.stringify(data ?? {});
+  const safeDetail = redactSecrets(rawDetail, secretsToRedact).slice(0, 300);
+  if (status === 401 || status === 403) {
+    return `${prefix} rejected by Hub authorization (HTTP ${status}): ${safeDetail}`;
+  }
+  return `${prefix} failed (HTTP ${status}): ${safeDetail}`;
+}
 
-  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'release-meta.json'), 'utf8'));
+export async function runSign({
+  dir,
+  notesEn,
+  notesVi,
+  hubUrl,
+  keyUrl,
+  signUrl,
+  keyIdPath = DEFAULT_KEY_ID_PATH,
+  oidcToken,
+  env = process.env,
+  fetchImpl = fetch,
+  log = console.log,
+  maskSecret,
+} = {}) {
+  const resolvedDir = path.resolve(dir || 'dist/release');
+  const hub = assertHubUrl(hubUrl ?? env.HUB_URL);
+  const expectedKeyId = getExpectedHvrKeyId(keyIdPath);
+  if (!(oidcToken ?? '').trim()) {
+    getOidcRequestConfig(env);
+  }
+  const baseSecrets = [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+
+  const meta = JSON.parse(fs.readFileSync(path.join(resolvedDir, 'release-meta.json'), 'utf8'));
   if (!meta.lockfileSha256 || !/^[0-9a-f]{64}$/i.test(meta.lockfileSha256)) {
     throw new Error('release-meta.json is missing lockfileSha256 supply-chain pin.');
   }
 
-  const keyUrl = (process.env.HVR_KEY_URL || `${hub}/api/hvr/release-key`).trim();
-  const signUrl = (process.env.HVR_SIGN_URL || `${hub}/api/hvr/release-sign`).trim();
+  const targetKeyUrl = (keyUrl ?? env.HVR_KEY_URL ?? `${hub}/api/hvr/release-key`).trim();
+  const targetSignUrl = (signUrl ?? env.HVR_SIGN_URL ?? `${hub}/api/hvr/release-sign`).trim();
 
-  const keyRes = await fetchJsonWithRetry(keyUrl, { method: 'GET' });
+  const keyRes = await fetchJsonWithRetry(
+    targetKeyUrl,
+    { method: 'GET' },
+    { fetchImpl, secretsToRedact: baseSecrets },
+  );
   if (!keyRes.ok || !keyRes.data.keyId || !keyRes.data.publicPem) {
     throw new Error(
-      `Dedicated HVR release key unavailable (${keyRes.status}): create HVR release key on hub first.`,
+      `Dedicated HVR release key unavailable (HTTP ${keyRes.status}): create HVR release key on hub first.`,
     );
   }
   if (String(keyRes.data.keyId).toLowerCase() !== expectedKeyId) {
     throw new Error(
-      `Refusing non-HVR signing key "${keyRes.data.keyId}" (expected dedicated HVR key "${expectedKeyId}").`,
+      `Refusing non-HVR signing key "${redactSecrets(keyRes.data.keyId, baseSecrets)}" (expected pinned HVR key "${expectedKeyId}").`,
     );
   }
 
@@ -123,45 +247,52 @@ async function runSign(dir, opts) {
     keyId: expectedKeyId,
     lockfileSha256: meta.lockfileSha256.toLowerCase(),
     notes: {
-      en: (opts['notes-en'] || process.env.HVR_NOTES_EN || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
-      vi: (opts['notes-vi'] || process.env.HVR_NOTES_VI || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
+      en: (notesEn || env.HVR_NOTES_EN || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
+      vi: (notesVi || env.HVR_NOTES_VI || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
     },
     assets: meta.assets,
   };
 
   const manifestBytes = Buffer.from(JSON.stringify(manifestDoc, null, 2), 'utf8');
   const signPayload = Buffer.concat([Buffer.from(HVR_SIGN_DOMAIN, 'utf8'), manifestBytes]);
-  const stamp = String(Math.floor(Date.now() / 1000));
-  const requestSig = createHmac('sha256', secret)
-    .update(`hvr-sign\n${meta.version}\nhvr-manifest\n${sha256Hex(signPayload)}\n${stamp}`)
-    .digest('hex');
 
-  const signRes = await fetchJsonWithRetry(signUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      tag: meta.version,
-      kind: 'hvr-manifest',
-      payload: signPayload.toString('base64'),
-      timestamp: Number(stamp),
-      signature: requestSig,
-    }),
-  });
+  // Fetch a fresh OIDC token immediately before calling /api/hvr/release-sign (single-use jti).
+  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
+  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+
+  const signRes = await fetchJsonWithRetry(
+    targetSignUrl,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        tag: meta.version,
+        kind: 'hvr-manifest',
+        payload: signPayload.toString('base64'),
+      }),
+    },
+    { fetchImpl, secretsToRedact },
+  );
 
   if (!signRes.ok) {
-    throw new Error(`Hub rejected hvr-manifest signature (${signRes.status}): ${JSON.stringify(signRes.data)}`);
+    throw new Error(formatSafeHubError('HVR manifest sign', signRes.status, signRes.data, secretsToRedact));
   }
   if (String(signRes.data.keyId || '').toLowerCase() !== expectedKeyId) {
-    throw new Error(`Key ID mismatch from HVR signer: expected ${expectedKeyId}, got ${signRes.data.keyId}`);
+    throw new Error(
+      `Key ID mismatch from HVR signer: expected ${expectedKeyId}, got ${redactSecrets(signRes.data.keyId, secretsToRedact)}`,
+    );
   }
-  const rawSig = Buffer.from(signRes.data.signature, 'base64');
-  if (!edVerify(null, signPayload, keyRes.data.publicPem, rawSig)) {
+  const rawSig = Buffer.from(String(signRes.data.signature || ''), 'base64');
+  if (rawSig.length !== 64 || !edVerify(null, signPayload, keyRes.data.publicPem, rawSig)) {
     throw new Error('Ed25519 signature verification failed against HVR public key.');
   }
 
-  fs.writeFileSync(path.join(dir, 'hvr-manifest.json'), manifestBytes);
+  fs.writeFileSync(path.join(resolvedDir, 'hvr-manifest.json'), manifestBytes);
   fs.writeFileSync(
-    path.join(dir, 'hvr-manifest.json.sig'),
+    path.join(resolvedDir, 'hvr-manifest.json.sig'),
     `${JSON.stringify(
       {
         schemaVersion: 1,
@@ -174,52 +305,80 @@ async function runSign(dir, opts) {
     )}\n`,
     'utf8',
   );
-  console.log(`Signed hvr-manifest.json for v${meta.version} (HVR keyId=${expectedKeyId}).`);
+  log(`Signed hvr-manifest.json for v${meta.version} (HVR keyId=${expectedKeyId}).`);
 }
 
-async function runPublish(dir) {
-  const hub = assertHubUrl(process.env.HUB_URL);
-  const secret = getHvrPublishSecret();
+export async function runPublish({
+  dir,
+  hubUrl,
+  publishUrl,
+  oidcToken,
+  env = process.env,
+  fetchImpl = fetch,
+  log = console.log,
+  warn = console.warn,
+  maskSecret,
+} = {}) {
+  const resolvedDir = path.resolve(dir || 'dist/release');
+  const hub = assertHubUrl(hubUrl ?? env.HUB_URL);
+  if (!(oidcToken ?? '').trim()) {
+    getOidcRequestConfig(env);
+  }
 
-  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'release-meta.json'), 'utf8'));
-  const stamp = String(Math.floor(Date.now() / 1000));
-  const sig = createHmac('sha256', secret)
-    .update(`publish-hvr\n${meta.version}\n${stamp}`)
-    .digest('hex');
+  const meta = JSON.parse(fs.readFileSync(path.join(resolvedDir, 'release-meta.json'), 'utf8'));
+  const targetPublishUrl = (publishUrl ?? `${hub}/api/hvr/publish`).trim();
 
-  const res = await fetchJsonWithRetry(`${hub}/api/hvr/publish`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      tag: meta.version,
-      timestamp: Number(stamp),
-      signature: sig,
-    }),
-  });
+  // Fetch a fresh OIDC token immediately before calling /api/hvr/publish (separate single-use jti).
+  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
+  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+
+  const res = await fetchJsonWithRetry(
+    targetPublishUrl,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        tag: meta.version,
+      }),
+    },
+    { fetchImpl, secretsToRedact },
+  );
 
   if (res.status === 409 && (res.data.error === 'held' || res.data.error === 'superseded')) {
-    console.warn(`::warning::Hub did not move to v${meta.version} (${res.data.error}); R2 artifacts are uploaded.`);
+    warn(`::warning::Hub did not move to v${meta.version} (${res.data.error}); R2 artifacts are uploaded.`);
     return;
   }
   if (!res.ok) {
-    throw new Error(`Hub publish failed (${res.status}): ${JSON.stringify(res.data)}`);
+    throw new Error(formatSafeHubError('HVR publish', res.status, res.data, secretsToRedact));
   }
-  console.log(`Published HVR v${meta.version} to hub cleanly:`, res.data);
+  log(`Published HVR v${meta.version} to hub cleanly.`);
 }
 
 async function main() {
   const { cmd, opts } = parseArgs(process.argv.slice(2));
-  const dir = path.resolve(opts.dir || 'dist/release');
   if (cmd === 'sign') {
-    await runSign(dir, opts);
+    await runSign({
+      dir: opts.dir || 'dist/release',
+      notesEn: opts['notes-en'],
+      notesVi: opts['notes-vi'],
+    });
   } else if (cmd === 'publish') {
-    await runPublish(dir);
+    await runPublish({
+      dir: opts.dir || 'dist/release',
+    });
   } else {
     throw new Error('Usage: sign-and-publish-hvr.mjs <sign|publish> --dir <release-dir>');
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  main().catch((err) => {
+    const raw = err instanceof Error ? err.message : String(err);
+    const redacted = redactSecrets(raw, [process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN]);
+    console.error(redacted);
+    process.exit(1);
+  });
+}
