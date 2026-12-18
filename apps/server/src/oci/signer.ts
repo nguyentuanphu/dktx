@@ -22,6 +22,40 @@ function normalizePem(pem: string): string {
   return pem.includes('\\n') ? pem.replace(/\\n/g, '\n').trim() : pem.trim();
 }
 
+export interface GeneratedOciKeyPair {
+  publicKeyPem: string;
+  privateKeyPem: string;
+  fingerprint: string;
+}
+
+/**
+ * Computes the standard OCI colon-separated lowercase MD5 fingerprint over an SPKI DER public key.
+ */
+export function computeOciPublicKeyFingerprint(publicKeyPem: string): string {
+  const keyObj = crypto.createPublicKey(normalizePem(publicKeyPem));
+  const der = keyObj.export({ type: 'spki', format: 'der' });
+  const digestHex = crypto.createHash('md5').update(der).digest('hex');
+  return digestHex.match(/.{2}/g)?.join(':') ?? digestHex;
+}
+
+/**
+ * Generates an OCI-compatible 2048-bit RSA API signing key pair inside the control plane.
+ * Only `publicKeyPem` and `fingerprint` should ever be shown to the operator (for "Paste a public key");
+ * `privateKeyPem` must remain encrypted inside the server vault.
+ */
+export function generateOciApiKeyPair(): GeneratedOciKeyPair {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return {
+    publicKeyPem: publicKey,
+    privateKeyPem: privateKey,
+    fingerprint: computeOciPublicKeyFingerprint(publicKey),
+  };
+}
+
 /**
  * Signs an OCI REST API request according to Oracle Cloud Infrastructure Signature Version 1.
  *

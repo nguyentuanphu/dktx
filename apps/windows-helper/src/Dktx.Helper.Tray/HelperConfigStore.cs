@@ -52,7 +52,7 @@ public sealed class HelperConfigStore
 
         DataDirectory = Path.GetFullPath(dataDirectory);
         MigrateLegacyDataDirectoryIfNeeded(DataDirectory);
-        Directory.CreateDirectory(DataDirectory);
+        UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(DataDirectory);
         _settingsPath = Path.Combine(DataDirectory, "settings.json");
         _knownHostsPath = Path.Combine(DataDirectory, "known-hosts.json");
         VaultFilePath = Path.Combine(DataDirectory, "keys.vault.json");
@@ -312,6 +312,26 @@ public sealed class HelperConfigStore
         lock (_sync)
         {
             return RotatePairingTokenLocked();
+        }
+    }
+
+    public FolderSecurityReport AuditDataDirectory() =>
+        UserOnlyDirectorySecurity.AuditDirectory(DataDirectory);
+
+    public FolderSecurityReport EnforceUserOnlyDirectoryPermissions()
+    {
+        UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(DataDirectory);
+        return UserOnlyDirectorySecurity.AuditDirectory(DataDirectory);
+    }
+
+    public int EraseAllLocalData()
+    {
+        lock (_sync)
+        {
+            _knownHosts.Clear();
+            _settings = new StoredSettings();
+            SetStartWithWindowsEnabled(false);
+            return UserOnlyDirectorySecurity.EraseLocalDataDirectory(DataDirectory);
         }
     }
 

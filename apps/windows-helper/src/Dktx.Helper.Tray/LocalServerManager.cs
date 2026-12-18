@@ -395,6 +395,32 @@ public sealed class LocalServerManager : IDisposable
         try { return proc.HasExited; } catch { return true; }
     }
 
+    public void StopManagedServer()
+    {
+        var proc = Interlocked.Exchange(ref _managedProcess, null);
+        if (proc is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+                proc.WaitForExit(2000);
+            }
+        }
+        catch
+        {
+            // Ignore teardown races.
+        }
+        finally
+        {
+            proc.Dispose();
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -402,26 +428,7 @@ public sealed class LocalServerManager : IDisposable
             return;
         }
 
-        var proc = Interlocked.Exchange(ref _managedProcess, null);
-        if (proc is not null)
-        {
-            try
-            {
-                if (!proc.HasExited)
-                {
-                    proc.Kill(entireProcessTree: true);
-                }
-            }
-            catch
-            {
-                // Ignore teardown races.
-            }
-            finally
-            {
-                proc.Dispose();
-            }
-        }
-
+        StopManagedServer();
         _startLock.Dispose();
     }
 }

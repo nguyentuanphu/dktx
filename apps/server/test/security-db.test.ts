@@ -33,6 +33,13 @@ import {
 } from '../src/security/auth.js';
 import { CryptoVault } from '../src/security/cryptoVault.js';
 import {
+  auditLocalStorageSecurity,
+  auditPosixMode,
+  auditWindowsAclOutput,
+  wipeLocalFileIfPresent,
+} from '../src/security/cryptoVault.js';
+import { generateOciApiKeyPair } from '../src/oci/signer.js';
+import {
   computeLockoutDurationMs,
   computeLockoutEnd,
   SlidingRateLimiter,
@@ -868,6 +875,109 @@ describe('db/repositories.ts', () => {
       // 6. KV config
       repos.kvConfig.set('vapid_private', 'secret-vapid-value', true);
       assert.equal(repos.kvConfig.get('vapid_private'), 'secret-vapid-value');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('Local folder ACL audits, generated OCI key isolation, & eraseAllLocalData', () => {
+  it('detects exposed Windows ACL / POSIX modes and confirms strict owner-only entries', () => {
+    const strictIcacls = [
+      'AppData\\Local\\HVR-Remote DESKTOP\\owner:(OI)(CI)(F)',
+      '                          NT AUTHORITY\\SYSTEM:(OI)(CI)(F)',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\n');
+    const strictAudit = auditWindowsAclOutput(
+      strictIcacls,
+      'DESKTOP\\owner',
+      'AppData\\Local\\HVR-Remote',
+    );
+    assert.equal(strictAudit.userOnly, true, strictAudit.issues.join('; '));
+
+    const exposedIcacls = [
+      'Shared\\HVR-Remote BUILTIN\\Users:(OI)(CI)(RX)',
+      '                   Everyone:(OI)(CI)(R)',
+      '                   DESKTOP\\otherperson:(F)',
+    ].join('\n');
+    const exposedAudit = auditWindowsAclOutput(
+      exposedIcacls,
+      'DESKTOP\\owner',
+      'Shared\\HVR-Remote',
+    );
+    assert.equal(exposedAudit.userOnly, false);
+    assert.ok(exposedAudit.issues.some((i) => /BUILTIN\\Users/i.test(i)));
+    assert.ok(exposedAudit.issues.some((i) => /Everyone/i.test(i)));
+    assert.ok(exposedAudit.issues.some((i) => /otherperson/i.test(i)));
+
+    assert.equal(auditPosixMode(0o700, 1000, 1000).userOnly, true);
+    assert.equal(auditPosixMode(0o755, 1000, 1000).userOnly, false);
+    assert.equal(auditPosixMode(0o700, 1001, 1000).userOnly, false);
+
+    const dir = createTempDir();
+    const keyPath = join(dir, 'master.key');
+    const vault = CryptoVault.loadOrCreate({ masterKeyPath: keyPath });
+    assert.equal(vault.decrypt(vault.encrypt('ok')), 'ok');
+    const localCheck = auditLocalStorageSecurity({
+      dataDir: dir,
+      masterKeyPath: keyPath,
+      setupTokenPath: join(dir, 'bootstrap.token'),
+    });
+    assert.ok(localCheck.folders.length >= 1);
+    assert.equal(wipeLocalFileIfPresent(keyPath), true);
+    assert.equal(existsSync(keyPath), false);
+    assert.equal(wipeLocalFileIfPresent(keyPath), false);
+  });
+
+  it('stores generated OCI keys encrypted, enforces single-use consumption, and erases all local DB data', () => {
+    const db = openDatabase(':memory:');
+    try {
+      const vault = new CryptoVault(randomBytes(32));
+      const repos = new DktxRepositories(db, vault);
+      const user = repos.users.create({
+        loginName: 'OwnerAdmin',
+        passwordHash: hashPassword('Strong-Password-123!'),
+        role: 'Administrator',
+      });
+
+      const keyPair = generateOciApiKeyPair();
+      const summary = repos.oracleAccounts.storeGeneratedKey({
+        fingerprint: keyPair.fingerprint,
+        publicKeyPem: keyPair.publicKeyPem,
+        privateKeyPem: keyPair.privateKeyPem,
+        createdByUserId: user.id,
+      });
+
+      assert.equal(summary.fingerprint, keyPair.fingerprint);
+      assert.equal(summary.publicKeyPem, keyPair.publicKeyPem);
+      assert.equal('privateKeyPem' in summary, false);
+
+      const pending = repos.oracleAccounts.getPendingGeneratedKey(summary.keyId);
+      assert.ok(pending);
+      assert.equal(pending.privateKeyPem, keyPair.privateKeyPem);
+
+      const consumed = repos.oracleAccounts.consumeGeneratedKey(summary.keyId);
+      assert.equal(consumed.privateKeyPem, keyPair.privateKeyPem);
+      assert.equal(repos.oracleAccounts.getPendingGeneratedKey(summary.keyId), null);
+      assert.throws(() => repos.oracleAccounts.consumeGeneratedKey(summary.keyId), /consumed/i);
+
+      repos.kvConfig.set('tailscale_acl_tailnet', 'example.ts.net');
+      repos.audit.log({
+        actorUserId: user.id,
+        actorLoginName: user.loginName,
+        actorRole: user.role,
+        sourceIp: '127.0.0.1',
+        operation: 'test.seed',
+        targetType: 'system',
+        targetId: '1',
+        outcome: 'success',
+      });
+
+      assert.equal(repos.users.countUsers(), 1);
+      repos.eraseAllLocalData();
+      assert.equal(repos.users.countUsers(), 0);
+      assert.equal(repos.kvConfig.get('tailscale_acl_tailnet'), null);
+      assert.equal(repos.audit.verifyChain().checkedCount, 0);
     } finally {
       db.close();
     }

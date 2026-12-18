@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -32,6 +33,13 @@ import {
   type SshTicketClaims,
 } from '../src/services/sshTunnel.js';
 import { SyncWorker } from '../src/services/syncWorker.js';
+import {
+  auditTailscaleAclPolicy,
+  buildRecommendedTailscaleAcl,
+  fetchAndAuditTailscaleAcl,
+  normalizeTailscaleOwnerIdentity,
+  parseTailscaleHuJson,
+} from '../src/services/tailscaleAcl.js';
 
 function createTestRepos() {
   const db = openDatabase(':memory:');
@@ -983,5 +991,115 @@ test('SyncWorker syncAllEnabledAccounts isolates per-account failures and polls 
     worker.stop();
   } finally {
     db.close();
+  }
+});
+
+test('Mode T Tailscale ACL generator, HuJSON parser, and owner-only auditor catch tag:mgmt exposure', () => {
+  assert.equal(normalizeTailscaleOwnerIdentity(' Owner@Example.COM '), 'owner@example.com');
+  assert.throws(() => normalizeTailscaleOwnerIdentity('*'));
+  assert.throws(() => normalizeTailscaleOwnerIdentity('autogroup:members'));
+  assert.throws(() => normalizeTailscaleOwnerIdentity('tag:mgmt'));
+
+  const generated = buildRecommendedTailscaleAcl({
+    ownerIdentity: 'owner@example.com',
+    gamePorts: ['80', '443', '44405'],
+  });
+  const parsedGenerated = parseTailscaleHuJson(generated);
+  const cleanAudit = auditTailscaleAclPolicy(parsedGenerated, {
+    ownerIdentities: ['owner@example.com'],
+    tailnet: 'example.ts.net',
+  });
+  assert.equal(cleanAudit.safe, true);
+  assert.equal(cleanAudit.findings.length, 0);
+
+  // HuJSON comments, trailing commas, and non-owner exposure across acls / grants / ssh / tagOwners
+  const exposedHuJson = `{
+    // Preserves URL string literal despite //
+    "tagOwners": {
+      "tag:mgmt": ["autogroup:owner", "friend@example.com"],
+      "tag:game": ["autogroup:owner"],
+    },
+    "acls": [
+      { "action": "accept", "src": ["autogroup:members"], "dst": ["tag:mgmt:*"] },
+      { "action": "accept", "src": ["autogroup:shared"], "dst": ["tag:game:22"] },
+    ],
+    "grants": [
+      { "src": ["*"], "dst": ["tag:mgmt:3410"] },
+    ],
+    "ssh": [
+      { "action": "accept", "src": ["autogroup:shared"], "dst": ["tag:mgmt"] },
+    ],
+  }`;
+
+  const warned = auditTailscaleAclPolicy(exposedHuJson, {
+    ownerIdentities: ['owner@example.com'],
+    tailnet: 'example.ts.net',
+  });
+  assert.equal(warned.safe, false);
+  const criticalMessages = warned.findings
+    .filter((f) => f.severity === 'critical')
+    .map((f) => f.message)
+    .join('\n');
+  assert.match(criticalMessages, /friend@example\.com/);
+  assert.match(criticalMessages, /autogroup:members/);
+  assert.match(criticalMessages, /management port\(s\)/i);
+  assert.match(criticalMessages, /Grant exposes tag:mgmt/i);
+  assert.match(criticalMessages, /Tailscale SSH rule exposes tag:mgmt/i);
+});
+
+test('fetchAndAuditTailscaleAcl queries tailnet ACL API with Bearer token and redacts token on errors', async () => {
+  const token = 'stub-tailscale-acl-token-12345';
+  let mode: 'unsafe_acl' | 'error_echo' = 'unsafe_acl';
+
+  const stubServer = createServer((req, res) => {
+    assert.equal(req.url, '/api/v2/tailnet/example.ts.net/acl');
+    assert.equal(req.headers.authorization, `Bearer ${token}`);
+    if (mode === 'error_echo') {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end(`Forbidden for token ${token}`);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        tagOwners: { 'tag:mgmt': ['autogroup:owner'] },
+        acls: [{ action: 'accept', src: ['*'], dst: ['tag:mgmt:22'] }],
+      }),
+    );
+  });
+
+  await new Promise<void>((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = stubServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const audit = await fetchAndAuditTailscaleAcl({
+      tailnet: 'example.ts.net',
+      apiToken: token,
+      ownerIdentity: 'owner@example.com',
+      apiBaseUrl,
+    });
+    assert.equal(audit.safe, false);
+    assert.equal(audit.source, 'tailscale_api');
+    assert.ok(audit.findings.some((f) => f.severity === 'critical'));
+
+    mode = 'error_echo';
+    await assert.rejects(
+      () =>
+        fetchAndAuditTailscaleAcl({
+          tailnet: 'example.ts.net',
+          apiToken: token,
+          apiBaseUrl,
+        }),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 403/);
+        assert.equal(err.message.includes(token), false, 'API token must be redacted from errors');
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise<void>((resolve) => stubServer.close(() => resolve()));
   }
 });

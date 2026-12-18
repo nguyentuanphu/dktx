@@ -15,6 +15,7 @@ import {
   type DashboardSummary,
   type DiscoveredHnmoEndpoint,
   type DiscoveredTailscalePeer,
+  type GeneratedOciKeySummary,
   type GoogleAuthConfigSummary,
   type GoogleAuthConfigUpdateInput,
   type HelperKeyMetadata,
@@ -25,6 +26,7 @@ import {
   type HvrUpdateStatus,
   type InstanceMetricPoint,
   type InstancePowerAction,
+  type LocalStorageSecurityStatus,
   type OracleAccountCreateInput,
   type OracleAccountSummary,
   type OracleAccountUpdateInput,
@@ -37,6 +39,8 @@ import {
   type SetupChecklistStatus,
   type StepUpProof,
   type SuggestedInstanceMatch,
+  type TailscaleAclAuditResult,
+  type TailscaleAclConfigSummary,
   type UserProfile,
   type VolumeBackupSummary,
   type VpsInstance,
@@ -199,6 +203,15 @@ export interface HelperUpdateApplyResult {
   restartVersion?: string | null;
 }
 
+export interface HelperFolderSecurityReport {
+  ok: boolean;
+  directoryPath: string;
+  exists: boolean;
+  userOnly: boolean;
+  summary: string;
+  issues: string[];
+}
+
 export interface HelperBridge {
   baseUrl: string;
   getStatus(): Promise<HelperBridgeStatus>;
@@ -215,6 +228,9 @@ export interface HelperBridge {
   openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse>;
   checkUpdate(): Promise<HelperUpdateCheckResult>;
   applyUpdate(): Promise<HelperUpdateApplyResult>;
+  getFolderSecurity(): Promise<HelperFolderSecurityReport>;
+  fixFolderPermissions(): Promise<HelperFolderSecurityReport>;
+  eraseLocalData(): Promise<{ ok: boolean; message: string }>;
 }
 
 export class ApiError extends Error {
@@ -682,6 +698,15 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return unwrapList<OracleAccountSummary>(data, 'accounts');
     },
 
+    async generateOciKey(): Promise<GeneratedOciKeySummary> {
+      const { data } = await request<unknown>('/api/accounts/oci-keys/generate', {
+        method: 'POST',
+        body: {},
+      });
+      const rec = asRecord(data);
+      return (rec?.key as GeneratedOciKeySummary) ?? (data as GeneratedOciKeySummary);
+    },
+
     async createAccount(
       input: OracleAccountCreateInput,
       stepUp: StepUpProof,
@@ -777,6 +802,43 @@ export function createApiClient(options: ApiClientOptions = {}) {
       }>('/api/setup/update-apply', {
         method: 'POST',
         body: { stepUp },
+      });
+      return data;
+    },
+
+    async getTailscaleAclConfig(gamePorts?: string[]): Promise<TailscaleAclConfigSummary> {
+      const query =
+        gamePorts && gamePorts.length > 0
+          ? buildQuery({ gamePorts: gamePorts.join(',') })
+          : '';
+      const { data } = await request<TailscaleAclConfigSummary>(
+        `/api/setup/tailscale/acl-config${query}`,
+      );
+      return data;
+    },
+
+    async saveTailscaleAclConfig(input: {
+      ownerIdentity?: string | null;
+      tailnet?: string | null;
+      apiToken?: string;
+      clearApiToken?: boolean;
+      stepUp: StepUpProof;
+    }): Promise<TailscaleAclConfigSummary> {
+      const { data } = await request<TailscaleAclConfigSummary>('/api/setup/tailscale/acl-config', {
+        method: 'PUT',
+        body: input,
+      });
+      return data;
+    },
+
+    async auditTailscaleAcl(input?: {
+      tailnet?: string;
+      apiToken?: string;
+      ownerIdentity?: string;
+    }): Promise<TailscaleAclAuditResult> {
+      const { data } = await request<TailscaleAclAuditResult>('/api/setup/tailscale/acl-audit', {
+        method: 'POST',
+        body: input ?? {},
       });
       return data;
     },
@@ -1112,6 +1174,24 @@ export function createApiClient(options: ApiClientOptions = {}) {
       const { data } = await request<AuditVerifyResult>('/api/audit/verify');
       return data;
     },
+
+    async getLocalSecurityStatus(): Promise<LocalStorageSecurityStatus> {
+      const { data } = await request<LocalStorageSecurityStatus>('/api/security/folder-status');
+      return data;
+    },
+
+    async eraseLocalData(
+      stepUp: StepUpProof,
+    ): Promise<{ ok: boolean; erasedAt: string; wipedFiles: string[] }> {
+      const { data } = await request<{ ok: boolean; erasedAt: string; wipedFiles: string[] }>(
+        '/api/security/erase-local-data',
+        {
+          method: 'POST',
+          body: { stepUp },
+        },
+      );
+      return data;
+    },
   };
 }
 
@@ -1308,6 +1388,30 @@ export function createHelperBridge(
 
     async applyUpdate(): Promise<HelperUpdateApplyResult> {
       return helperFetch<HelperUpdateApplyResult>('/api/update/apply', { method: 'POST', body: '{}' }, 120000);
+    },
+
+    async getFolderSecurity(): Promise<HelperFolderSecurityReport> {
+      return helperFetch<HelperFolderSecurityReport>(
+        '/api/security/folder-status',
+        { method: 'GET' },
+        5000,
+      );
+    },
+
+    async fixFolderPermissions(): Promise<HelperFolderSecurityReport> {
+      return helperFetch<HelperFolderSecurityReport>(
+        '/api/security/folder-permissions',
+        { method: 'POST', body: '{}' },
+        5000,
+      );
+    },
+
+    async eraseLocalData(): Promise<{ ok: boolean; message: string }> {
+      return helperFetch<{ ok: boolean; message: string }>(
+        '/api/security/erase-local-data',
+        { method: 'POST', body: '{}' },
+        30000,
+      );
     },
   };
 }

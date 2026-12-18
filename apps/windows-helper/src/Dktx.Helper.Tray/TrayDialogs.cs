@@ -28,6 +28,7 @@ internal static class TrayDialogs
             HelperConsentKind.Rdp => "Remote Desktop (mstsc.exe)",
             HelperConsentKind.AdminTunnel => "SSH Tunnel to Remote HNMO Admin Panel",
             HelperConsentKind.SelfUpdate => "Install Verified HVR Update & Restart",
+            HelperConsentKind.EraseLocalData => "ERASE ALL Local HVR.exe App Data (SSH Vault, Known Hosts, Settings & Pairing Token)",
             _ => "SSH Terminal Session",
         };
 
@@ -424,9 +425,13 @@ internal sealed class PairingSettingsForm : Form
     private readonly TextBox _originsBox;
     private readonly CheckBox _tailscaleOriginsCheck;
     private readonly CheckBox _startWithWindowsCheck;
+    private readonly Label _folderAclStatusLabel;
     private bool _tokenVisible;
 
-    public PairingSettingsForm(HelperConfigStore config, int listeningPort)
+    public PairingSettingsForm(
+        HelperConfigStore config,
+        int listeningPort,
+        Func<(bool Ok, string Message)>? onEraseLocalData = null)
     {
         _config = config;
         Text = "HNMO VPS Remote (HVR) — Connection & Pairing Settings";
@@ -617,10 +622,103 @@ internal sealed class PairingSettingsForm : Form
             Text = "Launch HNMO VPS Remote (HVR) automatically when Windows starts",
             AutoSize = true,
             Checked = HelperConfigStore.IsStartWithWindowsEnabled(),
-            Margin = new Padding(0, 0, 0, 12),
+            Margin = new Padding(0, 0, 0, 10),
         };
 
-        var bottomBar = new FlowLayoutPanel
+        var aclTitleLbl = new Label
+        {
+            Text = $"App Data Folder Security ({_config.DataDirectory}):",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 0, 4),
+        };
+
+        var aclRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            ColumnCount = 2,
+            Margin = new Padding(0, 0, 0, 12),
+        };
+        aclRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        aclRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+        _folderAclStatusLabel = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(460, 0),
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 6, 8, 6),
+        };
+        var fixAclBtn = TrayDialogs.MakeActionButton("Enforce User-Only ACL");
+        void RefreshAclBadge()
+        {
+            var report = _config.AuditDataDirectory();
+            if (report.UserOnly)
+            {
+                _folderAclStatusLabel.Text = "OK: User-only NTFS permissions verified.";
+                _folderAclStatusLabel.ForeColor = Color.DarkGreen;
+            }
+            else
+            {
+                var firstIssue = report.Issues.Count > 0 ? report.Issues[0] : report.Summary;
+                _folderAclStatusLabel.Text = $"WARNING: {firstIssue}";
+                _folderAclStatusLabel.ForeColor = Color.DarkRed;
+            }
+        }
+        RefreshAclBadge();
+        fixAclBtn.Click += (_, _) =>
+        {
+            _config.EnforceUserOnlyDirectoryPermissions();
+            RefreshAclBadge();
+        };
+        aclRow.Controls.Add(_folderAclStatusLabel, 0, 0);
+        aclRow.Controls.Add(fixAclBtn, 1, 0);
+
+        var bottomBar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            Margin = new Padding(0),
+        };
+        bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var eraseLocalBtn = TrayDialogs.MakeActionButton("Erase Local Data...");
+        eraseLocalBtn.ForeColor = Color.DarkRed;
+        eraseLocalBtn.Margin = new Padding(0);
+        eraseLocalBtn.Visible = onEraseLocalData is not null;
+        eraseLocalBtn.Click += (_, _) =>
+        {
+            if (onEraseLocalData is null) return;
+            var confirm = MessageBox.Show(
+                this,
+                "Erase ALL local HVR.exe data in:\r\n" +
+                $"{_config.DataDirectory}\r\n\r\n" +
+                "This deletes stored SSH keys, known hosts, pairing token, HVR settings, and stops any local Control Plane child process.\r\n" +
+                "Your Oracle Cloud resources and any remote 24/7 VPS are NOT touched.\r\n\r\n" +
+                "Continue?",
+                "HNMO VPS Remote (HVR) — Erase Local Data",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirm != DialogResult.Yes) return;
+
+            var res = onEraseLocalData();
+            MessageBox.Show(
+                this,
+                res.Message,
+                res.Ok ? "Local Data Erased" : "Erase Failed",
+                MessageBoxButtons.OK,
+                res.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+            if (res.Ok)
+            {
+                Close();
+            }
+        };
+
+        var rightBtns = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
@@ -652,7 +750,9 @@ internal sealed class PairingSettingsForm : Form
             }
         };
 
-        bottomBar.Controls.AddRange([closeBtn, saveBtn]);
+        rightBtns.Controls.AddRange([closeBtn, saveBtn]);
+        bottomBar.Controls.Add(eraseLocalBtn, 0, 0);
+        bottomBar.Controls.Add(rightBtns, 1, 0);
 
         root.Controls.Add(endpointLabel);
         root.Controls.Add(tokenLbl);
@@ -665,6 +765,8 @@ internal sealed class PairingSettingsForm : Form
         root.Controls.Add(_originsBox);
         root.Controls.Add(_tailscaleOriginsCheck);
         root.Controls.Add(_startWithWindowsCheck);
+        root.Controls.Add(aclTitleLbl);
+        root.Controls.Add(aclRow);
         root.Controls.Add(bottomBar);
 
         Controls.Add(root);

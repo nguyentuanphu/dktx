@@ -9,6 +9,8 @@ import {
   type Role,
   type SetupChecklistStatus,
   type StepUpProof,
+  type TailscaleAclAuditResult,
+  type TailscaleAclConfigSummary,
   type UserProfile,
   type VpsInstance,
 } from '@dktx/shared';
@@ -18,9 +20,11 @@ import {
   type AppTab,
   type HelperBridge,
   type HelperBridgeStatus,
+  type HelperFolderSecurityReport,
   type HelperUpdateCheckResult,
   type LocalHnmoDetection,
 } from '../api/client';
+import { SafeSecretInput } from '../components/SafeSecretInput';
 import { StepUpDialog } from '../components/StepUpDialog';
 import { buildOciIamPolicySnippets } from '../utils/dashboardFilters';
 
@@ -68,6 +72,17 @@ type PendingWizardDialog =
       description: string;
       confirmLabel: string;
       requiredTargetName: string;
+    }
+  | {
+      kind: 'save_tailscale_acl';
+      ownerIdentity: string | null;
+      tailnet: string | null;
+      apiToken?: string;
+      clearApiToken?: boolean;
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName: string;
     };
 
 function statusBadge(done: boolean, doneLabel = 'Ready', pendingLabel = 'To do') {
@@ -96,6 +111,15 @@ export function SetupGuidePage({
 
   const [setupStatus, setSetupStatus] = useState<SetupChecklistStatus | null>(null);
   const [helperStatus, setHelperStatus] = useState<HelperBridgeStatus | null>(null);
+  const [helperFolderSecurity, setHelperFolderSecurity] = useState<HelperFolderSecurityReport | null>(null);
+  const [aclConfig, setAclConfig] = useState<TailscaleAclConfigSummary | null>(null);
+  const [aclOwnerIdentity, setAclOwnerIdentity] = useState('');
+  const [aclTailnet, setAclTailnet] = useState('');
+  const [aclApiToken, setAclApiToken] = useState('');
+  const [aclGamePortsText, setAclGamePortsText] = useState('80, 443, 44405, 55901');
+  const [aclAuditResult, setAclAuditResult] = useState<TailscaleAclAuditResult | null>(null);
+  const [auditingAcl, setAuditingAcl] = useState(false);
+  const [refreshingAclPreview, setRefreshingAclPreview] = useState(false);
   const [localHnmo, setLocalHnmo] = useState<LocalHnmoDetection | null>(null);
   const [discovery, setDiscovery] = useState<AutoDiscoveryReport | null>(null);
   const [selectedMatchIds, setSelectedMatchIds] = useState<string[]>([]);
@@ -186,12 +210,21 @@ export function SetupGuidePage({
   const loadStatus = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, h] = await Promise.all([
+      const [s, h, hSec, acl] = await Promise.all([
         api.getSetupStatus(),
         helperBridge.getStatus().catch(() => null),
+        helperBridge.getFolderSecurity().catch(() => null),
+        isAdmin ? api.getTailscaleAclConfig().catch(() => null) : Promise.resolve(null),
       ]);
       setSetupStatus(s);
       setHelperStatus(h);
+      setHelperFolderSecurity(hSec);
+      if (acl) {
+        setAclConfig(acl);
+        setAclOwnerIdentity(acl.ownerIdentity ?? '');
+        setAclTailnet(acl.tailnet ?? s.tailnetSuffix ?? '');
+        setAclAuditResult(acl.lastAudit);
+      }
       void runDiscovery(true);
       void runUpdateCheck(true);
     } catch (err) {
@@ -202,7 +235,7 @@ export function SetupGuidePage({
     } finally {
       setLoading(false);
     }
-  }, [helperBridge, runDiscovery, runUpdateCheck]);
+  }, [helperBridge, isAdmin, runDiscovery, runUpdateCheck]);
 
   useEffect(() => {
     void loadStatus();
@@ -217,6 +250,80 @@ export function SetupGuidePage({
       }, 2500);
     } catch {
       setBanner({ kind: 'error', text: 'Clipboard access blocked; copy the highlighted text manually.' });
+    }
+  };
+
+  const handleRefreshAclPreview = async () => {
+    if (!isAdmin) return;
+    setRefreshingAclPreview(true);
+    try {
+      const ports = aclGamePortsText
+        .split(/[,\s]+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const refreshed = await api.getTailscaleAclConfig(ports);
+      setAclConfig(refreshed);
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Unable to refresh Mode T ACL preview.',
+      });
+    } finally {
+      setRefreshingAclPreview(false);
+    }
+  };
+
+  const handleSaveTailscaleAclConfig = (clearApiToken = false) => {
+    if (!isAdmin) return;
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'save_tailscale_acl',
+      ownerIdentity: aclOwnerIdentity.trim() || null,
+      tailnet: aclTailnet.trim() || null,
+      apiToken: clearApiToken ? undefined : aclApiToken.trim() || undefined,
+      clearApiToken,
+      title: clearApiToken ? 'Remove Stored Tailscale ACL Audit Token' : 'Save Mode T Tailscale ACL Settings',
+      description: clearApiToken
+        ? 'Confirm 2FA to delete the encrypted read-only Tailscale API token from the control plane.'
+        : 'Confirm 2FA to save owner identity, tailnet name, and write-only encrypted read-only Tailscale API token.',
+      confirmLabel: clearApiToken ? 'Remove Token' : 'Save ACL Settings',
+      requiredTargetName: 'tailscale-acl',
+    });
+  };
+
+  const handleRunAclAudit = async () => {
+    if (!isAdmin) return;
+    setAuditingAcl(true);
+    try {
+      const result = await api.auditTailscaleAcl({
+        tailnet: aclTailnet.trim() || undefined,
+        apiToken: aclApiToken.trim() || undefined,
+        ownerIdentity: aclOwnerIdentity.trim() || undefined,
+      });
+      setAclAuditResult(result);
+      setSetupStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              tailscale: {
+                ...prev.tailscale,
+                aclAuditSafe: result.safe,
+                aclLastCheckedAt: result.checkedAt,
+              },
+            }
+          : prev,
+      );
+      setBanner({
+        kind: result.safe ? 'success' : 'error',
+        text: result.summary,
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Tailscale ACL audit failed.',
+      });
+    } finally {
+      setAuditingAcl(false);
     }
   };
 
@@ -377,6 +484,26 @@ export function SetupGuidePage({
         } finally {
           setApplyingMatches(false);
         }
+      } else if (pendingDialog.kind === 'save_tailscale_acl') {
+        const saved = await api.saveTailscaleAclConfig({
+          ownerIdentity: pendingDialog.ownerIdentity,
+          tailnet: pendingDialog.tailnet,
+          apiToken: pendingDialog.apiToken,
+          clearApiToken: pendingDialog.clearApiToken,
+          stepUp: proof,
+        });
+        setAclConfig(saved);
+        setAclOwnerIdentity(saved.ownerIdentity ?? '');
+        setAclTailnet(saved.tailnet ?? '');
+        setAclAuditResult(saved.lastAudit);
+        setAclApiToken('');
+        await loadStatus();
+        setBanner({
+          kind: 'success',
+          text: pendingDialog.clearApiToken
+            ? 'Removed stored Tailscale read-only API token.'
+            : 'Saved Mode T Tailscale ACL identity & audit configuration.',
+        });
       }
       setPendingDialog(null);
     } catch (err) {
@@ -514,6 +641,31 @@ export function SetupGuidePage({
                 : 'localhost works for Passkeys; Google Sign-In/Push prefer *.ts.net HTTPS'}
             </div>
           </div>
+
+          <div style={{ padding: 12, borderRadius: 10, background: 'rgba(15,23,42,0.55)', border: '1px solid rgba(148,163,184,0.16)' }}>
+            <div className="dktx-hint" style={{ fontSize: 11 }}>Local App Data Folder Permissions</div>
+            <div style={{ fontWeight: 600, marginTop: 4 }}>
+              {setupStatus?.localSecurity ? (
+                setupStatus.localSecurity.userOnlyOk && (helperFolderSecurity ? helperFolderSecurity.userOnly : true) ? (
+                  <span className="dktx-badge dktx-badge-ok">User-Only Protected</span>
+                ) : (
+                  <span className="dktx-badge dktx-badge-warn">Check Permissions</span>
+                )
+              ) : (
+                <span className="dktx-badge">Checking…</span>
+              )}
+            </div>
+            <div className="dktx-hint" style={{ fontSize: 11, marginTop: 4 }}>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                style={{ padding: '2px 6px', marginTop: 2 }}
+                onClick={() => onNavigate('security')}
+              >
+                Inspect / Erase Local Data →
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -649,6 +801,178 @@ export function SetupGuidePage({
           )}
         </div>
       </section>
+
+      {/* Mode T — Tailscale ACL Generator & Read-Only Live Audit */}
+      {isAdmin && (
+        <section className="dktx-card" aria-label="Mode T Tailscale ACL Generator and Audit">
+          <div className="dktx-card-header">
+            <div>
+              <h2 className="dktx-card-title">Mode T — Tailscale ACL Policy Generator &amp; Live Audit</h2>
+              <div className="dktx-hint">
+                Enforces owner-only access to <code className="dktx-code">tag:mgmt</code> (dktx, SSH, RDP, Admin Panel), shares only game/web ports on <code className="dktx-code">tag:game</code> via <code className="dktx-code">autogroup:shared</code>, and warns if anyone else can reach management ports.
+              </div>
+            </div>
+            <span
+              className={
+                aclAuditResult
+                  ? aclAuditResult.safe
+                    ? 'dktx-badge dktx-badge-ok'
+                    : 'dktx-badge dktx-badge-danger'
+                  : 'dktx-badge dktx-badge-info'
+              }
+            >
+              {aclAuditResult
+                ? aclAuditResult.safe
+                  ? '✓ tag:mgmt Owner-Only Verified'
+                  : '⚠ Management Exposure Warning'
+                : 'Mode T Ready'}
+            </span>
+          </div>
+
+          <div className="dktx-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, marginBottom: 12 }}>
+            <div className="dktx-field">
+              <label htmlFor="acl-owner-identity" className="dktx-label">
+                Tailscale Owner Identity
+              </label>
+              <input
+                id="acl-owner-identity"
+                type="text"
+                className="dktx-input"
+                placeholder="owner@example.com or github:handle"
+                value={aclOwnerIdentity}
+                onChange={(e) => setAclOwnerIdentity(e.target.value)}
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="acl-tailnet" className="dktx-label">
+                Tailnet Name
+              </label>
+              <input
+                id="acl-tailnet"
+                type="text"
+                className="dktx-input dktx-mono"
+                placeholder={setupStatus?.tailnetSuffix ?? 'example.ts.net or -'}
+                value={aclTailnet}
+                onChange={(e) => setAclTailnet(e.target.value)}
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label htmlFor="acl-game-ports" className="dktx-label">
+                Shared Game / Web Ports (tag:game)
+              </label>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  id="acl-game-ports"
+                  type="text"
+                  className="dktx-input dktx-mono"
+                  value={aclGamePortsText}
+                  onChange={(e) => setAclGamePortsText(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                  disabled={refreshingAclPreview}
+                  onClick={() => void handleRefreshAclPreview()}
+                >
+                  {refreshingAclPreview ? '…' : 'Update'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <SafeSecretInput
+            id="acl-api-token"
+            label="Read-Only Tailscale API Token (for GET /api/v2/tailnet/{tailnet}/acl audit)"
+            value={aclApiToken}
+            onChange={setAclApiToken}
+            hasExistingSecret={aclConfig?.hasApiToken}
+            placeholder="tskey-api-... (read-only ACL scope only)"
+            securityHint="Write-only — AES-256-GCM encrypted at rest; never sent back to browser"
+          />
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10, marginBottom: 12 }}>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-primary dktx-btn-sm"
+              onClick={() => handleSaveTailscaleAclConfig(false)}
+            >
+              Save ACL Audit Settings (2FA)
+            </button>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+              disabled={auditingAcl || (!aclConfig?.hasApiToken && !aclApiToken.trim())}
+              onClick={() => void handleRunAclAudit()}
+            >
+              {auditingAcl ? 'Auditing Tailnet ACL…' : 'Audit Live Tailscale ACL Now'}
+            </button>
+            {aclConfig?.hasApiToken && (
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                onClick={() => handleSaveTailscaleAclConfig(true)}
+              >
+                Remove Stored Token
+              </button>
+            )}
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+              disabled={!aclConfig?.generatedAclJson}
+              onClick={() => void copyText('tailscaleAclJson', aclConfig?.generatedAclJson ?? '')}
+            >
+              {copiedKey === 'tailscaleAclJson' ? '✓ Copied ACL JSON' : 'Copy Recommended ACL JSON'}
+            </button>
+          </div>
+
+          {aclAuditResult && (
+            <div
+              className={`dktx-alert-banner ${aclAuditResult.safe ? 'dktx-alert-success' : 'dktx-alert-error'}`}
+              style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6, marginBottom: 12 }}
+            >
+              <div>
+                <strong>{aclAuditResult.safe ? 'ACL Audit Passed:' : 'ACL Exposure Warning:'}</strong>{' '}
+                {aclAuditResult.summary}
+              </div>
+              {aclAuditResult.findings.length > 0 && (
+                <ul style={{ margin: '4px 0 0 18px', padding: 0, fontSize: 12 }}>
+                  {aclAuditResult.findings.map((finding, idx) => (
+                    <li key={`${finding.ruleSummary}-${idx}`}>
+                      <strong>[{finding.severity.toUpperCase()}]</strong> {finding.message}{' '}
+                      <code className="dktx-code">{finding.ruleSummary}</code>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {aclConfig?.generatedAclJson && (
+            <details open={!aclAuditResult}>
+              <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                Recommended Strict Mode T Tailscale ACL Policy (HuJSON — paste into Tailscale Admin → Access Controls)
+              </summary>
+              <pre
+                style={{
+                  margin: '8px 0 0',
+                  padding: 12,
+                  borderRadius: 8,
+                  background: '#050911',
+                  border: '1px solid rgba(148, 163, 184, 0.2)',
+                  fontSize: 11.5,
+                  overflowX: 'auto',
+                  color: '#cbd5e1',
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {aclConfig.generatedAclJson}
+              </pre>
+            </details>
+          )}
+        </section>
+      )}
 
       {/* Auto-Discovered HNMO AdminPanel, Bridge & Tailscale VPS Matches */}
       <section className="dktx-card" aria-label="Auto-Discovery for HNMO and Tailscale VPS">
@@ -1189,7 +1513,8 @@ export function SetupGuidePage({
         requiredTargetName={
           pendingDialog?.kind === 'seed_sandbox' ||
           pendingDialog?.kind === 'apply_linux_update' ||
-          pendingDialog?.kind === 'apply_discovery'
+          pendingDialog?.kind === 'apply_discovery' ||
+          pendingDialog?.kind === 'save_tailscale_acl'
             ? pendingDialog.requiredTargetName
             : undefined
         }

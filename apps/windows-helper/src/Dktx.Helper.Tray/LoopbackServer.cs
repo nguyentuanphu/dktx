@@ -17,6 +17,7 @@ public enum HelperConsentKind
     Ssh,
     AdminTunnel,
     SelfUpdate,
+    EraseLocalData,
 }
 
 public sealed record HelperConsentRequest(
@@ -57,6 +58,9 @@ public sealed class LoopbackServer : IAsyncDisposable
     private readonly HostKeyVerificationCallback _hostKeyVerifier;
     private readonly Func<CancellationToken, Task<HvrUpdateCheckResult>>? _checkForUpdateAsync;
     private readonly Func<string, CancellationToken, Task<(bool Ok, string Message, string? RestartVersion)>>? _applyUpdateAsync;
+    private readonly Func<FolderSecurityReport>? _getFolderSecurity;
+    private readonly Func<FolderSecurityReport>? _fixFolderSecurity;
+    private readonly Func<CancellationToken, Task<(bool Ok, string Message)>>? _eraseLocalDataAsync;
     private readonly bool _allowLoopbackMeshForTests;
     private readonly Action<string>? _log;
     private readonly ConcurrentDictionary<string, SshPortForwardTunnel> _activeAdminTunnels = new(StringComparer.OrdinalIgnoreCase);
@@ -77,7 +81,10 @@ public sealed class LoopbackServer : IAsyncDisposable
         bool allowLoopbackMeshForTests = false,
         Action<string>? log = null,
         Func<CancellationToken, Task<HvrUpdateCheckResult>>? checkForUpdateAsync = null,
-        Func<string, CancellationToken, Task<(bool Ok, string Message, string? RestartVersion)>>? applyUpdateAsync = null)
+        Func<string, CancellationToken, Task<(bool Ok, string Message, string? RestartVersion)>>? applyUpdateAsync = null,
+        Func<FolderSecurityReport>? getFolderSecurity = null,
+        Func<FolderSecurityReport>? fixFolderSecurity = null,
+        Func<CancellationToken, Task<(bool Ok, string Message)>>? eraseLocalDataAsync = null)
     {
         if (port is < 0 or > 65535)
         {
@@ -96,6 +103,9 @@ public sealed class LoopbackServer : IAsyncDisposable
         _log = log;
         _checkForUpdateAsync = checkForUpdateAsync;
         _applyUpdateAsync = applyUpdateAsync;
+        _getFolderSecurity = getFolderSecurity;
+        _fixFolderSecurity = fixFolderSecurity;
+        _eraseLocalDataAsync = eraseLocalDataAsync;
     }
 
     public int ListeningPort { get; private set; }
@@ -361,6 +371,68 @@ public sealed class LoopbackServer : IAsyncDisposable
                     netStream,
                     result.Ok ? 200 : 400,
                     new { ok = result.Ok, message = result.Message, restartVersion = result.RestartVersion },
+                    allowedOrigin,
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/security/folder-status", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_getFolderSecurity is null)
+                {
+                    await WriteJsonAsync(netStream, 501, new { error = "Folder security audit not configured." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteJsonAsync(netStream, 200, _getFolderSecurity(), allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/security/folder-permissions", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_fixFolderSecurity is null)
+                {
+                    await WriteJsonAsync(netStream, 501, new { error = "Folder security repair not configured." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteJsonAsync(netStream, 200, _fixFolderSecurity(), allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/security/erase-local-data", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_eraseLocalDataAsync is null)
+                {
+                    await WriteJsonAsync(netStream, 501, new { error = "Local data erase handler not configured." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var consent = await _requestConsentAsync(
+                    new HelperConsentRequest(
+                        HelperConsentKind.EraseLocalData,
+                        allowedOrigin ?? "local",
+                        "HVR Local App Data Vault & Settings",
+                        "127.0.0.1",
+                        ListeningPort,
+                        Environment.UserName,
+                        "hvr-erase-local-data"),
+                    ct).ConfigureAwait(false);
+
+                if (!consent)
+                {
+                    await WriteJsonAsync(netStream, 403, new { error = "User cancelled erasing local HVR data." }, allowedOrigin, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var result = await _eraseLocalDataAsync(ct).ConfigureAwait(false);
+                await WriteJsonAsync(
+                    netStream,
+                    result.Ok ? 200 : 500,
+                    new { ok = result.Ok, message = result.Message },
                     allowedOrigin,
                     ct).ConfigureAwait(false);
                 return;

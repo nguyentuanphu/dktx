@@ -83,6 +83,8 @@ export interface OracleAccountCreateInput {
   keyFingerprint: string;
   /** Write-only PEM key; encrypted at rest and never returned in responses. */
   privateKeyPem?: string;
+  /** Server-generated encrypted RSA key handle created via POST /api/accounts/oci-keys/generate. */
+  generatedKeyId?: string;
   privilegeMode?: OraclePrivilegeMode;
   providerMode?: OracleProviderMode;
   quota?: Partial<OracleFreeTierQuota>;
@@ -93,11 +95,20 @@ export interface OracleAccountUpdateInput {
   homeRegion?: string;
   regions?: string[];
   keyFingerprint?: string;
-  /** Provide only when rotating/replacing key. */
+  /** Provide only when rotating/replacing key manually. */
   privateKeyPem?: string;
+  /** Server-generated encrypted RSA key handle created via POST /api/accounts/oci-keys/generate. */
+  generatedKeyId?: string;
   privilegeMode?: OraclePrivilegeMode;
   enabled?: boolean;
   quota?: Partial<OracleFreeTierQuota>;
+}
+
+export interface GeneratedOciKeySummary {
+  keyId: string;
+  fingerprint: string;
+  publicKeyPem: string;
+  createdAt: string;
 }
 
 export interface InstanceMetricPoint {
@@ -249,6 +260,44 @@ export interface GoogleAuthConfigUpdateInput {
   clientSecret?: string;
 }
 
+export interface TailscaleAclFinding {
+  severity: 'critical' | 'warning' | 'info';
+  ruleSummary: string;
+  message: string;
+}
+
+export interface TailscaleAclAuditResult {
+  safe: boolean;
+  checkedAt: string;
+  tailnet: string;
+  source: 'tailscale_api' | 'preview';
+  findings: TailscaleAclFinding[];
+  summary: string;
+}
+
+export interface TailscaleAclConfigSummary {
+  ownerIdentity: string | null;
+  tailnet: string | null;
+  hasApiToken: boolean;
+  generatedAclJson: string;
+  lastAudit: TailscaleAclAuditResult | null;
+}
+
+export interface LocalStorageFolderCheck {
+  label: string;
+  path: string;
+  exists: boolean;
+  userOnly: boolean;
+  summary: string;
+  issues: string[];
+}
+
+export interface LocalStorageSecurityStatus {
+  userOnlyOk: boolean;
+  checkedAt: string;
+  folders: LocalStorageFolderCheck[];
+}
+
 export interface SetupChecklistStatus {
   platform: string;
   nodeVersion: string;
@@ -262,6 +311,9 @@ export interface SetupChecklistStatus {
     running: boolean;
     dnsName: string | null;
     tailscaleIp: string | null;
+    aclTokenConfigured?: boolean;
+    aclAuditSafe?: boolean | null;
+    aclLastCheckedAt?: string | null;
   };
   readiness: {
     twoFactorEnabled: boolean;
@@ -272,6 +324,7 @@ export interface SetupChecklistStatus {
     googleAuthEnabled: boolean;
     hnmoLinksCount: number;
   };
+  localSecurity?: LocalStorageSecurityStatus;
 }
 
 export interface DiscoveredTailscalePeer {

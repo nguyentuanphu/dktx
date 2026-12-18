@@ -1,6 +1,8 @@
 import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import path, { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { restrictDirectoryPermissions } from '../security/cryptoVault.js';
 
 let savepointSeq = 0;
 
@@ -10,7 +12,11 @@ let savepointSeq = 0;
  */
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:' && !dbPath.startsWith('file:')) {
-    mkdirSync(dirname(dbPath), { recursive: true });
+    const parent = dirname(dbPath);
+    mkdirSync(parent, { recursive: true });
+    if (path.resolve(parent) !== path.resolve(tmpdir())) {
+      restrictDirectoryPermissions(parent);
+    }
   }
 
   const db = new DatabaseSync(dbPath);
@@ -309,6 +315,17 @@ export function initSchema(db: DatabaseSync): void {
       is_encrypted INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS generated_oci_keys (
+      id TEXT PRIMARY KEY,
+      fingerprint TEXT NOT NULL,
+      public_key_pem TEXT NOT NULL,
+      private_key_pem_enc TEXT NOT NULL,
+      created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      consumed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_created ON generated_oci_keys(created_at DESC);
   `);
 
   const userCols = new Set(

@@ -61,7 +61,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             allowLoopbackMeshForTests: false,
             log: msg => Debug.WriteLine($"[HVR] {msg}"),
             checkForUpdateAsync: CheckForUpdateInternalAsync,
-            applyUpdateAsync: ApplyUpdateInternalAsync);
+            applyUpdateAsync: ApplyUpdateInternalAsync,
+            getFolderSecurity: () => _config.AuditDataDirectory(),
+            fixFolderSecurity: () => _config.EnforceUserOnlyDirectoryPermissions(),
+            eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternal, ct));
         _server.Start();
 
         _trayIcon = CreateTrayIcon();
@@ -372,7 +375,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort);
+        _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort, EraseLocalDataInternal);
         _pairingForm.FormClosed += (_, _) =>
         {
             _pairingForm = null;
@@ -382,6 +385,30 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
         };
         _pairingForm.Show();
+    }
+
+    private (bool Ok, string Message) EraseLocalDataInternal()
+    {
+        try
+        {
+            _keysForm?.Close();
+            _localServer.StopManagedServer();
+            _vault.ClearAllKeys();
+            var removed = _config.EraseAllLocalData();
+            if (_startupMenuItem is not null)
+            {
+                _startupMenuItem.Checked = false;
+            }
+            ShowTrayBalloon(
+                "HNMO VPS Remote (HVR)",
+                $"Erased {removed} local app-data file(s) from {_config.DataDirectory}.",
+                ToolTipIcon.Info);
+            return (true, $"Erased {removed} local app-data file(s) cleanly from {_config.DataDirectory}.");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Failed to erase local HVR data: {ex.Message}");
+        }
     }
 
     private Task<bool> RequestConsentOnUiThreadAsync(HelperConsentRequest request, CancellationToken ct) =>

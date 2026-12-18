@@ -9,6 +9,7 @@ import {
   type AlertItem,
   type AlertRuleConfig,
   type AlertSeverity,
+  type GeneratedOciKeySummary,
   type HnmoControlStatus,
   type HnmoLinkSummary,
   type IdleReclamationRisk,
@@ -1187,6 +1188,97 @@ export class OracleAccountsRepository {
       .prepare('DELETE FROM oracle_accounts WHERE id = ?')
       .run(id);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Stores an encrypted server-generated OCI API signing key pair and returns strictly the
+   * non-secret public metadata (`keyId`, `fingerprint`, `publicKeyPem`, `createdAt`).
+   */
+  storeGeneratedKey(input: {
+    fingerprint: string;
+    publicKeyPem: string;
+    privateKeyPem: string;
+    createdByUserId?: string | null;
+  }): GeneratedOciKeySummary {
+    const keyId = randomUUID();
+    const now = new Date().toISOString();
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const enc = this.vault.encrypt(input.privateKeyPem);
+
+    withTransaction(this.db, () => {
+      this.db
+        .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NULL AND created_at < ?')
+        .run(cutoff);
+      this.db
+        .prepare(
+          `INSERT INTO generated_oci_keys (
+            id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          keyId,
+          input.fingerprint.trim(),
+          input.publicKeyPem,
+          enc,
+          input.createdByUserId ?? null,
+          now,
+        );
+    });
+
+    return {
+      keyId,
+      fingerprint: input.fingerprint.trim(),
+      publicKeyPem: input.publicKeyPem,
+      createdAt: now,
+    };
+  }
+
+  /**
+   * Retrieves a pending server-generated key pair internally (for pre-save OCI connection testing).
+   */
+  getPendingGeneratedKey(
+    keyId: string,
+  ): { keyId: string; fingerprint: string; privateKeyPem: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, fingerprint, private_key_pem_enc
+         FROM generated_oci_keys
+         WHERE id = ? AND consumed_at IS NULL`,
+      )
+      .get(keyId) as Row | undefined;
+    if (!row) return null;
+    return {
+      keyId: String(row.id),
+      fingerprint: String(row.fingerprint),
+      privateKeyPem: this.vault.decrypt(String(row.private_key_pem_enc)),
+    };
+  }
+
+  /**
+   * Atomically marks a generated key handle as consumed and returns its decrypted private PEM + fingerprint
+   * so the private key binds directly to an `oracle_accounts` row without ever leaving the server.
+   */
+  consumeGeneratedKey(keyId: string): {
+    keyId: string;
+    fingerprint: string;
+    privateKeyPem: string;
+  } {
+    return withTransaction(this.db, () => {
+      const pending = this.getPendingGeneratedKey(keyId);
+      if (!pending) {
+        throw new Error('Generated OCI key handle was not found or has already been consumed.');
+      }
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          'UPDATE generated_oci_keys SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL',
+        )
+        .run(now, keyId);
+      if (Number(res.changes) !== 1) {
+        throw new Error('Generated OCI key handle has already been consumed.');
+      }
+      return pending;
+    });
   }
 
   upsertCompartments(
@@ -2421,6 +2513,38 @@ export class DktxRepositories {
     this.hnmoLinks = new HnmoLinksRepository(db, vault);
     this.kvConfig = new KvConfigRepository(db, vault);
     this.audit = new AuditLogger(db);
+  }
+
+  /**
+   * Erases all local database records across tables inside one transaction
+   * (used by Settings -> Erase Local Data).
+   */
+  eraseAllLocalData(): void {
+    withTransaction(this.db, () => {
+      const tables = [
+        'hnmo_links',
+        'safety_locks',
+        'push_subscriptions',
+        'alerts',
+        'alert_rules',
+        'account_usages',
+        'instance_volumes',
+        'instance_metrics',
+        'instances',
+        'oracle_compartments',
+        'oracle_accounts',
+        'generated_oci_keys',
+        'paired_devices',
+        'passkeys',
+        'sessions',
+        'users',
+        'kv_config',
+        'audit_log',
+      ];
+      for (const table of tables) {
+        this.db.prepare(`DELETE FROM ${table}`).run();
+      }
+    });
   }
 }
 

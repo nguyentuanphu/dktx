@@ -443,7 +443,11 @@ export function App() {
               onFleetChanged={() => void refreshFleet()}
             />
           ) : (
-            <AuditSecurityPage user={user} onUserUpdated={handleUserUpdated} />
+            <AuditSecurityPage
+              user={user}
+              helperBridge={helperBridge}
+              onUserUpdated={handleUserUpdated}
+            />
           )}
         </main>
 

@@ -11,14 +11,22 @@ import {
   type HvrUpdateStatus,
   type SetupChecklistStatus,
   type SuggestedInstanceMatch,
+  type TailscaleAclAuditResult,
+  type TailscaleAclConfigSummary,
   type VpsInstance,
 } from '@dktx/shared';
+import { auditLocalStorageSecurity } from '../security/cryptoVault.js';
 import { resolveGoogleRuntimeConfig } from '../security/googleAuth.js';
 import {
   applyLinuxServerUpdate,
   verifyHvrRemoteRelease,
   type HvrUpdaterOptions,
 } from '../services/hvrUpdater.js';
+import {
+  buildRecommendedTailscaleAcl,
+  fetchAndAuditTailscaleAcl,
+  normalizeTailscaleOwnerIdentity,
+} from '../services/tailscaleAcl.js';
 import {
   asyncRoute,
   requireAuth,
@@ -273,6 +281,8 @@ export function createSetupRouter(
     detectTailscale?: () => Promise<DetectedTailscaleStatus>;
     probeHttp?: (url: string) => Promise<HttpProbeResult>;
     updaterOptions?: HvrUpdaterOptions;
+    tailscaleFetch?: typeof fetch;
+    tailscaleApiBaseUrl?: string;
     onRestartRequested?: () => void;
   } = {},
 ): Router {
@@ -306,6 +316,24 @@ export function createSetupRouter(
       const effectiveTailnetSuffix =
         services.config.tailnetSuffix ?? extractTailnetSuffix(tailscale.dnsName);
 
+      let lastAclAudit: TailscaleAclAuditResult | null = null;
+      const rawLastAudit = services.repos.kvConfig.get('tailscale_acl_last_audit_json');
+      if (rawLastAudit) {
+        try {
+          lastAclAudit = JSON.parse(rawLastAudit) as TailscaleAclAuditResult;
+        } catch {
+          lastAclAudit = null;
+        }
+      }
+      const aclTokenConfigured = Boolean(
+        services.repos.kvConfig.get('tailscale_acl_api_token_enc'),
+      );
+      const localSecurity = auditLocalStorageSecurity({
+        dataDir: services.config.dataDir,
+        masterKeyPath: services.config.masterKeyPath,
+        setupTokenPath: services.config.setupTokenPath,
+      });
+
       const payload: SetupChecklistStatus = {
         platform: process.platform,
         nodeVersion: process.version,
@@ -320,6 +348,9 @@ export function createSetupRouter(
           running: tailscale.running,
           dnsName: tailscale.dnsName,
           tailscaleIp: tailscale.tailscaleIp,
+          aclTokenConfigured,
+          aclAuditSafe: lastAclAudit ? lastAclAudit.safe : null,
+          aclLastCheckedAt: lastAclAudit?.checkedAt ?? null,
         },
         readiness: {
           twoFactorEnabled: Boolean(
@@ -332,9 +363,227 @@ export function createSetupRouter(
           googleAuthEnabled: googleRuntime.enabled,
           hnmoLinksCount,
         },
+        localSecurity,
       };
 
       res.json(payload);
+    }),
+  );
+
+  const buildAclConfigSummary = (gamePorts?: string[]): TailscaleAclConfigSummary => {
+    const ownerIdentity =
+      services.repos.kvConfig.get('tailscale_acl_owner_identity') || null;
+    const tailnet = services.repos.kvConfig.get('tailscale_acl_tailnet') || null;
+    const hasApiToken = Boolean(
+      services.repos.kvConfig.get('tailscale_acl_api_token_enc'),
+    );
+    let lastAudit: TailscaleAclAuditResult | null = null;
+    const rawAudit = services.repos.kvConfig.get('tailscale_acl_last_audit_json');
+    if (rawAudit) {
+      try {
+        lastAudit = JSON.parse(rawAudit) as TailscaleAclAuditResult;
+      } catch {
+        lastAudit = null;
+      }
+    }
+    return {
+      ownerIdentity,
+      tailnet,
+      hasApiToken,
+      generatedAclJson: buildRecommendedTailscaleAcl({ ownerIdentity, gamePorts }),
+      lastAudit,
+    };
+  };
+
+  router.get(
+    '/tailscale/acl-config',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute((req, res) => {
+      const rawPorts =
+        typeof req.query.gamePorts === 'string'
+          ? req.query.gamePorts
+              .split(',')
+              .map((p) => p.trim())
+              .filter(Boolean)
+          : undefined;
+      res.json(buildAclConfigSummary(rawPorts));
+    }),
+  );
+
+  router.put(
+    '/tailscale/acl-config',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const body = (req.body ?? {}) as {
+        ownerIdentity?: unknown;
+        tailnet?: unknown;
+        apiToken?: unknown;
+        clearApiToken?: unknown;
+      };
+
+      let normalizedOwner: string | null = null;
+      try {
+        normalizedOwner =
+          typeof body.ownerIdentity === 'string'
+            ? normalizeTailscaleOwnerIdentity(body.ownerIdentity)
+            : null;
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid Tailscale owner identity.',
+        });
+        return;
+      }
+
+      const tailnet =
+        typeof body.tailnet === 'string' && body.tailnet.trim()
+          ? body.tailnet.trim()
+          : null;
+      if (tailnet && !/^[a-zA-Z0-9._-]{1,128}$/.test(tailnet)) {
+        res.status(400).json({ error: 'Invalid Tailscale tailnet name.' });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'tailscale_acl',
+        targetId: 'tailscale-acl',
+        targetName: 'tailscale-acl',
+      });
+      if (!stepUpOk) return;
+
+      if (normalizedOwner) {
+        services.repos.kvConfig.set('tailscale_acl_owner_identity', normalizedOwner);
+      } else {
+        services.repos.kvConfig.delete('tailscale_acl_owner_identity');
+      }
+
+      if (tailnet) {
+        services.repos.kvConfig.set('tailscale_acl_tailnet', tailnet);
+      } else {
+        services.repos.kvConfig.delete('tailscale_acl_tailnet');
+      }
+
+      if (body.clearApiToken === true) {
+        services.repos.kvConfig.delete('tailscale_acl_api_token_enc');
+      } else if (typeof body.apiToken === 'string' && body.apiToken.trim()) {
+        services.repos.kvConfig.set(
+          'tailscale_acl_api_token_enc',
+          body.apiToken.trim(),
+          true,
+        );
+      }
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'setup.tailscale_acl_config',
+        targetType: 'tailscale_acl',
+        targetId: tailnet ?? '-',
+        outcome: 'success',
+        details: {
+          hasOwnerIdentity: Boolean(normalizedOwner),
+          hasApiToken: Boolean(
+            services.repos.kvConfig.get('tailscale_acl_api_token_enc'),
+          ),
+        },
+      });
+
+      res.json(buildAclConfigSummary());
+    }),
+  );
+
+  router.post(
+    '/tailscale/acl-audit',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const body = (req.body ?? {}) as {
+        tailnet?: unknown;
+        apiToken?: unknown;
+        ownerIdentity?: unknown;
+      };
+
+      const savedToken =
+        services.repos.kvConfig.get('tailscale_acl_api_token_enc') ?? '';
+      const rawToken =
+        typeof body.apiToken === 'string' && body.apiToken.trim()
+          ? body.apiToken.trim()
+          : savedToken.trim();
+
+      if (!rawToken) {
+        res.status(400).json({
+          error:
+            'No read-only Tailscale API token configured. Save one via SafeSecretInput first.',
+        });
+        return;
+      }
+
+      const detectedTailnet =
+        services.config.tailnetSuffix ??
+        extractTailnetSuffix((await detectTailscale()).dnsName);
+      const tailnet =
+        (typeof body.tailnet === 'string' && body.tailnet.trim()) ||
+        services.repos.kvConfig.get('tailscale_acl_tailnet') ||
+        detectedTailnet ||
+        '-';
+
+      const ownerIdentity =
+        (typeof body.ownerIdentity === 'string' && body.ownerIdentity.trim()) ||
+        services.repos.kvConfig.get('tailscale_acl_owner_identity') ||
+        null;
+
+      try {
+        const result = await fetchAndAuditTailscaleAcl({
+          tailnet,
+          apiToken: rawToken,
+          ownerIdentity,
+          apiBaseUrl: options.tailscaleApiBaseUrl,
+          fetchImpl: options.tailscaleFetch,
+        });
+
+        services.repos.kvConfig.set(
+          'tailscale_acl_last_audit_json',
+          JSON.stringify(result),
+        );
+
+        services.repos.audit.log({
+          actorUserId: auth.user.id,
+          actorLoginName: auth.user.loginName,
+          actorRole: auth.user.role,
+          sourceIp: auth.sourceIp,
+          operation: 'setup.tailscale_acl_audit',
+          targetType: 'tailscale_acl',
+          targetId: tailnet,
+          outcome: result.safe ? 'success' : 'denied',
+          details: {
+            safe: result.safe,
+            findingsCount: result.findings.length,
+            summary: result.summary,
+          },
+        });
+
+        res.json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Tailscale ACL check failed.';
+        services.repos.audit.log({
+          actorUserId: auth.user.id,
+          actorLoginName: auth.user.loginName,
+          actorRole: auth.user.role,
+          sourceIp: auth.sourceIp,
+          operation: 'setup.tailscale_acl_audit',
+          targetType: 'tailscale_acl',
+          targetId: tailnet,
+          outcome: 'failed',
+          details: { error: msg },
+        });
+        res.status(502).json({ error: msg });
+      }
     }),
   );
 

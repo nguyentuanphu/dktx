@@ -12,10 +12,15 @@ import type {
   AuditLogEntry,
   AutoDiscoveryReport,
   DashboardSummary,
+  GeneratedOciKeySummary,
   HnmoLinkSummary,
   HvrUpdateStatus,
+  LocalStorageSecurityStatus,
   OracleAccountSummary,
   SafetyLockRecord,
+  SetupChecklistStatus,
+  TailscaleAclAuditResult,
+  TailscaleAclConfigSummary,
   UserProfile,
   VolumeBackupSummary,
   VpsInstance,
@@ -2455,6 +2460,322 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
         rmSync(wsDir, { recursive: true, force: true });
         rmSync(srcDir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it('supports Code PR A Mode T ACL audit, in-app OCI key generation, folder security check, and erase-local-data', async () => {
+    const isoDir = mkdtempSync(join(tmpdir(), 'dktx-pra-api-'));
+    const isoCtx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: isoDir,
+      dbPath: join(isoDir, 'dktx.sqlite'),
+      masterKeyPath: join(isoDir, 'master.key'),
+      rpId: '127.0.0.1',
+      rpOrigin: 'http://127.0.0.1',
+      cookieSecure: false,
+      safetyLockDefaultSeconds: 120,
+    });
+
+    await new Promise<void>((resolve) => {
+      isoCtx.server.listen(0, '127.0.0.1', resolve);
+    });
+    const addr = isoCtx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const isoUrl = `http://127.0.0.1:${addr.port}`;
+
+    let stubAclServer: ReturnType<typeof createServer> | null = null;
+    let setupProxyServer: ReturnType<typeof createServer> | null = null;
+
+    try {
+      const setupToken = readFileSync(isoCtx.config.setupTokenPath, 'utf8').trim();
+      const adm1Jar = new CookieJar();
+      const bootRes = await apiRequest<{
+        totpSetup: { secret: string };
+      }>(isoUrl, '/api/auth/bootstrap', {
+        method: 'POST',
+        jar: adm1Jar,
+        body: {
+          loginName: 'praowner1',
+          password: 'OwnerStrongPassword!2026',
+          setupToken,
+        },
+      });
+      assert.equal(bootRes.status, 201, bootRes.rawText);
+      const adm1Wallet = new TotpWallet(bootRes.data.totpSetup.secret);
+
+      const adm1Verify = await apiRequest<{ enabled: boolean }>(isoUrl, '/api/auth/totp/verify', {
+        method: 'POST',
+        jar: adm1Jar,
+        body: { code: adm1Wallet.nextCode() },
+      });
+      assert.equal(adm1Verify.status, 200);
+      assert.equal(adm1Verify.data.enabled, true);
+
+      // Enroll a second admin wallet for step-up budgets without repeating single-use TOTP slots
+      const makeExtraAdmin = async (
+        creatorJar: CookieJar,
+        creatorWallet: TotpWallet,
+        name: string,
+      ): Promise<{ jar: CookieJar; wallet: TotpWallet }> => {
+        const cr = await apiRequest(isoUrl, '/api/users', {
+          method: 'POST',
+          jar: creatorJar,
+          body: {
+            loginName: name,
+            password: 'OwnerStrongPassword!2026',
+            role: 'Administrator',
+            stepUp: { totpCode: creatorWallet.nextCode() },
+          },
+        });
+        assert.equal(cr.status, 201, cr.rawText);
+        const jar = new CookieJar();
+        const lg = await apiRequest(isoUrl, '/api/auth/login', {
+          method: 'POST',
+          jar,
+          body: { loginName: name, password: 'OwnerStrongPassword!2026' },
+        });
+        assert.equal(lg.status, 200);
+        const ts = await apiRequest<{ secret: string }>(isoUrl, '/api/auth/totp/setup', {
+          method: 'POST',
+          jar,
+        });
+        assert.equal(ts.status, 200);
+        const wallet = new TotpWallet(ts.data.secret);
+        const vr = await apiRequest(isoUrl, '/api/auth/totp/verify', {
+          method: 'POST',
+          jar,
+          body: { code: wallet.nextCode() },
+        });
+        assert.equal(vr.status, 200);
+        return { jar, wallet };
+      };
+
+      const adm2 = await makeExtraAdmin(adm1Jar, adm1Wallet, 'praowner2');
+      const adm3 = await makeExtraAdmin(adm2.jar, adm2.wallet, 'praowner3');
+
+      // 1. In-dktx OCI RSA key generation: private key stays encrypted inside server DB, never returned
+      const genRes = await apiRequest<{ key: GeneratedOciKeySummary }>(
+        isoUrl,
+        '/api/accounts/oci-keys/generate',
+        { method: 'POST', jar: adm2.jar, body: {} },
+      );
+      assert.equal(genRes.status, 201, genRes.rawText);
+      assert.equal(genRes.rawText.includes('PRIVATE KEY'), false);
+      assert.match(genRes.data.key.publicKeyPem, /BEGIN PUBLIC KEY/);
+      assert.match(genRes.data.key.fingerprint, /^([0-9a-f]{2}:){15}[0-9a-f]{2}$/);
+
+      const createdAccRes = await apiRequest<{ account: OracleAccountSummary }>(
+        isoUrl,
+        '/api/accounts',
+        {
+          method: 'POST',
+          jar: adm2.jar,
+          body: {
+            label: 'OCI InAppKey Tenancy',
+            providerMode: 'oci',
+            privilegeMode: 'read_only',
+            tenancyOcid: 'ocid1.tenancy.oc1..inappkey123',
+            userOcid: 'ocid1.user.oc1..inappkey456',
+            homeRegion: 'ap-singapore-1',
+            keyFingerprint: genRes.data.key.fingerprint,
+            generatedKeyId: genRes.data.key.keyId,
+            stepUp: {
+              totpCode: adm2.wallet.nextCode(),
+              typedConfirmation: 'OCI InAppKey Tenancy',
+            },
+          },
+        },
+      );
+      assert.equal(createdAccRes.status, 201, createdAccRes.rawText);
+      assert.equal(createdAccRes.data.account.hasPrivateKey, true);
+      assert.equal(createdAccRes.data.account.keyFingerprint, genRes.data.key.fingerprint);
+
+      const storedCreds = isoCtx.repos.oracleAccounts.getDecryptedAccountCredentials(
+        createdAccRes.data.account.id,
+      );
+      assert.ok(storedCreds?.privateKeyPem?.includes('BEGIN PRIVATE KEY'));
+
+      // Replay of consumed generatedKeyId must fail cleanly
+      const replayAccRes = await apiRequest(isoUrl, '/api/accounts', {
+        method: 'POST',
+        jar: adm2.jar,
+        body: {
+          label: 'Replay Key Tenancy',
+          providerMode: 'oci',
+          privilegeMode: 'read_only',
+          tenancyOcid: 'ocid1.tenancy.oc1..replay123',
+          userOcid: 'ocid1.user.oc1..replay456',
+          homeRegion: 'ap-singapore-1',
+          keyFingerprint: genRes.data.key.fingerprint,
+          generatedKeyId: genRes.data.key.keyId,
+        },
+      });
+      assert.equal(replayAccRes.status, 400);
+
+      // 2. Mode T Tailscale ACL config + live audit via local HTTP stub
+      const cfgGetRes = await apiRequest<TailscaleAclConfigSummary>(
+        isoUrl,
+        '/api/setup/tailscale/acl-config?gamePorts=80,44405',
+        { jar: adm3.jar },
+      );
+      assert.equal(cfgGetRes.status, 200, cfgGetRes.rawText);
+      assert.match(cfgGetRes.data.generatedAclJson, /"tag:mgmt"/);
+      assert.match(cfgGetRes.data.generatedAclJson, /"tag:game"/);
+      assert.match(cfgGetRes.data.generatedAclJson, /"autogroup:shared"/);
+
+      const aclToken = 'stub-acl-audit-token-pra-999';
+      const cfgPutRes = await apiRequest<TailscaleAclConfigSummary>(
+        isoUrl,
+        '/api/setup/tailscale/acl-config',
+        {
+          method: 'PUT',
+          jar: adm3.jar,
+          body: {
+            ownerIdentity: 'owner@example.com',
+            tailnet: 'example.ts.net',
+            apiToken: aclToken,
+            stepUp: {
+              totpCode: adm3.wallet.nextCode(),
+              typedConfirmation: 'tailscale-acl',
+            },
+          },
+        },
+      );
+      assert.equal(cfgPutRes.status, 200, cfgPutRes.rawText);
+      assert.equal(cfgPutRes.data.hasApiToken, true);
+      assert.equal(cfgPutRes.rawText.includes(aclToken), false);
+
+      let serveSafeAcl = false;
+      stubAclServer = createServer((req, res) => {
+        assert.equal(req.url, '/api/v2/tailnet/example.ts.net/acl');
+        assert.equal(req.headers.authorization, `Bearer ${aclToken}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (!serveSafeAcl) {
+          res.end(
+            JSON.stringify({
+              tagOwners: { 'tag:mgmt': ['autogroup:owner'] },
+              acls: [{ action: 'accept', src: ['autogroup:members'], dst: ['tag:mgmt:*'] }],
+            }),
+          );
+          return;
+        }
+        res.end(cfgPutRes.data.generatedAclJson);
+      });
+      await new Promise<void>((resolve) => stubAclServer!.listen(0, '127.0.0.1', resolve));
+      const stubAclAddr = stubAclServer.address();
+      assert.ok(stubAclAddr && typeof stubAclAddr === 'object');
+
+      const setupServices: AppServices = {
+        config: { ...isoCtx.config, tailnetSuffix: 'example.ts.net' },
+        repos: isoCtx.repos,
+        vault: isoCtx.vault,
+        alertEngine: isoCtx.alertEngine,
+        syncWorker: isoCtx.syncWorker,
+        safetyLocks: isoCtx.safetyLocks,
+        hnmoBridge: new HnmoBridgeClient({ allowedTailnetSuffix: 'example.ts.net' }),
+        sshTickets: isoCtx.sshTickets,
+        loginLimiter: new SlidingRateLimiter(),
+        stepUpLimiter: new SlidingRateLimiter(),
+      };
+      const setupApp = express();
+      setupApp.use(express.json());
+      setupApp.use(
+        '/api/setup',
+        createSetupRouter(setupServices, {
+          tailscaleApiBaseUrl: `http://127.0.0.1:${stubAclAddr.port}`,
+        }),
+      );
+      setupProxyServer = createServer(setupApp);
+      await new Promise<void>((resolve) => setupProxyServer!.listen(0, '127.0.0.1', resolve));
+      const setupProxyAddr = setupProxyServer.address();
+      assert.ok(setupProxyAddr && typeof setupProxyAddr === 'object');
+      const setupProxyUrl = `http://127.0.0.1:${setupProxyAddr.port}`;
+
+      const warnAuditRes = await apiRequest<TailscaleAclAuditResult>(
+        setupProxyUrl,
+        '/api/setup/tailscale/acl-audit',
+        { method: 'POST', jar: adm3.jar, body: {} },
+      );
+      assert.equal(warnAuditRes.status, 200, warnAuditRes.rawText);
+      assert.equal(warnAuditRes.data.safe, false);
+      assert.ok(warnAuditRes.data.findings.some((f) => f.severity === 'critical'));
+
+      serveSafeAcl = true;
+      const passAuditRes = await apiRequest<TailscaleAclAuditResult>(
+        setupProxyUrl,
+        '/api/setup/tailscale/acl-audit',
+        { method: 'POST', jar: adm3.jar, body: {} },
+      );
+      assert.equal(passAuditRes.status, 200, passAuditRes.rawText);
+      assert.equal(passAuditRes.data.safe, true);
+
+      const statusRes = await apiRequest<SetupChecklistStatus>(
+        isoUrl,
+        '/api/setup/status',
+        { jar: adm3.jar },
+      );
+      assert.equal(statusRes.status, 200);
+      assert.equal(statusRes.data.tailscale.aclTokenConfigured, true);
+      assert.equal(statusRes.data.tailscale.aclAuditSafe, true);
+      assert.ok(Array.isArray(statusRes.data.localSecurity?.folders));
+
+      // 3. Folder status + Erase Local Data (typed confirmation + 2FA)
+      const folderStatusRes = await apiRequest<LocalStorageSecurityStatus>(
+        isoUrl,
+        '/api/security/folder-status',
+        { jar: adm3.jar },
+      );
+      assert.equal(folderStatusRes.status, 200);
+      assert.ok(folderStatusRes.data.folders.length >= 1);
+
+      const noConfirmErase = await apiRequest<{ requiresTypedConfirmation?: boolean }>(
+        isoUrl,
+        '/api/security/erase-local-data',
+        {
+          method: 'POST',
+          jar: adm3.jar,
+          body: { stepUp: { totpCode: adm3.wallet.currentStepCode() } },
+        },
+      );
+      assert.equal(noConfirmErase.status, 400);
+      assert.equal(noConfirmErase.data.requiresTypedConfirmation, true);
+
+      const eraseRes = await apiRequest<{ ok: boolean; wipedFiles: string[] }>(
+        isoUrl,
+        '/api/security/erase-local-data',
+        {
+          method: 'POST',
+          jar: adm3.jar,
+          body: {
+            stepUp: {
+              totpCode: adm3.wallet.nextCode(),
+              typedConfirmation: 'erase-local-data',
+            },
+          },
+        },
+      );
+      assert.equal(eraseRes.status, 200, eraseRes.rawText);
+      assert.equal(eraseRes.data.ok, true);
+      assert.ok(eraseRes.data.wipedFiles.includes('master.key'));
+      assert.equal(existsSync(isoCtx.config.masterKeyPath), false);
+
+      const afterEraseMe = await apiRequest<{ bootstrapRequired: boolean }>(
+        isoUrl,
+        '/api/auth/me',
+        { jar: adm3.jar },
+      );
+      assert.equal(afterEraseMe.status, 401);
+      assert.equal(afterEraseMe.data.bootstrapRequired, true);
+    } finally {
+      if (setupProxyServer) {
+        await new Promise<void>((resolve) => setupProxyServer!.close(() => resolve()));
+      }
+      if (stubAclServer) {
+        await new Promise<void>((resolve) => stubAclServer!.close(() => resolve()));
+      }
+      await isoCtx.close();
+      rmSync(isoDir, { recursive: true, force: true });
     }
   });
 });

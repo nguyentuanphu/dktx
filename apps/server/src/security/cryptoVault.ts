@@ -9,10 +9,16 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { userInfo } from 'node:os';
-import { dirname } from 'node:path';
+import { tmpdir, userInfo } from 'node:os';
+import path, { dirname } from 'node:path';
+import type {
+  LocalStorageFolderCheck,
+  LocalStorageSecurityStatus,
+} from '@dktx/shared';
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
@@ -112,6 +118,287 @@ export function restrictSecretFilePermissions(filePath: string): void {
   }
 }
 
+/**
+ * Restricts secret directory access to the current owner (`0o700` on POSIX,
+ * removed inheritance + owner/SYSTEM/Administrators ACEs on Windows).
+ */
+export function restrictDirectoryPermissions(dirPath: string): void {
+  if (!existsSync(dirPath)) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    chmodSync(dirPath, 0o700);
+    return;
+  }
+
+  try {
+    const username = userInfo().username?.trim();
+    const account =
+      process.env.USERDOMAIN && username
+        ? `${process.env.USERDOMAIN}\\${username}`
+        : username;
+    const grants = ['*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'];
+    if (account) {
+      grants.push(`${account}:(OI)(CI)F`);
+    }
+    execFileSync(
+      'icacls',
+      [dirPath, '/inheritance:r', '/grant:r', ...grants],
+      { stdio: 'ignore', windowsHide: true, timeout: 5_000 },
+    );
+  } catch {
+    // Best-effort under restricted sandboxes.
+  }
+}
+
+const WINDOWS_BROAD_PRINCIPALS = new Set([
+  'everyone',
+  'users',
+  'builtin\\users',
+  'authenticated users',
+  'nt authority\\authenticated users',
+  'guests',
+  'builtin\\guests',
+  'interactive',
+  'nt authority\\interactive',
+  'all application packages',
+  'application package authority\\all application packages',
+]);
+
+/**
+ * Pure parser/auditor for Windows `icacls` output confirming no broad groups or extra non-owner
+ * accounts hold permissions on the target directory.
+ */
+export function auditWindowsAclOutput(
+  icaclsStdout: string,
+  currentUsername?: string | null,
+  expectedDirPath?: string | null,
+): { userOnly: boolean; summary: string; issues: string[] } {
+  const issues: string[] = [];
+  const principals: string[] = [];
+  const cleanUser = currentUsername?.trim().toLowerCase() || '';
+  const cleanDir = expectedDirPath?.trim().replace(/[\\/]+$/, '') ?? '';
+
+  const lines = icaclsStdout.split(/\r?\n/);
+  const indentedWidth = lines
+    .slice(1)
+    .map((l) => l.match(/^(\s+)\S/)?.[1]?.length ?? 0)
+    .find((n) => n > 0) ?? 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    if (!rawLine.trim() || /^\s*successfully processed/i.test(rawLine)) continue;
+
+    let candidate = rawLine;
+    if (i === 0 && cleanDir && rawLine.toLowerCase().startsWith(`${cleanDir.toLowerCase()} `)) {
+      candidate = rawLine.slice(cleanDir.length + 1);
+    } else if (i === 0 && indentedWidth > 0 && !/^\s/.test(rawLine) && rawLine.length > indentedWidth) {
+      candidate = rawLine.slice(indentedWidth);
+    }
+    const trimmed = candidate.trim();
+
+    // Extract `PRINCIPAL:(flags...)` on normalized line, handling unsplit `<path> <principal>` if single-line.
+    let aclMatch = trimmed.match(/^(?:S-1-[\d-]+|NT AUTHORITY\\[^:]+|BUILTIN\\[^:]+|APPLICATION PACKAGE AUTHORITY\\[^:]+|[^:\\\s]+\\[^:]+|[^:\s]+):(\([^)]+\).*)$/i);
+    if (!aclMatch) {
+      aclMatch = trimmed.match(/\s+((?:NT AUTHORITY|BUILTIN|APPLICATION PACKAGE AUTHORITY)\\[^:]+|S-1-[\d-]+|[^:\\\s]+\\[^:]+|[^:\s]+):(\([^)]+\).*)$/i);
+      if (aclMatch) {
+        aclMatch = [aclMatch[0], aclMatch[1]!, aclMatch[2]!] as unknown as RegExpMatchArray;
+      }
+    }
+    if (!aclMatch) continue;
+
+    let principal = '';
+    let rights = '';
+    if (aclMatch.length >= 3 && aclMatch[2] !== undefined) {
+      principal = aclMatch[1]!.trim();
+      rights = aclMatch[2]!.trim();
+    } else {
+      const colonIdx = trimmed.lastIndexOf(':(');
+      if (colonIdx <= 0) continue;
+      principal = trimmed.slice(0, colonIdx).trim();
+      rights = trimmed.slice(colonIdx + 1).trim();
+    }
+    const spaceSplit = principal.split(/\s{2,}/);
+    if (spaceSplit.length > 1) {
+      principal = spaceSplit[spaceSplit.length - 1]!.trim();
+    }
+    principals.push(`${principal}:${rights}`);
+
+    const lowerPrincipal = principal.toLowerCase();
+    const shortName = lowerPrincipal.includes('\\')
+      ? lowerPrincipal.split('\\').pop()!
+      : lowerPrincipal;
+
+    if (WINDOWS_BROAD_PRINCIPALS.has(lowerPrincipal) || WINDOWS_BROAD_PRINCIPALS.has(shortName)) {
+      issues.push(`Broad group "${principal}" has ACL grant ${rights}`);
+      continue;
+    }
+
+    const isSystem =
+      lowerPrincipal === 'nt authority\\system' ||
+      lowerPrincipal === 'system' ||
+      lowerPrincipal === '*s-1-5-18';
+    const isAdminGroup =
+      lowerPrincipal === 'builtin\\administrators' ||
+      lowerPrincipal === 'administrators' ||
+      lowerPrincipal === '*s-1-5-32-544';
+    const isCurrentUser =
+      Boolean(cleanUser) && (lowerPrincipal === cleanUser || shortName === cleanUser);
+
+    if (!isCurrentUser && !isSystem && !isAdminGroup) {
+      issues.push(`Other account "${principal}" holds ACL grant ${rights}`);
+    }
+  }
+
+  if (principals.length === 0) {
+    issues.push('Could not verify any NTFS ACL entries.');
+  }
+
+  return {
+    userOnly: issues.length === 0,
+    summary: principals.join('; ') || 'No ACL entries inspected',
+    issues,
+  };
+}
+
+/**
+ * Audits POSIX mode & ownership on a sensitive directory so group/world bits are zero.
+ */
+export function auditPosixMode(
+  mode: number,
+  uid: number,
+  expectedUid?: number,
+): { userOnly: boolean; summary: string; issues: string[] } {
+  const permBits = mode & 0o777;
+  const octal = permBits.toString(8).padStart(4, '0');
+  const issues: string[] = [];
+  if ((permBits & 0o077) !== 0) {
+    issues.push(`Directory permissions ${octal} allow group or world access (expected 0700).`);
+  }
+  if (expectedUid !== undefined && uid !== expectedUid) {
+    issues.push(`Directory UID ${uid} does not match current process UID ${expectedUid}.`);
+  }
+  return {
+    userOnly: issues.length === 0,
+    summary: `mode ${octal}, uid ${uid}`,
+    issues,
+  };
+}
+
+/**
+ * Audits permissions of one local data/key directory cleanly on Windows or POSIX.
+ */
+export function auditLocalFolderPermissions(
+  label: string,
+  dirPath: string,
+): LocalStorageFolderCheck {
+  const resolved = path.resolve(dirPath);
+  if (!existsSync(resolved)) {
+    return {
+      label,
+      path: resolved,
+      exists: false,
+      userOnly: false,
+      summary: 'Directory does not exist yet',
+      issues: ['Directory has not been created yet.'],
+    };
+  }
+
+  if (process.platform !== 'win32') {
+    const st = statSync(resolved);
+    const currentUid = typeof process.getuid === 'function' ? process.getuid() : st.uid;
+    const audited = auditPosixMode(st.mode, st.uid, currentUid);
+    return {
+      label,
+      path: resolved,
+      exists: true,
+      userOnly: audited.userOnly,
+      summary: audited.summary,
+      issues: audited.issues,
+    };
+  }
+
+  try {
+    const stdout = execFileSync('icacls', [resolved], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+    });
+    let username = process.env.USERNAME ?? null;
+    try {
+      username = userInfo().username || username;
+    } catch {
+      // Fallback to USERNAME env.
+    }
+    const audited = auditWindowsAclOutput(stdout, username, resolved);
+    return {
+      label,
+      path: resolved,
+      exists: true,
+      userOnly: audited.userOnly,
+      summary: audited.summary,
+      issues: audited.issues,
+    };
+  } catch (err) {
+    return {
+      label,
+      path: resolved,
+      exists: true,
+      userOnly: false,
+      summary: 'icacls audit failed',
+      issues: [err instanceof Error ? err.message : 'Unable to inspect Windows ACLs.'],
+    };
+  }
+}
+
+/**
+ * Audits all control-plane storage folders (`dataDir`, key directory, setup token directory)
+ * to confirm user/service-only filesystem permissions.
+ */
+export function auditLocalStorageSecurity(paths: {
+  dataDir: string;
+  masterKeyPath: string;
+  setupTokenPath: string;
+}): LocalStorageSecurityStatus {
+  const seen = new Set<string>();
+  const targets: Array<{ label: string; dirPath: string }> = [
+    { label: 'Control Plane Data Directory', dirPath: paths.dataDir },
+    { label: 'Master Encryption Key Directory', dirPath: path.dirname(paths.masterKeyPath) },
+    { label: 'Bootstrap Setup Token Directory', dirPath: path.dirname(paths.setupTokenPath) },
+  ];
+
+  const folders: LocalStorageFolderCheck[] = [];
+  for (const target of targets) {
+    const resolved = path.resolve(target.dirPath);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    folders.push(auditLocalFolderPermissions(target.label, resolved));
+  }
+
+  return {
+    userOnlyOk: folders.every((f) => f.userOnly),
+    checkedAt: new Date().toISOString(),
+    folders,
+  };
+}
+
+/**
+ * Securely overwrites and deletes an optional file on disk when erasing local state.
+ */
+export function wipeLocalFileIfPresent(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    const st = statSync(filePath);
+    if (st.size > 0 && st.size <= 1_048_576) {
+      writeFileSync(filePath, Buffer.alloc(st.size, 0));
+    }
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface LoadOrCreateVaultOptions {
   masterKeyEnv?: string;
   masterKeyPath: string;
@@ -151,7 +438,11 @@ export class CryptoVault {
       return new CryptoVault(parseMasterKey(fileContent));
     }
 
-    mkdirSync(dirname(masterKeyPath), { recursive: true });
+    const keyDir = dirname(masterKeyPath);
+    mkdirSync(keyDir, { recursive: true });
+    if (path.resolve(keyDir) !== path.resolve(tmpdir())) {
+      restrictDirectoryPermissions(keyDir);
+    }
     const generated = randomBytes(KEY_BYTES);
     const encoded = generated.toString('base64');
 
