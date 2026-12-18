@@ -8,6 +8,8 @@ import { describe, it } from 'node:test';
 import {
   DEFAULT_KEY_ID_PATH,
   PINNED_HVR_KEY_ID,
+  getExpectedHvrKeyId,
+  resolveOidcToken,
   runPublish,
   runSign,
 } from './sign-and-publish-hvr.mjs';
@@ -79,11 +81,27 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
     const secretOidcToken = 'header.payload.super-secret-oidc-jwt-value';
     let mode = 'normal';
     const seenAuthHeaders = [];
+    const issuedTokens = [];
+    const usedJtiTokens = new Set();
+    let oidcCounter = 0;
 
     const server = createServer(async (req, res) => {
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (req.headers.authorization) {
         seenAuthHeaders.push({ path: reqUrl.pathname, auth: req.headers.authorization });
+      }
+
+      if (req.method === 'GET' && reqUrl.pathname === '/_oidc') {
+        oidcCounter += 1;
+        const jwt = `header.payload.single-use-jti-${oidcCounter}`;
+        issuedTokens.push({
+          audience: reqUrl.searchParams.get('audience'),
+          auth: req.headers.authorization,
+          jwt,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ value: jwt }));
+        return;
       }
 
       if (req.method === 'GET' && reqUrl.pathname === '/api/hvr/release-key') {
@@ -109,6 +127,12 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
           res.end(JSON.stringify({ error: `Invalid OIDC token ${secretOidcToken}` }));
           return;
         }
+        if (usedJtiTokens.has(req.headers.authorization)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Replayed single-use jti rejected' }));
+          return;
+        }
+        usedJtiTokens.add(req.headers.authorization);
         const sigPayload = Buffer.from(body.payload, 'base64');
         const sigB64 = edSign(null, sigPayload, privateKey).toString('base64');
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -127,6 +151,12 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
           res.end(JSON.stringify({ error: `Forbidden caller token ${secretOidcToken}` }));
           return;
         }
+        if (usedJtiTokens.has(req.headers.authorization)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Replayed single-use jti rejected' }));
+          return;
+        }
+        usedJtiTokens.add(req.headers.authorization);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, tag: body.tag }));
         return;
@@ -142,14 +172,15 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
     const hubUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
-      // 1. No token -> fail closed before HTTP request
+      // 1. No token (including ignoring removed HVR_OIDC_TOKEN env) -> fail closed before HTTP request
+      assert.equal(getExpectedHvrKeyId(pinPath), expectedKeyId);
       await assert.rejects(
         () =>
           runSign({
             dir: distDir,
             hubUrl,
             keyIdPath: pinPath,
-            env: {},
+            env: { HVR_OIDC_TOKEN: secretOidcToken },
           }),
         /OIDC token unavailable/i,
       );
@@ -158,13 +189,17 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
           runPublish({
             dir: distDir,
             hubUrl,
-            env: {},
+            env: { HVR_OIDC_TOKEN: secretOidcToken },
           }),
         /OIDC token unavailable/i,
       );
       assert.equal(seenAuthHeaders.length, 0);
 
-      // 2. Mismatched key ID from Hub -> fail closed
+      // 2. Mismatched key ID from Hub -> fail closed before spending an OIDC token
+      const oidcEnv = {
+        ACTIONS_ID_TOKEN_REQUEST_URL: `${hubUrl}/_oidc?api-version=2.0`,
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'actions-req-token-secret',
+      };
       mode = 'mismatch_key';
       await assert.rejects(
         () =>
@@ -172,11 +207,11 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
             dir: distDir,
             hubUrl,
             keyIdPath: pinPath,
-            oidcToken: secretOidcToken,
-            env: {},
+            env: oidcEnv,
           }),
         /Refusing non-HVR signing key/,
       );
+      assert.equal(issuedTokens.length, 0);
 
       // 3. HTTP 401 on sign & HTTP 403 on publish -> clear error, token NEVER leaked
       mode = 'deny_401';
@@ -224,54 +259,59 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
         /Key ID mismatch/,
       );
 
-      // 5. Full OIDC sign + publish roundtrip -> sends Bearer header, zero token in logs/output files
+      // 5. Full OIDC sign + publish roundtrip -> script fetches 2 separate fresh tokens right before each Hub call (single-use jti), masks them, never leaks in logs/files
       mode = 'normal';
       const logs = [];
+      const maskedSecrets = [];
       await runSign({
         dir: distDir,
         hubUrl,
         keyIdPath: pinPath,
-        oidcToken: secretOidcToken,
-        env: {},
+        env: oidcEnv,
         log: (m) => logs.push(String(m)),
+        maskSecret: (s) => maskedSecrets.push(s),
       });
       await runPublish({
         dir: distDir,
         hubUrl,
-        oidcToken: secretOidcToken,
-        env: {},
+        env: oidcEnv,
         log: (m) => logs.push(String(m)),
+        maskSecret: (s) => maskedSecrets.push(s),
       });
+
+      assert.equal(issuedTokens.length, 2);
+      assert.notEqual(issuedTokens[0].jwt, issuedTokens[1].jwt);
+      assert.equal(issuedTokens[0].audience, hubUrl);
+      assert.equal(issuedTokens[1].audience, hubUrl);
+      assert.deepEqual(maskedSecrets, [issuedTokens[0].jwt, issuedTokens[1].jwt]);
 
       const manifestText = fs.readFileSync(path.join(distDir, 'hvr-manifest.json'), 'utf8');
       const sigText = fs.readFileSync(path.join(distDir, 'hvr-manifest.json.sig'), 'utf8');
       assert.equal(JSON.parse(sigText).keyId, expectedKeyId);
       assert.equal(JSON.parse(manifestText).keyId, expectedKeyId);
-      assert.ok(logs.every((l) => !l.includes(secretOidcToken)));
-      assert.ok(!manifestText.includes(secretOidcToken));
-      assert.ok(!sigText.includes(secretOidcToken));
+      for (const secret of [secretOidcToken, issuedTokens[0].jwt, issuedTokens[1].jwt, oidcEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN]) {
+        assert.ok(logs.every((l) => !l.includes(secret)));
+        assert.ok(!manifestText.includes(secret));
+        assert.ok(!sigText.includes(secret));
+      }
       assert.ok(
         seenAuthHeaders.some(
-          (h) => h.path === '/api/hvr/release-sign' && h.auth === `Bearer ${secretOidcToken}`,
+          (h) => h.path === '/api/hvr/release-sign' && h.auth === `Bearer ${issuedTokens[0].jwt}`,
         ),
       );
       assert.ok(
         seenAuthHeaders.some(
-          (h) => h.path === '/api/hvr/publish' && h.auth === `Bearer ${secretOidcToken}`,
+          (h) => h.path === '/api/hvr/publish' && h.auth === `Bearer ${issuedTokens[1].jwt}`,
         ),
       );
 
-      // 6. When HVR_OIDC_TOKEN is unset, resolveOidcToken fetches a fresh token from ACTIONS_ID_TOKEN_REQUEST_URL with audience=hubUrl
+      // 6. Direct resolveOidcToken sends audience=https://hnmo.au and rejects malformed non-JWT token responses
       let sawAudience = null;
       let sawBearer = null;
-      const fetchedOidc = await (
-        await import('./sign-and-publish-hvr.mjs')
-      ).resolveOidcToken({
+      const fetchedOidc = await resolveOidcToken({
         hub: 'https://hnmo.au',
-        env: {
-          ACTIONS_ID_TOKEN_REQUEST_URL: `${hubUrl}/_oidc?api-version=2.0`,
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'actions-req-token-secret',
-        },
+        env: oidcEnv,
+        maskSecret: (s) => maskedSecrets.push(s),
         fetchImpl: async (u, init) => {
           const parsed = new URL(String(u));
           sawAudience = parsed.searchParams.get('audience');
@@ -282,6 +322,15 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
       assert.equal(fetchedOidc, 'fresh.jwt.value');
       assert.equal(sawAudience, 'https://hnmo.au');
       assert.equal(sawBearer, 'bearer actions-req-token-secret');
+      await assert.rejects(
+        () =>
+          resolveOidcToken({
+            hub: 'https://hnmo.au',
+            env: oidcEnv,
+            fetchImpl: async () => new Response(JSON.stringify({ value: 'not-a-jwt' }), { status: 200 }),
+          }),
+        /Failed to obtain valid GitHub OIDC token/i,
+      );
     } finally {
       await new Promise((resolve) => server.close(() => resolve()));
       fs.rmSync(workDir, { recursive: true, force: true });

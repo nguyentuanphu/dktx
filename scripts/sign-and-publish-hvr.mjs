@@ -71,11 +71,10 @@ export function redactSecrets(text, secretValues = []) {
   return out;
 }
 
+const JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
 export function getExpectedHvrKeyId(keyIdPath = DEFAULT_KEY_ID_PATH) {
-  const keyId =
-    keyIdPath === DEFAULT_KEY_ID_PATH
-      ? loadPinnedHvrKeyId(keyIdPath)
-      : loadPinnedHvrKeyId(keyIdPath);
+  const keyId = loadPinnedHvrKeyId(keyIdPath);
   if (!/^[0-9a-f]{16}$/i.test(keyId) || /placeholder/i.test(keyId)) {
     throw new Error(
       'Pinned HVR key ID is still an unconfigured placeholder (config/hvr-key-id.txt). Refusing until real HVR key pin is committed.',
@@ -84,27 +83,40 @@ export function getExpectedHvrKeyId(keyIdPath = DEFAULT_KEY_ID_PATH) {
   return keyId.toLowerCase();
 }
 
+function getOidcRequestConfig(env = process.env) {
+  const reqUrl = (env.ACTIONS_ID_TOKEN_REQUEST_URL || '').trim();
+  const reqToken = (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '').trim();
+  if (!reqUrl || !reqToken) {
+    throw new Error(
+      'GitHub OIDC token unavailable (missing ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN; requires id-token: write permission). Refusing to contact Hub.',
+    );
+  }
+  return { reqUrl, reqToken };
+}
+
+function defaultMaskSecret(secret, env = process.env) {
+  if (env.GITHUB_ACTIONS === 'true') {
+    process.stdout.write(`::add-mask::${secret}\n`);
+  }
+}
+
 export async function resolveOidcToken({
   oidcToken,
   hub,
   env = process.env,
   fetchImpl = fetch,
+  maskSecret = (secret) => defaultMaskSecret(secret, env),
 }) {
-  const explicit = (oidcToken ?? env.HVR_OIDC_TOKEN ?? '').trim();
+  const explicit = (oidcToken ?? '').trim();
   if (explicit) {
-    if (/[\r\n]/.test(explicit)) {
-      throw new Error('GitHub OIDC token contains invalid newline characters.');
+    if (!JWT_PATTERN.test(explicit)) {
+      throw new Error('GitHub OIDC token has an invalid JWT format.');
     }
+    maskSecret(explicit);
     return explicit;
   }
 
-  const reqUrl = (env.ACTIONS_ID_TOKEN_REQUEST_URL || '').trim();
-  const reqToken = (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '').trim();
-  if (!reqUrl || !reqToken) {
-    throw new Error(
-      'GitHub OIDC token unavailable (missing HVR_OIDC_TOKEN / id-token: write permission). Refusing to contact Hub.',
-    );
-  }
+  const { reqUrl, reqToken } = getOidcRequestConfig(env);
 
   const sep = reqUrl.includes('?') ? '&' : '?';
   const targetUrl = `${reqUrl}${sep}audience=${encodeURIComponent(hub)}`;
@@ -121,9 +133,10 @@ export async function resolveOidcToken({
   );
 
   const value = typeof data?.value === 'string' ? data.value.trim() : '';
-  if (!ok || !value || /[\r\n]/.test(value)) {
-    throw new Error(`Failed to obtain GitHub OIDC token (HTTP ${status}). Refusing to continue.`);
+  if (!ok || !JWT_PATTERN.test(value)) {
+    throw new Error(`Failed to obtain valid GitHub OIDC token (HTTP ${status}). Refusing to continue.`);
   }
+  maskSecret(value);
   return value;
 }
 
@@ -190,12 +203,15 @@ export async function runSign({
   env = process.env,
   fetchImpl = fetch,
   log = console.log,
+  maskSecret,
 } = {}) {
   const resolvedDir = path.resolve(dir || 'dist/release');
   const hub = assertHubUrl(hubUrl ?? env.HUB_URL);
   const expectedKeyId = getExpectedHvrKeyId(keyIdPath);
-  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl });
-  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+  if (!(oidcToken ?? '').trim()) {
+    getOidcRequestConfig(env);
+  }
+  const baseSecrets = [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
 
   const meta = JSON.parse(fs.readFileSync(path.join(resolvedDir, 'release-meta.json'), 'utf8'));
   if (!meta.lockfileSha256 || !/^[0-9a-f]{64}$/i.test(meta.lockfileSha256)) {
@@ -208,7 +224,7 @@ export async function runSign({
   const keyRes = await fetchJsonWithRetry(
     targetKeyUrl,
     { method: 'GET' },
-    { fetchImpl, secretsToRedact },
+    { fetchImpl, secretsToRedact: baseSecrets },
   );
   if (!keyRes.ok || !keyRes.data.keyId || !keyRes.data.publicPem) {
     throw new Error(
@@ -217,7 +233,7 @@ export async function runSign({
   }
   if (String(keyRes.data.keyId).toLowerCase() !== expectedKeyId) {
     throw new Error(
-      `Refusing non-HVR signing key "${redactSecrets(keyRes.data.keyId, secretsToRedact)}" (expected pinned HVR key "${expectedKeyId}").`,
+      `Refusing non-HVR signing key "${redactSecrets(keyRes.data.keyId, baseSecrets)}" (expected pinned HVR key "${expectedKeyId}").`,
     );
   }
 
@@ -239,6 +255,10 @@ export async function runSign({
 
   const manifestBytes = Buffer.from(JSON.stringify(manifestDoc, null, 2), 'utf8');
   const signPayload = Buffer.concat([Buffer.from(HVR_SIGN_DOMAIN, 'utf8'), manifestBytes]);
+
+  // Fetch a fresh OIDC token immediately before calling /api/hvr/release-sign (single-use jti).
+  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
+  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
 
   const signRes = await fetchJsonWithRetry(
     targetSignUrl,
@@ -297,14 +317,20 @@ export async function runPublish({
   fetchImpl = fetch,
   log = console.log,
   warn = console.warn,
+  maskSecret,
 } = {}) {
   const resolvedDir = path.resolve(dir || 'dist/release');
   const hub = assertHubUrl(hubUrl ?? env.HUB_URL);
-  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl });
-  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+  if (!(oidcToken ?? '').trim()) {
+    getOidcRequestConfig(env);
+  }
 
   const meta = JSON.parse(fs.readFileSync(path.join(resolvedDir, 'release-meta.json'), 'utf8'));
   const targetPublishUrl = (publishUrl ?? `${hub}/api/hvr/publish`).trim();
+
+  // Fetch a fresh OIDC token immediately before calling /api/hvr/publish (separate single-use jti).
+  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
+  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
 
   const res = await fetchJsonWithRetry(
     targetPublishUrl,
@@ -351,10 +377,7 @@ async function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
   main().catch((err) => {
     const raw = err instanceof Error ? err.message : String(err);
-    const redacted = redactSecrets(raw, [
-      process.env.HVR_OIDC_TOKEN,
-      process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
-    ]);
+    const redacted = redactSecrets(raw, [process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN]);
     console.error(redacted);
     process.exit(1);
   });

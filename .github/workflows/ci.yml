@@ -164,25 +164,8 @@ jobs:
             echo "ready=1" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Request GitHub OIDC token for Hub sign
-        id: oidc_sign
-        if: steps.secrets_check.outputs.ready == '1'
-        run: |
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::GitHub OIDC token request variables are unavailable (requires id-token: write on non-fork branch)." >&2
-            exit 1
-          fi
-          sep='?'; case "${ACTIONS_ID_TOKEN_REQUEST_URL}" in *\?*) sep='&' ;; esac
-          audience="${HUB_URL%/}"
-          token_json="$(curl -fsSL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}")"
-          oidc_token="$(printf '%s' "$token_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const v=typeof d.value==='string'?d.value.trim():''; if(!/^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$/.test(v)) process.exit(1); process.stdout.write(v);")"
-          echo "::add-mask::$oidc_token"
-          printf 'token=%s\n' "$oidc_token" >> "$GITHUB_OUTPUT"
-
       - name: Sign HVR manifest via dedicated HVR Ed25519 key
         if: steps.secrets_check.outputs.ready == '1'
-        env:
-          HVR_OIDC_TOKEN: ${{ steps.oidc_sign.outputs.token }}
         run: |
           msg="$(git log -1 --pretty=%s)"
           HVR_NOTES_EN="$msg" HVR_NOTES_VI="$msg" node scripts/sign-and-publish-hvr.mjs sign --dir dist/release
@@ -208,23 +191,6 @@ jobs:
             aws s3 cp "dist/release/${meta}" "${prefix}/${meta}" --content-type application/json --endpoint-url "$endpoint" --no-progress --only-show-errors
           done
 
-      - name: Request GitHub OIDC token for Hub publish
-        id: oidc_publish
-        if: steps.secrets_check.outputs.ready == '1'
-        run: |
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::GitHub OIDC token request variables are unavailable (requires id-token: write on non-fork branch)." >&2
-            exit 1
-          fi
-          sep='?'; case "${ACTIONS_ID_TOKEN_REQUEST_URL}" in *\?*) sep='&' ;; esac
-          audience="${HUB_URL%/}"
-          token_json="$(curl -fsSL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}")"
-          oidc_token="$(printf '%s' "$token_json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const v=typeof d.value==='string'?d.value.trim():''; if(!/^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$/.test(v)) process.exit(1); process.stdout.write(v);")"
-          echo "::add-mask::$oidc_token"
-          printf 'token=%s\n' "$oidc_token" >> "$GITHUB_OUTPUT"
-
       - name: Publish HVR release to Hub (/api/hvr/publish)
         if: steps.secrets_check.outputs.ready == '1'
-        env:
-          HVR_OIDC_TOKEN: ${{ steps.oidc_publish.outputs.token }}
         run: node scripts/sign-and-publish-hvr.mjs publish --dir dist/release
