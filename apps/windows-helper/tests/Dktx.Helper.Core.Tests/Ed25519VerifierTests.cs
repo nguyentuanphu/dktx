@@ -8,18 +8,39 @@ public sealed class Ed25519VerifierTests
     [Fact]
     public void TryParseSpkiPem_PlaceholderFailsClosed()
     {
-        Assert.True(Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrPublicKeyPem));
-        Assert.True(Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrKeyId));
+        const string placeholderPem =
+            "-----BEGIN PUBLIC KEY-----\n" +
+            "PLACEHOLDER_SET_REAL_HVR_ED25519_PUBLIC_KEY_FROM_HUB\n" +
+            "-----END PUBLIC KEY-----";
+        Assert.True(Ed25519Verifier.IsPlaceholderPublicKey(placeholderPem));
+        Assert.True(Ed25519Verifier.IsPlaceholderPublicKey("PLACEHOLDER-HVR-KEY-ID"));
 
         var ok = Ed25519Verifier.TryParseSpkiPem(
-            Ed25519Verifier.PinnedHvrPublicKeyPem,
+            placeholderPem,
             out var raw,
             out var keyId);
 
         Assert.False(ok);
         Assert.Empty(raw);
         Assert.Equal(string.Empty, keyId);
+    }
+
+    [Fact]
+    public void TryParseSpkiPem_PinnedProductionKeyMatchesHubKeyId()
+    {
+        Assert.False(Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrPublicKeyPem));
+        Assert.False(Ed25519Verifier.IsPlaceholderPublicKey(Ed25519Verifier.PinnedHvrKeyId));
+        Assert.Equal("62602187510a3e9c", Ed25519Verifier.PinnedHvrKeyId);
         Assert.NotEqual("c98d42ed2e1127d3", Ed25519Verifier.PinnedHvrKeyId);
+
+        var ok = Ed25519Verifier.TryParseSpkiPem(
+            Ed25519Verifier.PinnedHvrPublicKeyPem,
+            out var raw,
+            out var keyId);
+
+        Assert.True(ok);
+        Assert.Equal(32, raw.Length);
+        Assert.Equal("62602187510a3e9c", keyId);
     }
 
     [Fact]

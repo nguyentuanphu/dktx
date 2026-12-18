@@ -28,6 +28,8 @@ import {
   applyLinuxServerUpdate,
   computeKeyId,
   HVR_MANIFEST_SIGN_DOMAIN,
+  PINNED_HVR_KEY_ID,
+  PINNED_HVR_PUBLIC_KEY_PEM,
   verifyHvrRemoteRelease,
 } from '../src/services/hvrUpdater.js';
 import { SlidingRateLimiter } from '../src/security/rateLimit.js';
@@ -2305,13 +2307,87 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       await new Promise<void>((resolve) => updaterServer.close(() => resolve()));
     }
 
-    // Item 2: Fail closed when compiled placeholder HVR public key is active without override
+    // Pin matches dedicated Hub HVR key ID and fail-closed placeholder behavior remains intact
+    assert.equal(PINNED_HVR_KEY_ID, '62602187510a3e9c');
+    assert.notEqual(PINNED_HVR_KEY_ID, 'c98d42ed2e1127d3');
+    assert.equal(computeKeyId(PINNED_HVR_PUBLIC_KEY_PEM), PINNED_HVR_KEY_ID);
+
     const placeholderCheck = await verifyHvrRemoteRelease({
       updateUrl: 'https://hub.example/api/hvr/latest',
+      trustedPublicKeyPem: '-----BEGIN PUBLIC KEY-----\nPLACEHOLDER_TEST\n-----END PUBLIC KEY-----',
       fetchImpl: (async () => new Response(null, { status: 404 })) as typeof fetch,
     });
     assert.equal(placeholderCheck.status.ok, false);
     assert.match(placeholderCheck.status.statusMessage, /placeholder/i);
+
+    // Compiled production pin accepts 404 feed cleanly with pinned keyId and rejects signatures from any other key
+    const pinned404 = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      fetchImpl: (async () => new Response(null, { status: 404 })) as typeof fetch,
+    });
+    assert.equal(pinned404.status.ok, true);
+    assert.equal(pinned404.status.keyId, '62602187510a3e9c');
+
+    const nonPinnedManifestCheck = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      fetchImpl: (async (url: string) => {
+        if (url === 'https://hub.example/api/hvr/latest') {
+          return new Response(
+            JSON.stringify({
+              tag_name: '99.1.0',
+              key_id: keyId,
+              manifest_url: 'https://cdn.example/hvr/hvr-manifest.json',
+              signature_url: 'https://cdn.example/hvr/hvr-manifest.json.sig',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+    });
+    assert.equal(nonPinnedManifestCheck.status.ok, false);
+    assert.equal(nonPinnedManifestCheck.status.manifestVerified, false);
+
+    // Different key spoofing the pinned keyId in feed/manifest/sig must still fail cryptographic signature check
+    const spoofedManBytes = Buffer.from(JSON.stringify({ ...manDoc, keyId: PINNED_HVR_KEY_ID }), 'utf8');
+    const spoofedSig = edSign(
+      null,
+      Buffer.concat([Buffer.from(HVR_MANIFEST_SIGN_DOMAIN, 'utf8'), spoofedManBytes]),
+      privateKey,
+    ).toString('base64');
+    const spoofedKeyIdCheck = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      fetchImpl: (async (url: string) => {
+        if (url === 'https://hub.example/api/hvr/latest') {
+          return new Response(
+            JSON.stringify({
+              tag_name: '99.1.0',
+              key_id: PINNED_HVR_KEY_ID,
+              manifest_url: 'https://cdn.example/hvr/hvr-manifest.json',
+              signature_url: 'https://cdn.example/hvr/hvr-manifest.json.sig',
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === 'https://cdn.example/hvr/hvr-manifest.json') {
+          return new Response(spoofedManBytes, { status: 200 });
+        }
+        if (url === 'https://cdn.example/hvr/hvr-manifest.json.sig') {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              algorithm: 'ed25519',
+              keyId: PINNED_HVR_KEY_ID,
+              signature: spoofedSig,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      }) as typeof fetch,
+    });
+    assert.equal(spoofedKeyIdCheck.status.ok, false);
+    assert.equal(spoofedKeyIdCheck.status.manifestVerified, false);
 
     // Item 10: HVR_RELEASE_PUBLIC_KEY override logs explicit security warning when used
     const prevOverride = process.env.HVR_RELEASE_PUBLIC_KEY;
