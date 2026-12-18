@@ -1,30 +1,57 @@
-# Private Network Deployment Guide (Tailscale / WireGuard + Private HTTPS)
+# Private Network & Zero-Client Access Guide (Mode T: Tailscale + Mode N: Cloudflare Tunnel & Access + Portable `HVR.exe`)
 
-This guide walks you through deploying `dktx` with **zero public management ports**, encrypted private-mesh connectivity, valid HTTPS for PWA installability / WebAuthn Passkeys / Web Push notifications, Windows Helper pairing, and safe **sandbox testing before touching real production VPSs**.
+This guide covers all **three supported ways to run `dktx`** with **zero public management ports**:
+
+1. **Portable `HVR.exe` on Windows PC (local control plane):** Zero install; stores its own local SQLite DB, encrypted vault, DPAPI-protected local keys, and Tailscale state in a user-only app data folder (`HVR.exe`'s own app data is an explicit owner exception to the "no PC files" rule; includes Hub-signed SHA-256 update verification and a **Settings -> Erase local data** button; see `docs/SETUP_GUIDE.md`).
+2. **24/7 Linux VPS (`Mode T` and/or `Mode N`):** Keeps its DB, `master.key`, Tailscale state, and Mode N config on the Linux VPS and runs **24/7 continuous monitoring & alerts**:
+   - **Mode T (Tailscale -- main private mesh):** Your phone and home PC sign in to the Tailscale app (no manual key files) and reach `dktx`, SSH/RDP, and paired HNMO hosts over encrypted `*.ts.net` HTTPS / `100.64.0.0/10`.
+   - **Mode N ("Nothing Installed" -- complete Cloudflare Tunnel + Access mode):** Every `dktx` feature works from any browser (including work PCs with zero client software installed) through **Cloudflare Access** -> **outbound-only Cloudflare Tunnel** -> **`dktx` (`Cf-Access-Jwt-Assertion` + passkey session)**, with browser `xterm.js` SSH, an additive **browser RDP gateway** on the `dktx` VPS, and private-link HNMO admin-panel proxying.
+3. **Both at once:** Run `HVR.exe` on your PC alongside the 24/7 Linux VPS (`HVR.exe` keeps local `mstsc.exe`/tray convenience while the Linux VPS provides 24/7 alerts, phone access, and Mode N browser access).
+
+> **Owner PC key rule (`18 Dec 2026`):** Even when using `HVR.exe`, never create or download Oracle/SSH key files by hand — Oracle keys are still generated inside `dktx` (paste only the public key in OCI Console), and `HVR.exe`'s app data stays encrypted at rest under user-only Windows permissions with a **Settings -> Erase local data** control. The browser RDP gateway on the Linux VPS is an **addition** for Mode N and devices without `HVR.exe`, not a replacement for `HVR.exe`.
 
 ---
 
-## Architecture Overview (Zero Public Management Ports)
+## Architecture Overview (Mode T + Mode N, Zero Open Ports)
 
 ```text
-  [ Your Phone (PWA) ] ──┐
-                         ├──► Tailscale / WireGuard Mesh (100.64.0.0/10 or RFC1918)
-  [ Windows PC + Helper ]┘         │
-                                   ├──► https://<node>.<tailnet>.ts.net:443
-                                   │       └──► Caddy / Nginx (on private mesh)
-                                   │             └──► 127.0.0.1:3001 (dktx apps/server)
-                                   │
-                                   ├──► SSH (22) / RDP (3389) directly from PC/Phone to VPS
-                                   └──► Optional HNMO Bridge (/api/control/*) over tailnet
+  Mode T (Phone / Home PC via Tailscale app login; optional portable HVR.exe on Home PC):
+  [ Phone / Home PC (+ optional HVR.exe) ] ──► Tailscale HTTPS (*.ts.net, tag:mgmt -> autogroup:owner only)
+                                                      │
+                                                      ▼
+  [ Any Browser (Work/Unmanaged PC — zero apps installed) ]
+        │   Mode N (when enabled in Settings):
+        └──► Cloudflare Access (Google/Email + 2FA)
+                   └──► Outbound-only Cloudflare Tunnel (cloudflared)
+                              └──► [ dktx Linux VPS: Caddy / Loopback Control Plane ]
+                                         │  (Verifies Cf-Access-Jwt-Assertion + dktx Passkey; 24/7 Alerts)
+                                         ├──► Browser SSH (xterm.js) -> VPS :22 over Tailscale
+                                         ├──► Browser RDP Gateway     -> Win VPS :3389 over Tailscale
+                                         │    (addition for Mode N / non-HVR devices; HVR.exe keeps mstsc.exe)
+                                         └──► Proxied HNMO AdminPanel -> Paired HNMO host over Tailscale
+                                                                        (HNMO's own login stays required)
+
+  Home-hosted game sharing (outside tailnet):
+  [ Friends ] ──► Tailscale "Share" of SINGLE game machine only (tag:game — NEVER invited to tailnet)
 ```
 
-**Core rule:** Neither `dktx`, SSH (`22`), RDP (`3389`), nor HNMO Bridge should ever listen on public `0.0.0.0` ports exposed to the internet.
+**Core rules:**
+1. Neither `dktx`, SSH (`22`), RDP (`3389`), nor HNMO Bridge ever listens on public `0.0.0.0` ports exposed to the internet.
+2. Friends are **never** invited to the tailnet. Game sharing uses Tailscale **"Share"** of a single game machine only (`tag:game`).
+3. Stopping Mode N in `Settings` stops the `cloudflared` tunnel so the public hostname returns nothing (`no listener`).
+
+**Where Data Lives & 24/7 Alerts Boundary:**
+- **`HVR.exe` on PC (local):** Keeps its SQLite DB, encrypted vault, DPAPI keys, and Tailscale state in `HVR.exe`'s own user-only app data folder (`%LOCALAPPDATA%` / app folder on PC; **Settings -> Erase local data** *coming in Code PR A*). Alerts only run while `HVR.exe` is running (not 24/7).
+- **24/7 Linux VPS (`Mode T` / `Mode N`):** Keeps `/var/lib/dktx` (DB), `/etc/dktx/keys/master.key`, Tailscale state, and Mode N Tunnel config on the Linux VPS. **Continuous 24/7 alerting runs here.**
+- **Both at once:** Keeps two independent DB/vault instances (one on PC for portable tray convenience, one on the Linux VPS for 24/7 alerts + Mode T/N access).
 
 ---
 
-## Step 1: Test First in `sandbox_mock` Mode (Before Real VPSs)
+## Step 1: Test First in `sandbox_mock` Mode *(Developers & CI Only)*
 
-Before connecting any live Oracle Cloud account or altering firewall rules on a real VPS, verify the entire flow safely using `sandbox_mock`:
+> **Note for the owner:** Cloning the repo and running `npm install` / `npm run build` / `npm test` / `npm run dev:*` locally is for **development and CI only**. As the owner, run the released portable **`HVR.exe`** (from Hub-signed updates/releases) or use the Linux VPS deploy (`Deploy-To-Linux-Vps.cmd` / `scripts/install-linux-vps.sh` in Part B of `docs/SETUP_GUIDE.md`) — never clone source code or create build/key files by hand on your personal PC.
+
+For developers and CI testing `sandbox_mock` before touching a real VPS:
 
 1. Ensure **Node.js `>=24.0.0`** is installed.
 2. Clone the repository and build/test locally:
@@ -49,25 +76,32 @@ Before connecting any live Oracle Cloud account or altering firewall rules on a 
 
 ---
 
-## Step 2: Set Up Tailscale (or WireGuard) on All Nodes
+## Step 2: Set Up Tailscale (Mode T) & Required ACL Isolation
 
-### Option A: Tailscale (Recommended)
+### Option A: Tailscale (Recommended Main Network -- Mode T)
 
 Install Tailscale on:
-1. Each Oracle Cloud VPS (Linux or Windows Server).
-2. The `dktx` control-plane host (if separate from the VPSs).
-3. Your Windows PC and mobile phone.
+1. The **Linux `dktx` control-plane VPS** (runs 24/7 as a tailnet member tagged `tag:mgmt`).
+2. Each managed **Oracle Cloud VPS** (Linux or Windows Server, tagged `tag:mgmt` or `tag:game` as appropriate).
+3. Your **phone and home PC** (by owner decision: sign in only through the Tailscale app -- zero key files on your PC). *(Devices without Tailscale use **Mode N** in Step 7 below.)*
 
 On Linux nodes:
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up
+sudo tailscale up --advertise-tags=tag:mgmt
 ```
+
+*(Auth keys for headless VPS onboarding can be generated in the Tailscale Admin Console or `dktx` flow, tagged, ephemeral or pre-approved, and pasted web-to-web -- never written as files to your personal PC.)*
 
 In the Tailscale Admin Console:
 1. Enable **MagicDNS**.
 2. Enable **HTTPS Certificates** (gives your control-plane host a valid TLS domain such as `<dktx-host>.<your-tailnet>.ts.net`).
-3. *(Optional)* Restrict Tailscale ACLs so only your personal PC and phone can reach the `dktx` control-plane port, SSH (`22`), RDP (`3389`), and HNMO Bridge ports.
+3. **Apply strict Tailscale ACL tags (mandatory):**
+   - `tag:mgmt`: covers `dktx`, VPS SSH (`22`), VPS RDP (`3389`), and HNMO admin panels. **Only your owner devices (`autogroup:owner` or your owner Tailscale user) can reach `tag:mgmt`.**
+   - `tag:game`: covers game and public/shared web ports on shared game machines only.
+   - **Default deny** for everything else.
+   - **Never invite friends to the tailnet.** If hosting a home game for friends, use Tailscale **"Share"** of that **single game machine** only (`tag:game`).
+   - `dktx` generates this ACL JSON in the UI with a **Copy** button so you can paste it straight into Tailscale Admin Console (never creating a file), and if you supply a **read-only Tailscale API token** inside `dktx`, polls live ACL policy and warns whenever `tag:mgmt` becomes reachable by anyone other than the owner *(**Coming in Code PR A**)*.
 
 ### Option B: Self-Hosted WireGuard Mesh
 
@@ -243,40 +277,38 @@ Google OAuth **rejects** raw Tailscale IP addresses (`100.64.x.y`), so HTTPS via
 
 ---
 
-## Step 6: Enroll 2FA & Add Oracle Cloud Accounts via `SafeSecretInput`
+## Step 6: Enroll 2FA & Add Oracle Cloud Accounts (No Files on Your PC)
 
-1. Open `https://<dktx-host>.<your-tailnet>.ts.net` from your PC or phone over Tailscale.
-2. Sign in with your bootstrap `Administrator` account, immediately enroll:
-   - A **WebAuthn Passkey** (Windows Hello / Touch ID / hardware key)
+1. Open `https://<dktx-host>.<your-tailnet>.ts.net` over Mode T (or your Cloudflare Access hostname over Mode N).
+2. Sign in with your bootstrap `Administrator` account, and immediately enroll:
+   - A **WebAuthn Passkey** (required for Mode N two-lock security & step-up)
    - An **Authenticator TOTP** app (protected by `lastAcceptedTotpStep` anti-replay)
-3. In **OCI Console** (for each Oracle account):
-   - Create a dedicated IAM user (max 3 API signing keys/user), generate an RSA signing key pair, and attach the **Phase 1 Read-Only Policy** from `docs/DESIGN.md`.
-4. In `dktx` **Accounts -> Add Oracle Account**:
-   - Paste Tenancy OCID, User OCID, Home Region, Subscribed Regions, Fingerprint, and Private Key PEM into the `SafeSecretInput` fields.
+3. **Create the Oracle API key inside `dktx` *(Coming in Code PR A)* (do NOT download private key files to your PC):**
+   - Inside `dktx` **Accounts -> Add Oracle Account**, let `dktx` generate an RSA API signing key pair internally. `dktx` encrypts and stores the private key at rest and displays **only the public key** + fingerprint *(**Coming in Code PR A**)*.
+   - In **OCI Console** (for each Oracle account), open your dedicated IAM user (`Phase 1 Read-Only Policy` from `docs/DESIGN.md`), choose **"Paste a public key"** (never click *"Generate key pair"*, which downloads a private key file to your PC), and paste the public key shown by `dktx`.
+4. Paste Tenancy OCID, User OCID, Home Region, and Subscribed Regions into `dktx` via `SafeSecretInput`:
    - Leave `Privilege Mode = read_only` initially and verify inventory, metrics, and `DAILY` usage cost sync cleanly.
    - Upgrade an account to `Privilege Mode = operator` only after attaching the compartment-scoped Phase 2 IAM policy in OCI Console.
 
 ---
 
-## Step 7: Pair the `.NET 10` Windows Tray Helper (`apps/windows-helper`)
+## Step 7: Configure Mode N ("Nothing Installed" via Cloudflare Tunnel + Access) & Browser SSH/RDP Addition *(Coming in Code PR B & C)*
 
-Your SSH private keys never leave your Windows PC. The Windows Tray Helper handles local SSH/RDP connections:
+Mode N is a **full access mode**, not a stripped-down fallback: any browser without Tailscale or `HVR.exe` (for example a work PC) gets every `dktx` capability with **zero local files**. This sits alongside portable `HVR.exe` (not replacing it).
 
-1. Ensure **.NET 10** SDK/Runtime is installed on your Windows PC.
-2. Build and run `apps/windows-helper`:
-   ```powershell
-   dotnet build apps/windows-helper
-   ```
-   Launch the tray helper and verify:
-   - It binds strictly to `127.0.0.1` loopback.
-   - The `dktx://` URI scheme is registered for your Windows user.
-3. In the `dktx` web UI (**Devices -> Pair Helper Device** as `Administrator`):
-   - Complete the pairing flow to register a `PairedHelperDevice` (`publicKeyFingerprint` + optional `roleCap`).
-   - Load or reference your SSH private key locally inside the helper (stored via **Windows DPAPI** or Windows `ssh-agent` — never uploaded to `apps/server`).
-4. Verify both remote-access flows over Tailscale:
-   - **Browser SSH (`xterm.js`):** Open a Linux VPS terminal in `dktx`, pass Step-Up 2FA, and confirm the terminal connects through your local helper directly to `<tailscale-ip>:22`.
-   - **Native RDP (`mstsc.exe`):** Click **Launch RDP** on a Windows VPS and confirm `mstsc.exe` opens pointing at `<tailscale-ip>:3389`.
-5. Test emergency device revocation from **Devices** to confirm a revoked helper cannot open new tunnels.
+1. **Follow `dktx`'s built-in EN/VI Mode N Wizard *(Coming in Code PR B)* (web-to-web setup, zero PC files):**
+   - **Cloudflare Zero Trust -> Networks -> Tunnels:** Create a Tunnel (`cloudflared`) routing your chosen hostname (for example `dktx.<your-domain>`) strictly to `http://127.0.0.1:3001` on the `dktx` Linux VPS (outbound-only tunnel; zero public inbound ports on VCN/firewall). Copy the Tunnel token and paste it into `dktx`'s `SafeSecretInput` *(Coming in Code PR B)*.
+   - **Cloudflare Zero Trust -> Access -> Applications:** Create a **Self-hosted** Access application protecting that hostname with an Allow policy restricted strictly to your **Google / email identity + 2FA**. Copy your Access team domain (`https://<team>.cloudflareaccess.com`) and Application **Audience (AUD)** tag into `dktx` *(Coming in Code PR B)*.
+2. **Two independent security locks + JWT verification *(Coming in Code PR B)*:**
+   - When Mode N traffic arrives through the tunnel, `dktx` verifies the `Cf-Access-Jwt-Assertion` header against your Cloudflare Access team's public JWK certs and AUD tag (refusing any Mode N request lacking a valid Access JWT) **and** still requires your independent `dktx` **Passkey / TOTP session** behind Access.
+3. **Full features + fresh second factor on dangerous actions:**
+   - **SSH (`xterm.js`):** opens in-browser through `dktx` over the VPS's Tailscale link to `<vps-ts>:22`.
+   - **RDP (browser RDP gateway on `dktx` VPS — *Coming in Code PR C*):** additive browser RDP gateway through the `dktx` Linux VPS to `<win-vps-ts>:3389` for Mode N and non-`HVR.exe` devices (`HVR.exe` continues supporting native `mstsc.exe` on Windows PC).
+   - **HNMO AdminPanel proxy *(Coming in Code PR B)*:** proxied strictly over the VPS private link to paired HNMO hosts (no open proxy; HNMO's own AdminPanel login remains required).
+   - **Step-up gate *(5-minute fresh second-factor check Coming in Code PR B)*:** dangerous actions (**stop/delete VPS**, **firewall edits**, **starting an SSH or RDP session**, and **HNMO update/restore/emergency lock**) require a **fresh second factor inside `dktx`** (passkey or TOTP verified within the **last 5 minutes**) plus **typing the machine name**.
+4. **Built-in self-test & independent Mode N off switch *(Coming in Code PR B)*:**
+   - Open `dktx`'s **Mode N Self-Test** screen to confirm green status for both the live Tunnel connection and `Cf-Access-Jwt-Assertion` verification.
+   - Use the **Mode N switch in Settings** whenever you want Tailscale-only access: turning Mode N **off** immediately stops the Cloudflare Tunnel (`cloudflared`), leaving **no listener** and returning nothing at the public hostname while Mode T keeps running normally.
 
 ---
 
@@ -284,16 +316,18 @@ Your SSH private keys never leave your Windows PC. The Windows Tray Helper handl
 
 If you run an HNMO server and want unified realm/backup/disk monitoring inside `dktx`:
 
-1. Confirm HNMO Bridge `/api/control/*` binds only to its Tailscale IP (`100.64.x.y`) or `127.0.0.1` — never a public interface.
-2. In `dktx`, link the VPS instance to its HNMO Bridge URL (e.g., `https://<hnmo-node>.<your-tailnet>.ts.net:<port>` or `http://100.64.x.y:<port>` over encrypted tailnet) and paste the host token into `SafeSecretInput`.
-   - `validatePrivateBridgeUrl` (`packages/shared/src/tailscale.ts`) automatically rejects non-private/public URLs and embedded credentials.
-3. Verify `HnmoControlStatus` (`realmStatuses`, `disk.usedPercent`, `backups`, `crashWatch`) appears on the instance card.
+1. Confirm HNMO Bridge `/api/control/*` binds only to its Tailscale IP (`100.64.x.y`) or `127.0.0.1` (and trusts authenticated private-link requests from `dktx` when proxying the AdminPanel in Mode N — *Code PR B*) — never a public interface.
+2. In `dktx`, link the VPS instance to its paired HNMO Bridge URL (e.g., `https://<hnmo-node>.<your-tailnet>.ts.net:<port>` or `http://100.64.x.y:<port>` over encrypted tailnet; anti-SSRF paired-host proxy enforcement *Coming in Code PR B*) and complete pairing without saving key files on the owner's PC.
+3. Verify `HnmoControlStatus` across all four realms (**S6.3**, **S9**, **Arena**, and **Classic 0.97d** with `realm` as an explicit field), `disk.usedPercent`, `backups`, and `crashWatch` appears on the instance card.
 
 ---
 
 ## Final Production Checklist
 
 - [ ] Public port scan against each VPS's public IP shows **zero open management ports** (`22`, `3389`, `3001`, HNMO Bridge).
+- [ ] Tailscale ACLs restrict `tag:mgmt` strictly to `autogroup:owner` / owner user *(confirmed by `dktx` ACL audit check coming in Code PR A)*; friends are never invited to the tailnet (`Share` single game machine with `tag:game` only).
+- [ ] *(Coming in Code PR B)* Mode N self-test shows green when enabled (`Cf-Access-Jwt-Assertion` verified, independent `dktx` passkey session active, fresh 5-minute second factor enforced on dangerous actions, paired-host-only proxy); disabling Mode N stops the tunnel (`no listener`).
+- [ ] If using portable `HVR.exe`, app data folder has user-only permissions, vault stays encrypted, Hub-signed SHA-256 verification is intact, and **Settings -> Erase local data** *(coming in Code PR A)* is available.
 - [ ] `npm run hygiene` passes with **0 findings** before every commit/push.
 - [ ] At least one `Administrator` has both **WebAuthn Passkey** and **TOTP** active, plus a tested offline backup of the SQLite database + encryption master key.
 - [ ] `OracleFreeTierQuota` matches each OCI account's verified tier (`1500`/`9000` vs `3000`/`18000` A1 hours).

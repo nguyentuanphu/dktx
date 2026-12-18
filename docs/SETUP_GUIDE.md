@@ -1,20 +1,41 @@
-# HNMO VPS Remote (HVR) Setup Guide — `HVR.exe`, Auto-Setup & VPS Deployment
+# HNMO VPS Remote (HVR) Setup Guide — `HVR.exe`, Mode T / Mode N & 24/7 VPS Deployment
 
-Follow **Part A** first to run **`HVR.exe`** locally on your Windows PC and safely explore everything using **1-Click Demo (`sandbox_mock`)** accounts and built-in **Tailscale + HNMO Auto-Discovery**. When ready for 24/7 uptime, follow **Part B** to deploy the single Control Plane onto your **Linux Oracle VPS** behind Tailscale MagicDNS HTTPS (`*.ts.net`).
+`dktx` supports **three ways to run** — use any single one or both together:
+
+1. **Part A — Portable `HVR.exe` on Windows PC (Local):** Zero installer; runs the local Control Plane and Windows tray helper directly on your PC.
+2. **Part B & C — 24/7 Linux Oracle VPS (`Mode T` Tailscale and/or `Mode N` Cloudflare Tunnel + Access):** Always-on VPS deployment for **24/7 continuous monitoring & alerts**, phone Tailscale access, and zero-install browser access (with additive browser `xterm.js` SSH & browser RDP gateway for devices without `HVR.exe`).
+3. **Both at once:** Run `HVR.exe` locally on your PC while keeping the 24/7 Linux VPS active for continuous alerts, phone access, and Mode N browser access.
+
+---
+
+## Where Data Lives & When Alerts Run (`24/7`)
+
+| Run Mode | Where DB, Vault & State Live | When Alerts Run | PC Safety & Key Handling |
+| :--- | :--- | :--- | :--- |
+| **`HVR.exe` on PC (Local)** | Local SQLite DB, AES-256-GCM vault, DPAPI SSH keys, and Tailscale state stored in `HVR.exe`'s own **user-only** app data directory. | **Local only** (checks pause when `HVR.exe` exits or PC sleeps). | Explicit owner exception strictly for `HVR.exe`'s own app data: encrypted at rest, user-only ACL permissions, code-signed / Hub-signed SHA-256 verified update, plus **Settings → Erase local data** *(coming in Code PR A)*. |
+| **24/7 Linux VPS (`Mode T` / `Mode N`)** | `/var/lib/dktx` (DB), `/etc/dktx/keys/master.key`, Tailscale `tag:mgmt` state, and optional Mode N Tunnel config on VPS. | **True 24/7** background polling, idle checks & Web Push alerts. | Mode T requires only Tailscale app sign-in on phone/home PC (no manual key files); Mode N *(coming in Code PR B)* requires zero software or files on any browser device. |
+| **Both at once** | Separate independent DB/vault on PC (`HVR.exe`) and on Linux VPS. | **24/7 alerts run continuously on the Linux VPS.** | Never create or download Oracle key files by hand in any mode: in-`dktx` Oracle key pair generation displaying **only the public key** to paste in OCI Console (*"Paste a public key"*) is **coming in Code PR A**. |
+
+### Which Mode Is Right for Me?
+
+- **Local `HVR.exe` only:** Fastest zero-VPS option if you only manage instances from your Windows PC and don't need 24/7 alerts when your PC is off.
+- **24/7 Linux VPS (`Mode T` and/or `Mode N`):** Pick this when you want **24/7 monitoring & Web Push alerts**, **phone** management (`Mode T`), or full browser management from a **work/unmanaged PC with nothing installed** (`Mode N` + browser RDP gateway — *coming in Code PR B/C*).
+- **Both at once:** Best if you want **24/7 VPS alerts & Mode T/N access** while keeping portable **`HVR.exe`** tray shortcuts and native `mstsc.exe` RDP on your home PC.
 
 ---
 
 ## Prerequisites
 
 - **Control Plane Host (your Windows PC or Linux VPS):** **Node.js `>=24.0.0`** (`node -v`).
-- **Windows PC (`HVR.exe`):** **`.NET 10 Desktop Runtime`** (or **`.NET 10 SDK`** when building from source; you can also download the prebuilt **`HVR-Windows-x64`** zip containing `HVR.exe` from GitHub Actions CI runs).
-- **For Remote VPS & Multi-Device Mesh (Part B):** **Tailscale** signed in on your Windows PC, Linux VPS, Windows VPS, and phone under the same tailnet, with **MagicDNS** and **HTTPS Certificates** enabled in the Tailscale Admin Console.
+- **Windows PC (`HVR.exe` portable exe):** **`.NET 10 Desktop Runtime`** (or **`.NET 10 SDK`** when building from source; published `HVR.exe` updates are checksum/Ed25519-verified via Hub release metadata).
+- **For Mode T Remote Mesh & 24/7 VPS (Part B):** **Tailscale** signed in on your Linux VPS (`tag:mgmt`), Windows VPS, and your phone/home PC under the same tailnet, with **MagicDNS** and **HTTPS Certificates** enabled. Never invite friends to the tailnet — home-hosted games use Tailscale **"Share"** of a single `tag:game` machine only.
+- **For Mode N ("Nothing Installed", Part C):** A Cloudflare account with **Zero Trust Tunnel + Access** (zero client software on work/unmanaged browsers).
 
 ---
 
-## Part A: Run Single-File `HVR.exe` on Windows PC (Zero CMD Windows)
+## Part A: Run Portable `HVR.exe` on Windows PC (Zero Installer, Zero CMD Windows)
 
-Nothing in Part A modifies Oracle Cloud or any remote VPS.
+Nothing in Part A modifies Oracle Cloud or any remote VPS. `HVR.exe` stays supported as a portable zero-install executable whose own encrypted database, vault, and Tailscale state live in a user-only local folder *(cleanable anytime via **Settings → Erase local data** — coming in Code PR A)*.
 
 ### 1. Build or Download `HVR.exe` & Double-Click to Run
 
@@ -104,11 +125,21 @@ Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then
 
 ### 2. Connect Your Real Oracle Accounts, Google Sign-In & HNMO Safely
 
-1. Open **`https://<linux-vps>.<your-tailnet>.ts.net`** from your Windows PC or phone (while Tailscale is running).
-2. Complete Step 1 (**TOTP + Passkey**) and update `HVR.exe` -> **Pairing Token & Origins...** on your Windows PC so **Dashboard URL** is `https://<linux-vps>.<your-tailnet>.ts.net` (with **Allow HTTPS Tailscale MagicDNS origins** checked).
+1. Open **`https://<linux-vps>.<your-tailnet>.ts.net`** over **Mode T** (from your phone or home PC signed into Tailscale), or open your **Mode N** Cloudflare Access URL from any browser (no client apps needed).
+2. Complete Step 1 (**TOTP + Passkey**) and (if also using `HVR.exe` on your PC) update `HVR.exe` -> **Pairing Token & Origins...** so **Dashboard URL** points to `https://<linux-vps>.<your-tailnet>.ts.net` (with **Allow HTTPS Tailscale MagicDNS origins** checked), or keep `HVR.exe` on local `:3410` alongside the 24/7 VPS.
 3. *(Optional)* In Google Cloud Console -> OAuth 2.0 Web Client, authorize:
    ```text
    https://<linux-vps>.<your-tailnet>.ts.net/api/auth/google/callback
    ```
    Copy Client ID + Client Secret into HVR **Audit & Security** via `SafeSecretInput`, then bind your Google Email to your `Administrator` user.
-4. In OCI Console for each Oracle tenancy, follow the walkthrough in **Setup & Guide -> Step 2** to create an `hvr-service` IAM user + Read-Only Policy + RSA API signing key, add each account in **Oracle Accounts** starting with **`Privilege Mode = read_only`**, sync inventory/quotas/costs, and use **Setup & Guide -> Auto-Discovery** to auto-link Tailscale IPs and connect HNMO AdminPanel & Bridge!
+4. In `dktx` **Oracle Accounts**, let `dktx` generate each OCI RSA API signing key pair internally (encrypting the private key inside `dktx`) and display **only the public key** *(**Coming in Code PR A**)*. In OCI Console for each tenancy, attach the Read-Only Policy and select **"Paste a public key"** (never click *"Generate key pair"* to download a key file to your PC). Sync inventory/quotas/costs starting in `Privilege Mode = read_only`, and use **Setup & Guide -> Auto-Discovery** to auto-link Tailscale IPs and connect HNMO AdminPanel & Bridge across all four realms (`S6.3`, `S9`, `Arena`, `Classic 0.97d`).
+5. **Mode T ACL Safety *(Coming in Code PR A)*:** Copy `dktx`'s generated ACL JSON (`tag:mgmt` owner-only, `tag:game` shared game ports only, default deny) into Tailscale Admin Console; supply an optional read-only Tailscale API token so `dktx` warns if `tag:mgmt` is exposed to non-owners.
+
+---
+
+## Part C: Enable Mode N ("Nothing Installed" via Cloudflare Tunnel + Access) *(Coming in Code PR B & C)*
+
+1. Use `dktx`'s built-in **EN/VI Mode N Setup Guide** *(Coming in Code PR B)* to create an outbound-only Cloudflare Tunnel (`http://127.0.0.1:3001`) + Cloudflare Access application (your Google/email login + 2FA) without creating files on your PC.
+2. Paste the Tunnel token, team domain, and AUD tag into `dktx`'s `SafeSecretInput` and verify green status on the **Mode N Self-Test** screen (`Cf-Access-Jwt-Assertion` + Tunnel connected) *(Coming in Code PR B)*.
+3. In Mode N, every feature works from any browser (`xterm.js` SSH; additive browser RDP gateway on the `dktx` Linux VPS **Coming in Code PR C**; paired-host HNMO AdminPanel proxy **Coming in Code PR B** with HNMO login still required). Dangerous actions require typing the machine name + a **fresh passkey/TOTP second factor within the last 5 minutes** *(Coming in Code PR B)*.
+4. Toggle Mode N **off** in **Settings** anytime to stop the tunnel listener cleanly while keeping Mode T and/or `HVR.exe` active *(Coming in Code PR B)*.

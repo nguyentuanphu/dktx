@@ -1,11 +1,26 @@
 # HNMO VPS Remote (HVR) — Multi-Account Oracle Cloud & Private Fleet Console
 
-**`HNMO VPS Remote (HVR)`** (`dktx` internal workspace) is an independent, self-hosted control plane, PWA, and Windows Tray app (**`HVR.exe`**) for managing multiple **Oracle Cloud Infrastructure (OCI)** accounts, Linux and Windows Server VPS instances, Always Free quotas, costs, direct private-mesh **SSH / RDP**, and **HNMO** game-server auto-discovery & management — **with zero public management ports and zero SSH private keys stored on the server**.
+**`HNMO VPS Remote (HVR)`** (`dktx` internal workspace) is an independent, self-hosted fleet console, PWA, and portable Windows Tray app (**`HVR.exe`**) for managing multiple **Oracle Cloud Infrastructure (OCI)** accounts, Linux and Windows Server VPS instances, Always Free quotas, costs, private-mesh **SSH / RDP**, and **HNMO** game-server auto-discovery & management across all four realms (**S6.3**, **S9**, **Arena**, **Classic 0.97d**) — **with zero public management ports**.
+
+---
+
+## Three Supported Ways to Run `dktx` (Data Placement & 24/7 Alerts)
+
+| Run Mode | Where Data & State Live | Alerting & Uptime | Best Used For |
+| :--- | :--- | :--- | :--- |
+| **1. Portable `HVR.exe` on PC (Local)** | SQLite DB, AES-256-GCM vault, DPAPI keys, and Tailscale state stored on your PC inside **`HVR.exe`'s own user-only app data folder** *(explicit exception strictly for `HVR.exe`'s own app data; **Settings → Erase local data** coming in Code PR A)*. | **Only while `HVR.exe` is running** on your PC (pauses on close/sleep; **not** 24/7). | Quick portable desktop launches, local tray/DPAPI SSH keys, and native `mstsc.exe` RDP without installing anything. |
+| **2. 24/7 Linux VPS (`Mode T` & `Mode N`)** | SQLite DB (`/var/lib/dktx`), `master.key` (`/etc/dktx/keys/master.key`), Tailscale `tag:mgmt` state, and optional Mode N Tunnel config stored on the Linux VPS. | **True 24/7** background polling, idle checks, and Web Push alerts. | Always-on monitoring, phone Tailscale (`Mode T`), and zero-install access from any browser (`Mode N` coming in Code PR B; browser RDP gateway coming in Code PR C). |
+| **3. Both at Once** | Each runtime keeps its own isolated DB/vault/state independently (`HVR.exe` can point to `:3410` or `https://*.ts.net`). | **24/7 alerts run on the Linux VPS**; PC keeps portable `HVR.exe` tray convenience. | Recommended full setup: portable `HVR.exe` on home PC + 24/7 alerts, phone access, and Mode N browser access on VPS. |
+
+### Which Mode Is Right for Me?
+- Choose **Portable `HVR.exe` only** if you manage VPSs occasionally from your Windows PC, want zero VPS setup for `dktx`, and do not need 24/7 uptime/push alerts when your PC is off.
+- Choose **24/7 Linux VPS (`Mode T` and/or `Mode N`)** if you want **24/7 alerts**, access from your **phone** over Tailscale (`Mode T`), or full browser management (including SSH & browser RDP gateway — *Coming in Code PR B/C*) from a **work/unmanaged PC with zero apps installed (`Mode N`)**.
+- Choose **Both at once** if you want 24/7 VPS alerting, phone Tailscale (`Mode T`), and Mode N browser access everywhere **plus** portable `HVR.exe` tray launch & native `mstsc.exe` RDP on your home Windows PC.
 
 > **Important Security Boundaries**
-> - **Private Mesh Only:** HVR, SSH (`22`), RDP (`3389`), and HNMO AdminPanel/Bridge are accessed only over **Tailscale** (`100.64.0.0/10`, `*.ts.net`) or **WireGuard** (`RFC1918`). Never expose management ports to `0.0.0.0/0`.
-> - **Zero Server-Side SSH/RDP Secrets:** SSH private keys remain strictly in your Windows PC's **DPAPI** vault / local `ssh-agent` (`HVR.exe`), RDP launches native `mstsc.exe` directly over Tailscale, and loopback-only HNMO AdminPanels (`127.0.0.1:8095–8097`) open via 1-click **HVR SSH Local Port-Forward Tunnels**.
-> - **Independent from HNMO:** HVR has its own repository, auth, and CI. HNMO keeps its own AdminPanel login; HVR discovers and connects to HNMO safely over Tailscale or SSH tunnel (`docs/HNMO_NEEDS.md`).
+> - **Private Mesh + Mode N Two-Lock Access:** Management ports (`22`, `3389`, `3001`, HNMO Bridge) never open to `0.0.0.0/0`. **Mode T** uses Tailscale (`tag:mgmt` owner-only; friends are **never** invited to the tailnet — home game hosts use Tailscale **"Share"** of a single `tag:game` machine; copyable ACL JSON generator + live ACL warning **coming in Code PR A**). **Mode N** *(coming in Code PR B)* exposes zero open ports via an outbound Cloudflare Tunnel behind **Cloudflare Access** (Google/email + 2FA + `Cf-Access-Jwt-Assertion`) plus `dktx`'s passkey session and a 5-minute fresh second-factor check on dangerous actions.
+> - **No Hand-Downloaded Key Files & `HVR.exe` PC Safety:** Never create/download Oracle or SSH key files by hand (in-`dktx` Oracle RSA key generation displaying **only the public key** to paste in OCI Console *"Paste a public key"* is **coming in Code PR A**). `HVR.exe` keeps its vault encrypted at rest under user-only Windows permissions *(ACL audit check & **Settings → Erase local data** coming in Code PR A)* and verifies updates via Hub-signed Ed25519 + SHA-256 checksums.
+> - **Independent from HNMO:** HVR has its own repository, auth, and CI. HNMO keeps its own AdminPanel login; HVR discovers and connects to HNMO safely over Tailscale or trusted private-link proxy (`docs/HNMO_NEEDS.md`).
 
 ---
 
@@ -13,9 +28,10 @@
 
 | Guide | What It Covers |
 | :--- | :--- |
-| **[Setup Guide (Local PC & VPS)](./docs/SETUP_GUIDE.md)** | Start here: single-file `HVR.exe` launcher (no CMD window), built-in Tailscale & HNMO Auto-Discovery, pairing, `sandbox_mock` testing, and Linux/Windows VPS setup. |
-| **[Private Network & TLS Deployment](./docs/DEPLOY_TAILSCALE.md)** | Caddy / Nginx reverse-proxy configs, `systemd` & Windows Server instructions, firewall rules, Google OAuth over `*.ts.net`, and Web Push VAPID setup. |
+| **[Setup Guide (PC `HVR.exe` & 24/7 VPS)](./docs/SETUP_GUIDE.md)** | Start here: all 3 supported run modes (`HVR.exe`, 24/7 Linux VPS, or both), data location & 24/7 alert boundaries, `HVR.exe` safety, and auto-discovery. |
+| **[Network Modes (`Mode T` & `Mode N`) & TLS](./docs/DEPLOY_TAILSCALE.md)** | Mode T Tailscale ACLs (`tag:mgmt`/`tag:game`, single-machine Share), Mode N Cloudflare Tunnel + Access (`Cf-Access-Jwt-Assertion`), Caddy/Nginx, and `HVR.exe` pairing. |
 | **[Architecture & Security Design](./docs/DESIGN.md)** | Official OCI IAM least-privilege policies, threat model, split-trust SSH/RDP architecture, Always Free limits, Google Sign-In allowlist design, and roadmap. |
+| **[dktx & HNMO Integration](./docs/hnmo-integration.md)** | Owner decisions (`17–18 Dec 2026`), Mode T/Mode N design, no-PC-files key method + `HVR.exe` app-data exception, and 4-realm contract (`S6.3`, `S9`, `Arena`, `Classic 0.97d`). |
 | **[Post-1.0.7 HNMO Needs](./docs/HNMO_NEEDS.md)** | Checklist of changes requested on the HNMO `1.0.8` side once HNMO `1.0.7` finishes release gates. |
 
 ---
