@@ -2465,17 +2465,25 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
 
   it('supports Code PR A Mode T ACL audit, in-app OCI key generation, folder security check, and erase-local-data', async () => {
     const isoDir = mkdtempSync(join(tmpdir(), 'dktx-pra-api-'));
-    const isoCtx = createApp({
-      host: '127.0.0.1',
-      port: 0,
-      dataDir: isoDir,
-      dbPath: join(isoDir, 'dktx.sqlite'),
-      masterKeyPath: join(isoDir, 'master.key'),
-      rpId: '127.0.0.1',
-      rpOrigin: 'http://127.0.0.1',
-      cookieSecure: false,
-      safetyLockDefaultSeconds: 120,
-    });
+    let eraseCallbackFired = false;
+    const isoCtx = createApp(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        dataDir: isoDir,
+        dbPath: join(isoDir, 'dktx.sqlite'),
+        masterKeyPath: join(isoDir, 'master.key'),
+        rpId: '127.0.0.1',
+        rpOrigin: 'http://127.0.0.1',
+        cookieSecure: false,
+        safetyLockDefaultSeconds: 120,
+      },
+      {
+        onLocalDataErased: () => {
+          eraseCallbackFired = true;
+        },
+      },
+    );
 
     await new Promise<void>((resolve) => {
       isoCtx.server.listen(0, '127.0.0.1', resolve);
@@ -2552,13 +2560,66 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       };
 
       const adm2 = await makeExtraAdmin(adm1Jar, adm1Wallet, 'praowner2');
+      const admRate = await makeExtraAdmin(adm1Jar, adm1Wallet, 'prarate1');
       const adm3 = await makeExtraAdmin(adm2.jar, adm2.wallet, 'praowner3');
+      const adm4 = await makeExtraAdmin(adm3.jar, adm3.wallet, 'praowner4');
+      const admErase = await makeExtraAdmin(adm3.jar, adm3.wallet, 'praerase1');
 
-      // 1. In-dktx OCI RSA key generation: private key stays encrypted inside server DB, never returned
+      // CSRF refusal on all new Code PR A mutating routes
+      for (const routePath of [
+        '/api/accounts/oci-keys/generate',
+        '/api/setup/tailscale/acl-audit',
+        '/api/security/erase-local-data',
+      ]) {
+        const csrfDenied = await apiRequest(isoUrl, routePath, {
+          method: 'POST',
+          jar: adm2.jar,
+          includeCsrf: false,
+          body: {},
+        });
+        assert.equal(csrfDenied.status, 403, `Expected CSRF 403 on ${routePath}`);
+      }
+      const aclPutCsrfDenied = await apiRequest(isoUrl, '/api/setup/tailscale/acl-config', {
+        method: 'PUT',
+        jar: adm2.jar,
+        includeCsrf: false,
+        body: {},
+      });
+      assert.equal(aclPutCsrfDenied.status, 403);
+
+      // Step-up 2FA required + rate-limited on OCI key generation
+      const noStepUpKeygen = await apiRequest(isoUrl, '/api/accounts/oci-keys/generate', {
+        method: 'POST',
+        jar: admRate.jar,
+        body: {},
+      });
+      assert.equal(noStepUpKeygen.status, 428);
+
+      // Exhaust 10 attempts cleanly on dedicated rate-limit bucket, then verify 429
+      for (let attempt = 1; attempt <= 9; attempt += 1) {
+        const probe = await apiRequest(isoUrl, '/api/accounts/oci-keys/generate', {
+          method: 'POST',
+          jar: admRate.jar,
+          body: {},
+        });
+        assert.equal(probe.status, 428);
+      }
+      const rateLimitedKeygen = await apiRequest(isoUrl, '/api/accounts/oci-keys/generate', {
+        method: 'POST',
+        jar: admRate.jar,
+        body: {},
+      });
+      assert.equal(rateLimitedKeygen.status, 429);
+
+      // 1. In-dktx OCI RSA key generation: step-up required, private key stays encrypted inside server DB, never returned
       const genRes = await apiRequest<{ key: GeneratedOciKeySummary }>(
         isoUrl,
         '/api/accounts/oci-keys/generate',
-        { method: 'POST', jar: adm2.jar, body: {} },
+        {
+          method: 'POST',
+          jar: adm2.jar,
+          body: { stepUp: { totpCode: adm2.wallet.nextCode() } },
+        },
       );
       assert.equal(genRes.status, 201, genRes.rawText);
       assert.equal(genRes.rawText.includes('PRIVATE KEY'), false);
@@ -2570,7 +2631,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
         '/api/accounts',
         {
           method: 'POST',
-          jar: adm2.jar,
+          jar: adm4.jar,
           body: {
             label: 'OCI InAppKey Tenancy',
             providerMode: 'oci',
@@ -2581,7 +2642,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
             keyFingerprint: genRes.data.key.fingerprint,
             generatedKeyId: genRes.data.key.keyId,
             stepUp: {
-              totpCode: adm2.wallet.nextCode(),
+              totpCode: adm4.wallet.nextCode(),
               typedConfirmation: 'OCI InAppKey Tenancy',
             },
           },
@@ -2599,7 +2660,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       // Replay of consumed generatedKeyId must fail cleanly
       const replayAccRes = await apiRequest(isoUrl, '/api/accounts', {
         method: 'POST',
-        jar: adm2.jar,
+        jar: adm4.jar,
         body: {
           label: 'Replay Key Tenancy',
           providerMode: 'oci',
@@ -2617,7 +2678,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       const cfgGetRes = await apiRequest<TailscaleAclConfigSummary>(
         isoUrl,
         '/api/setup/tailscale/acl-config?gamePorts=80,44405',
-        { jar: adm3.jar },
+        { jar: adm4.jar },
       );
       assert.equal(cfgGetRes.status, 200, cfgGetRes.rawText);
       assert.match(cfgGetRes.data.generatedAclJson, /"tag:mgmt"/);
@@ -2630,13 +2691,14 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
         '/api/setup/tailscale/acl-config',
         {
           method: 'PUT',
-          jar: adm3.jar,
+          jar: adm4.jar,
           body: {
             ownerIdentity: 'owner@example.com',
             tailnet: 'example.ts.net',
             apiToken: aclToken,
+            gamePorts: ['80', '443', '44405'],
             stepUp: {
-              totpCode: adm3.wallet.nextCode(),
+              totpCode: adm4.wallet.nextCode(),
               typedConfirmation: 'tailscale-acl',
             },
           },
@@ -2645,6 +2707,14 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       assert.equal(cfgPutRes.status, 200, cfgPutRes.rawText);
       assert.equal(cfgPutRes.data.hasApiToken, true);
       assert.equal(cfgPutRes.rawText.includes(aclToken), false);
+
+      // Owner identity validation runs BEFORE outbound fetch on acl-audit
+      const badOwnerAudit = await apiRequest(isoUrl, '/api/setup/tailscale/acl-audit', {
+        method: 'POST',
+        jar: adm4.jar,
+        body: { ownerIdentity: '*', apiToken: aclToken },
+      });
+      assert.equal(badOwnerAudit.status, 400);
 
       let serveSafeAcl = false;
       stubAclServer = createServer((req, res) => {
@@ -2655,7 +2725,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
           res.end(
             JSON.stringify({
               tagOwners: { 'tag:mgmt': ['autogroup:owner'] },
-              acls: [{ action: 'accept', src: ['autogroup:members'], dst: ['tag:mgmt:*'] }],
+              acls: [{ action: 'accept', src: ['autogroup:member'], dst: ['*:22'] }],
             }),
           );
           return;
@@ -2734,39 +2804,55 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
         '/api/security/erase-local-data',
         {
           method: 'POST',
-          jar: adm3.jar,
-          body: { stepUp: { totpCode: adm3.wallet.currentStepCode() } },
+          jar: admErase.jar,
+          body: { stepUp: { totpCode: admErase.wallet.currentStepCode() } },
         },
       );
       assert.equal(noConfirmErase.status, 400);
       assert.equal(noConfirmErase.data.requiresTypedConfirmation, true);
 
-      const eraseRes = await apiRequest<{ ok: boolean; wipedFiles: string[] }>(
-        isoUrl,
-        '/api/security/erase-local-data',
-        {
-          method: 'POST',
-          jar: adm3.jar,
-          body: {
-            stepUp: {
-              totpCode: adm3.wallet.nextCode(),
-              typedConfirmation: 'erase-local-data',
+      assert.equal(existsSync(isoCtx.config.dbPath), true);
+
+      const prevEnvMasterKey = process.env.DKTX_MASTER_KEY;
+      process.env.DKTX_MASTER_KEY = Buffer.alloc(32, 7).toString('base64');
+      let eraseRes: HttpResponse<{
+        ok: boolean;
+        wipedFiles: string[];
+        masterKeyFromEnv: boolean;
+        warnings: string[];
+      }>;
+      try {
+        eraseRes = await apiRequest(
+          isoUrl,
+          '/api/security/erase-local-data',
+          {
+            method: 'POST',
+            jar: admErase.jar,
+            body: {
+              stepUp: {
+                totpCode: admErase.wallet.nextCode(),
+                typedConfirmation: 'erase-local-data',
+              },
             },
           },
-        },
-      );
+        );
+      } finally {
+        if (prevEnvMasterKey === undefined) delete process.env.DKTX_MASTER_KEY;
+        else process.env.DKTX_MASTER_KEY = prevEnvMasterKey;
+      }
+
       assert.equal(eraseRes.status, 200, eraseRes.rawText);
       assert.equal(eraseRes.data.ok, true);
+      assert.equal(eraseRes.data.masterKeyFromEnv, true);
+      assert.ok(eraseRes.data.warnings.some((w) => /DKTX_MASTER_KEY/i.test(w)));
+      assert.ok(eraseRes.data.wipedFiles.includes('dktx.sqlite'));
       assert.ok(eraseRes.data.wipedFiles.includes('master.key'));
+      assert.equal(existsSync(isoCtx.config.dbPath), false);
+      assert.equal(existsSync(`${isoCtx.config.dbPath}-wal`), false);
+      assert.equal(existsSync(`${isoCtx.config.dbPath}-shm`), false);
       assert.equal(existsSync(isoCtx.config.masterKeyPath), false);
-
-      const afterEraseMe = await apiRequest<{ bootstrapRequired: boolean }>(
-        isoUrl,
-        '/api/auth/me',
-        { jar: adm3.jar },
-      );
-      assert.equal(afterEraseMe.status, 401);
-      assert.equal(afterEraseMe.data.bootstrapRequired, true);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(eraseCallbackFired, true);
     } finally {
       if (setupProxyServer) {
         await new Promise<void>((resolve) => setupProxyServer!.close(() => resolve()));

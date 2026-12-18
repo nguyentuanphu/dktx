@@ -28,9 +28,15 @@ internal static class TrayDialogs
             HelperConsentKind.Rdp => "Remote Desktop (mstsc.exe)",
             HelperConsentKind.AdminTunnel => "SSH Tunnel to Remote HNMO Admin Panel",
             HelperConsentKind.SelfUpdate => "Install Verified HVR Update & Restart",
-            HelperConsentKind.EraseLocalData => "ERASE ALL Local HVR.exe App Data (SSH Vault, Known Hosts, Settings & Pairing Token)",
+            HelperConsentKind.EraseLocalData =>
+                "ERASE ALL Local HVR Data (HVR-Remote, legacy dktx-helper, Local Server DB & master.key, SSH Keys, Pairing Token)\r\n" +
+                "/ XÓA TOÀN BỘ dữ liệu HVR cục bộ (bao gồm thư mục cũ dktx-helper, DB & master.key local, khóa SSH, Pairing Token)",
             _ => "SSH Terminal Session",
         };
+
+        var title = request.Kind == HelperConsentKind.EraseLocalData
+            ? "HNMO VPS Remote (HVR) — Erase Local Data / Xóa dữ liệu cục bộ"
+            : "HNMO VPS Remote (HVR) — Connection Consent";
 
         var message = new StringBuilder()
             .AppendLine($"Allow {actionLabel}?")
@@ -40,14 +46,16 @@ internal static class TrayDialogs
             .AppendLine($"Username: {request.Username}")
             .AppendLine($"Request Origin: {request.Origin}")
             .AppendLine()
-            .Append("Only approve connections you initiated from HNMO VPS Remote (HVR).")
+            .Append(request.Kind == HelperConsentKind.EraseLocalData
+                ? "EN: Oracle Cloud resources & remote 24/7 VPS are untouched.\r\nVI: Tài nguyên Oracle Cloud và VPS 24/7 từ xa KHÔNG bị ảnh hưởng."
+                : "Only approve connections you initiated from HNMO VPS Remote (HVR).")
             .ToString();
 
         var result = MessageBox.Show(
             message,
-            "HNMO VPS Remote (HVR) — Connection Consent",
+            title,
             MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question,
+            request.Kind == HelperConsentKind.EraseLocalData ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
             MessageBoxDefaultButton.Button2);
         return result == DialogResult.Yes;
     }
@@ -649,27 +657,47 @@ internal sealed class PairingSettingsForm : Form
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0, 6, 8, 6),
         };
-        var fixAclBtn = TrayDialogs.MakeActionButton("Enforce User-Only ACL");
+        var fixAclBtn = TrayDialogs.MakeActionButton("Fix Permissions / Sửa quyền ACL");
         void RefreshAclBadge()
         {
             var report = _config.AuditDataDirectory();
-            if (report.UserOnly)
+            if (report.UserOnly && !_config.HasStartupAclWarning)
             {
-                _folderAclStatusLabel.Text = "OK: User-only NTFS permissions verified.";
+                _folderAclStatusLabel.Text = "OK: User-only NTFS permissions & owner verified. / Đã khóa quyền chỉ cho user hiện tại.";
                 _folderAclStatusLabel.ForeColor = Color.DarkGreen;
             }
             else
             {
-                var firstIssue = report.Issues.Count > 0 ? report.Issues[0] : report.Summary;
-                _folderAclStatusLabel.Text = $"WARNING: {firstIssue}";
+                var firstIssue = _config.StartupAclWarningEn
+                    ?? (report.Issues.Count > 0 ? report.Issues[0] : report.Summary);
+                _folderAclStatusLabel.Text = $"WARNING / CẢNH BÁO: {firstIssue}";
                 _folderAclStatusLabel.ForeColor = Color.DarkRed;
             }
         }
         RefreshAclBadge();
         fixAclBtn.Click += (_, _) =>
         {
-            _config.EnforceUserOnlyDirectoryPermissions();
+            var repaired = _config.EnforceUserOnlyDirectoryPermissions();
             RefreshAclBadge();
+            if (repaired.UserOnly)
+            {
+                MessageBox.Show(
+                    this,
+                    $"User-only folder permissions & owner enforced cleanly.\r\nĐã khôi phục quyền chỉ dành cho user hiện tại trên:\r\n{repaired.DirectoryPath}",
+                    "HNMO VPS Remote (HVR) — Folder Permissions / Quyền thư mục",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                var issueText = _config.StartupAclWarningEn ?? string.Join("\r\n", repaired.Issues);
+                MessageBox.Show(
+                    this,
+                    $"Could not enforce strict user-only permissions:\r\nKhông thể sửa quyền thư mục:\r\n{issueText}",
+                    "HNMO VPS Remote (HVR) — Permission Error / Lỗi quyền thư mục",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
         };
         aclRow.Controls.Add(_folderAclStatusLabel, 0, 0);
         aclRow.Controls.Add(fixAclBtn, 1, 0);
@@ -685,7 +713,7 @@ internal sealed class PairingSettingsForm : Form
         bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        var eraseLocalBtn = TrayDialogs.MakeActionButton("Erase Local Data...");
+        var eraseLocalBtn = TrayDialogs.MakeActionButton("Erase Local Data... / Xóa dữ liệu...");
         eraseLocalBtn.ForeColor = Color.DarkRed;
         eraseLocalBtn.Margin = new Padding(0);
         eraseLocalBtn.Visible = onEraseLocalData is not null;
@@ -694,12 +722,12 @@ internal sealed class PairingSettingsForm : Form
             if (onEraseLocalData is null) return;
             var confirm = MessageBox.Show(
                 this,
-                "Erase ALL local HVR.exe data in:\r\n" +
-                $"{_config.DataDirectory}\r\n\r\n" +
-                "This deletes stored SSH keys, known hosts, pairing token, HVR settings, and stops any local Control Plane child process.\r\n" +
-                "Your Oracle Cloud resources and any remote 24/7 VPS are NOT touched.\r\n\r\n" +
-                "Continue?",
-                "HNMO VPS Remote (HVR) — Erase Local Data",
+                "EN: Erase ALL local HVR data (HVR-Remote, legacy dktx-helper, local Control Plane DB & master.key, SSH keys, known hosts, pairing token)?\r\n" +
+                "VI: XÓA TOÀN BỘ dữ liệu HVR cục bộ (gồm thư mục cũ dktx-helper, DB & master.key local, khóa SSH, known hosts, pairing token)?\r\n\r\n" +
+                $"Folders / Thư mục:\r\n• {_config.DataDirectory}\r\n• {_config.ManagedServerDataDirectory}\r\n• {_config.LegacyDataDirectory}\r\n\r\n" +
+                "EN: Your Oracle Cloud resources & remote 24/7 VPS are NOT touched.\r\n" +
+                "VI: Tài nguyên Oracle Cloud và VPS 24/7 từ xa KHÔNG bị ảnh hưởng.",
+                "HNMO VPS Remote (HVR) — Erase Local Data / Xóa dữ liệu cục bộ",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
@@ -709,7 +737,9 @@ internal sealed class PairingSettingsForm : Form
             MessageBox.Show(
                 this,
                 res.Message,
-                res.Ok ? "Local Data Erased" : "Erase Failed",
+                res.Ok
+                    ? "Local Data Erased / Đã xóa dữ liệu cục bộ"
+                    : "Erase Failed / Xóa dữ liệu thất bại",
                 MessageBoxButtons.OK,
                 res.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Error);
             if (res.Ok)

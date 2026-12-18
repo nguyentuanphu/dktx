@@ -70,12 +70,17 @@ function findWebDistDir(): string | null {
   return null;
 }
 
+export interface CreateAppOptions {
+  onLocalDataErased?: () => void;
+}
+
 /**
  * Creates and wires the Express HTTP server, security middleware, REST API routes,
  * SQLite repositories, AlertEngine, SyncWorker, SafetyLockManager, and SSH WebSocket tunnel.
  */
 export function createApp(
   configOverrides: Partial<ServerConfig> = {},
+  appOptions: CreateAppOptions = {},
 ): DktxAppContext {
   const config = loadConfig(configOverrides);
   const db = openDatabase(config.dbPath);
@@ -185,7 +190,12 @@ export function createApp(
   app.use('/api', createUsersDevicesRouter(services));
   app.use('/api', createAccountRouter(services));
   app.use('/api/instances', createInstanceRouter(services));
-  app.use('/api', createSafetyAuditRouter(services));
+  app.use(
+    '/api',
+    createSafetyAuditRouter(services, {
+      onLocalDataErased: appOptions.onLocalDataErased,
+    }),
+  );
   app.use('/api', createAlertPushRouter(services));
   app.use('/api/hnmo', createHnmoRouter(services));
   app.use('/api/setup', createSetupRouter(services));

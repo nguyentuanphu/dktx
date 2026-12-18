@@ -43,7 +43,11 @@ public sealed class HelperConfigStore
     private StoredSettings _settings = new();
     private Dictionary<string, string> _knownHosts = new(StringComparer.OrdinalIgnoreCase);
 
-    public HelperConfigStore(string dataDirectory, ISecretProtector protector)
+    public HelperConfigStore(
+        string dataDirectory,
+        ISecretProtector protector,
+        string? legacyDataDirectory = null,
+        string? serverDataDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory))
         {
@@ -51,8 +55,27 @@ public sealed class HelperConfigStore
         }
 
         DataDirectory = Path.GetFullPath(dataDirectory);
-        MigrateLegacyDataDirectoryIfNeeded(DataDirectory);
-        UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(DataDirectory);
+        LegacyDataDirectory = legacyDataDirectory is not null
+            ? (string.IsNullOrWhiteSpace(legacyDataDirectory) ? string.Empty : Path.GetFullPath(legacyDataDirectory))
+            : GetDefaultLegacyDataDirectory();
+        ManagedServerDataDirectory = !string.IsNullOrWhiteSpace(serverDataDirectory)
+            ? Path.GetFullPath(serverDataDirectory)
+            : Path.Combine(DataDirectory, "server-data");
+
+        MigrateLegacyDataDirectoryIfNeeded(DataDirectory, LegacyDataDirectory);
+
+        var aclOk = UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+            DataDirectory,
+            out var aclReport,
+            out var errEn,
+            out var errVi);
+        StartupFolderSecurityReport = aclReport;
+        if (!aclOk)
+        {
+            StartupAclWarningEn = errEn;
+            StartupAclWarningVi = errVi;
+        }
+
         _settingsPath = Path.Combine(DataDirectory, "settings.json");
         _knownHostsPath = Path.Combine(DataDirectory, "known-hosts.json");
         VaultFilePath = Path.Combine(DataDirectory, "keys.vault.json");
@@ -64,7 +87,19 @@ public sealed class HelperConfigStore
 
     public string DataDirectory { get; }
 
+    public string LegacyDataDirectory { get; }
+
+    public string ManagedServerDataDirectory { get; }
+
     public string VaultFilePath { get; }
+
+    public FolderSecurityReport? StartupFolderSecurityReport { get; private set; }
+
+    public string? StartupAclWarningEn { get; private set; }
+
+    public string? StartupAclWarningVi { get; private set; }
+
+    public bool HasStartupAclWarning => !string.IsNullOrEmpty(StartupAclWarningEn);
 
     public static string GetDefaultDataDirectory()
     {
@@ -72,16 +107,15 @@ public sealed class HelperConfigStore
         return Path.Combine(localAppData, "HVR-Remote");
     }
 
-    private static void MigrateLegacyDataDirectoryIfNeeded(string targetDir)
+    public static string GetDefaultLegacyDataDirectory()
     {
-        if (Directory.Exists(targetDir))
-        {
-            return;
-        }
-
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var legacyDir = Path.Combine(localAppData, "dktx-helper");
-        if (!Directory.Exists(legacyDir))
+        return Path.Combine(localAppData, "dktx-helper");
+    }
+
+    private static void MigrateLegacyDataDirectoryIfNeeded(string targetDir, string legacyDir)
+    {
+        if (Directory.Exists(targetDir) || string.IsNullOrWhiteSpace(legacyDir) || !Directory.Exists(legacyDir))
         {
             return;
         }
@@ -320,8 +354,25 @@ public sealed class HelperConfigStore
 
     public FolderSecurityReport EnforceUserOnlyDirectoryPermissions()
     {
-        UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(DataDirectory);
-        return UserOnlyDirectorySecurity.AuditDirectory(DataDirectory);
+        var ok = UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+            DataDirectory,
+            out var report,
+            out var errEn,
+            out var errVi);
+        if (!string.IsNullOrWhiteSpace(ManagedServerDataDirectory) &&
+            !string.Equals(ManagedServerDataDirectory, DataDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+                ManagedServerDataDirectory,
+                out _,
+                out _,
+                out _);
+        }
+
+        StartupFolderSecurityReport = report;
+        StartupAclWarningEn = ok ? null : errEn;
+        StartupAclWarningVi = ok ? null : errVi;
+        return report;
     }
 
     public int EraseAllLocalData()
@@ -331,7 +382,30 @@ public sealed class HelperConfigStore
             _knownHosts.Clear();
             _settings = new StoredSettings();
             SetStartWithWindowsEnabled(false);
-            return UserOnlyDirectorySecurity.EraseLocalDataDirectory(DataDirectory);
+
+            var removed = 0;
+            // Wipe separate managed Control Plane server data folder first if distinct from DataDirectory.
+            if (!string.IsNullOrWhiteSpace(ManagedServerDataDirectory))
+            {
+                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(ManagedServerDataDirectory);
+            }
+
+            removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(DataDirectory);
+
+            if (!string.IsNullOrWhiteSpace(LegacyDataDirectory) && Directory.Exists(LegacyDataDirectory))
+            {
+                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(LegacyDataDirectory);
+                try
+                {
+                    Directory.Delete(LegacyDataDirectory, recursive: false);
+                }
+                catch
+                {
+                    // Ignore if OS holds directory handle.
+                }
+            }
+
+            return removed;
         }
     }
 
@@ -378,7 +452,14 @@ public sealed class HelperConfigStore
             {
                 ProtectedPairingTokenBase64 = Convert.ToBase64String(encrypted),
             };
-            SaveSettingsLocked();
+            try
+            {
+                SaveSettingsLocked();
+            }
+            catch
+            {
+                // Startup tolerance: if data directory permissions block writes initially, keep in-memory token cleanly.
+            }
             return token;
         }
         finally

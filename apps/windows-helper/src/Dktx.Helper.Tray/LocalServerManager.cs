@@ -123,9 +123,17 @@ public sealed class LocalServerManager : IDisposable
     /// Ensures the local Control Plane server is running for <paramref name="localPort"/>,
     /// building if needed and launching <c>node apps/server/dist/src/index.js</c> with no visible window.
     /// </summary>
+    public Task<(bool Ok, string Message)> EnsureRunningAsync(
+        int localPort,
+        string? preferredWorkspacePath,
+        Action<string>? onProgress = null,
+        CancellationToken ct = default) =>
+        EnsureRunningAsync(localPort, preferredWorkspacePath, serverDataDirectory: null, onProgress, ct);
+
     public async Task<(bool Ok, string Message)> EnsureRunningAsync(
         int localPort,
         string? preferredWorkspacePath,
+        string? serverDataDirectory,
         Action<string>? onProgress = null,
         CancellationToken ct = default)
     {
@@ -191,6 +199,15 @@ public sealed class LocalServerManager : IDisposable
             }
 
             onProgress?.Invoke($"Starting HVR backend on port {localPort}...");
+            var effectiveServerDataDir = !string.IsNullOrWhiteSpace(serverDataDirectory)
+                ? Path.GetFullPath(serverDataDirectory)
+                : Path.Combine(HelperConfigStore.GetDefaultDataDirectory(), "server-data");
+            Dktx.Helper.Core.UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+                effectiveServerDataDir,
+                out _,
+                out _,
+                out _);
+
             var psi = new ProcessStartInfo
             {
                 FileName = FindNodeExecutable()!,
@@ -203,6 +220,10 @@ public sealed class LocalServerManager : IDisposable
             psi.ArgumentList.Add(serverEntry);
             psi.Environment["HOST"] = "127.0.0.1";
             psi.Environment["PORT"] = localPort.ToString();
+            psi.Environment["DKTX_DATA_DIR"] = effectiveServerDataDir;
+            psi.Environment["DKTX_DB_PATH"] = Path.Combine(effectiveServerDataDir, "dktx.sqlite");
+            psi.Environment["DKTX_MASTER_KEY_PATH"] = Path.Combine(effectiveServerDataDir, "master.key");
+            psi.Environment["DKTX_SETUP_TOKEN_PATH"] = Path.Combine(effectiveServerDataDir, "bootstrap.token");
             psi.Environment["DKTX_RP_ID"] = "localhost";
             psi.Environment["DKTX_RP_ORIGIN"] = $"http://localhost:{localPort}";
             psi.Environment["DKTX_COOKIE_SECURE"] = "false";
@@ -408,7 +429,7 @@ public sealed class LocalServerManager : IDisposable
             if (!proc.HasExited)
             {
                 proc.Kill(entireProcessTree: true);
-                proc.WaitForExit(2000);
+                proc.WaitForExit(4000);
             }
         }
         catch

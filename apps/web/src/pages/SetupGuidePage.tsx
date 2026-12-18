@@ -79,6 +79,7 @@ type PendingWizardDialog =
       tailnet: string | null;
       apiToken?: string;
       clearApiToken?: boolean;
+      gamePorts: string[];
       title: string;
       description: string;
       confirmLabel: string;
@@ -253,15 +254,17 @@ export function SetupGuidePage({
     }
   };
 
+  const parseAclGamePorts = () =>
+    aclGamePortsText
+      .split(/[,\s]+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+
   const handleRefreshAclPreview = async () => {
     if (!isAdmin) return;
     setRefreshingAclPreview(true);
     try {
-      const ports = aclGamePortsText
-        .split(/[,\s]+/)
-        .map((p) => p.trim())
-        .filter(Boolean);
-      const refreshed = await api.getTailscaleAclConfig(ports);
+      const refreshed = await api.getTailscaleAclConfig(parseAclGamePorts());
       setAclConfig(refreshed);
     } catch (err) {
       setBanner({
@@ -282,10 +285,11 @@ export function SetupGuidePage({
       tailnet: aclTailnet.trim() || null,
       apiToken: clearApiToken ? undefined : aclApiToken.trim() || undefined,
       clearApiToken,
+      gamePorts: parseAclGamePorts(),
       title: clearApiToken ? 'Remove Stored Tailscale ACL Audit Token' : 'Save Mode T Tailscale ACL Settings',
       description: clearApiToken
         ? 'Confirm 2FA to delete the encrypted read-only Tailscale API token from the control plane.'
-        : 'Confirm 2FA to save owner identity, tailnet name, and write-only encrypted read-only Tailscale API token.',
+        : 'Confirm 2FA to save owner identity, tailnet name, allowed game ports, and write-only encrypted read-only Tailscale API token.',
       confirmLabel: clearApiToken ? 'Remove Token' : 'Save ACL Settings',
       requiredTargetName: 'tailscale-acl',
     });
@@ -299,6 +303,7 @@ export function SetupGuidePage({
         tailnet: aclTailnet.trim() || undefined,
         apiToken: aclApiToken.trim() || undefined,
         ownerIdentity: aclOwnerIdentity.trim() || undefined,
+        gamePorts: parseAclGamePorts(),
       });
       setAclAuditResult(result);
       setSetupStatus((prev) =>
@@ -490,6 +495,7 @@ export function SetupGuidePage({
           tailnet: pendingDialog.tailnet,
           apiToken: pendingDialog.apiToken,
           clearApiToken: pendingDialog.clearApiToken,
+          gamePorts: pendingDialog.gamePorts,
           stepUp: proof,
         });
         setAclConfig(saved);

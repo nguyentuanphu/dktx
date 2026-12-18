@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Dktx.Helper.Core.Tests" />
+    <InternalsVisibleTo Include="Dktx.Helper.Tray.Tests" />
   </ItemGroup>
 
   <ItemGroup>

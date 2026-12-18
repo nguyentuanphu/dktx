@@ -65,6 +65,15 @@ type PendingStepUpAction =
       confirmLabel: string;
       requiredTargetName: string;
       fallbackTargetLabel: string;
+    }
+  | {
+      kind: 'generate_key';
+      target: 'add' | 'edit';
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName?: string | null;
+      fallbackTargetLabel: string;
     };
 
 function makeEmptyCreateForm(): AccountFormState {
@@ -356,45 +365,22 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
     }
   };
 
-  const handleGenerateOciKey = async (target: 'add' | 'edit') => {
+  const handleGenerateOciKey = (target: 'add' | 'edit') => {
     if (!isAdmin) return;
-    setGeneratingKeyFor(target);
-    setBanner(null);
-    try {
-      const key = await api.generateOciKey();
-      if (target === 'add') {
-        setAddGeneratedKey(key);
-        setShowManualAddKey(false);
-        setAddTestResult(null);
-        setAddForm((f) => ({
-          ...f,
-          generatedKeyId: key.keyId,
-          keyFingerprint: key.fingerprint,
-          privateKeyPem: '',
-        }));
-      } else {
-        setEditGeneratedKey(key);
-        setShowManualEditKey(false);
-        setEditTestResult(null);
-        setEditForm((f) => ({
-          ...f,
-          generatedKeyId: key.keyId,
-          keyFingerprint: key.fingerprint,
-          privateKeyPem: '',
-        }));
-      }
-      setBanner({
-        kind: 'success',
-        text: 'Generated RSA-2048 OCI key pair inside dktx (private key encrypted at rest; never downloaded). Copy the Public Key PEM and paste it into OCI Console -> Paste a public key.',
-      });
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        text: err instanceof ApiError ? err.message : 'Failed to generate OCI key pair.',
-      });
-    } finally {
-      setGeneratingKeyFor(null);
-    }
+    setStepUpError(null);
+    setPendingAction({
+      kind: 'generate_key',
+      target,
+      title:
+        target === 'add'
+          ? 'Generate RSA-2048 OCI Key Pair Inside dktx'
+          : 'Generate Replacement OCI Key Pair Inside dktx',
+      description:
+        'Verify 2FA to generate a server-side RSA-2048 OCI signing key pair encrypted at rest. Only the Public Key (PEM) and fingerprint will be shown for OCI Console ("Paste a public key").',
+      confirmLabel: 'Verify 2FA & Generate Key',
+      requiredTargetName: null,
+      fallbackTargetLabel: 'generate-oci-key',
+    });
   };
 
   const handleTestNewAccount = async () => {
@@ -609,6 +595,38 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
           kind: 'success',
           text: `Updated Oracle account "${updated.label}".`,
         });
+      } else if (pendingAction.kind === 'generate_key') {
+        setGeneratingKeyFor(pendingAction.target);
+        try {
+          const key = await api.generateOciKey(proof);
+          if (pendingAction.target === 'add') {
+            setAddGeneratedKey(key);
+            setShowManualAddKey(false);
+            setAddTestResult(null);
+            setAddForm((f) => ({
+              ...f,
+              generatedKeyId: key.keyId,
+              keyFingerprint: key.fingerprint,
+              privateKeyPem: '',
+            }));
+          } else {
+            setEditGeneratedKey(key);
+            setShowManualEditKey(false);
+            setEditTestResult(null);
+            setEditForm((f) => ({
+              ...f,
+              generatedKeyId: key.keyId,
+              keyFingerprint: key.fingerprint,
+              privateKeyPem: '',
+            }));
+          }
+          setBanner({
+            kind: 'success',
+            text: 'Generated RSA-2048 OCI key pair inside dktx (private key encrypted at rest; never downloaded). Copy the Public Key PEM and paste it into OCI Console -> Paste a public key.',
+          });
+        } finally {
+          setGeneratingKeyFor(null);
+        }
       } else {
         await api.deleteAccount(pendingAction.accountId, proof);
         if (editingAccount?.id === pendingAction.accountId) {

@@ -562,14 +562,16 @@ export function AuditSecurityPage({
       } else if (pendingDialog.kind === 'erase_local_data') {
         const res = await api.eraseLocalData(proof);
         setPendingDialog(null);
+        const envNote =
+          res.warnings && res.warnings.length > 0 ? ` Warning: ${res.warnings.join(' ')}` : '';
         setBanner({
-          kind: 'success',
-          text: `Erased local control-plane database & keys (${res.wipedFiles.length} local file(s) wiped). Reloading…`,
+          kind: res.masterKeyFromEnv ? 'warning' : 'success',
+          text: `Erased local control-plane database & keys (${res.wipedFiles.length} local file(s) wiped).${envNote} Reloading…`,
         });
         window.setTimeout(() => {
           onUserUpdated?.();
           window.location.reload();
-        }, 900);
+        }, res.masterKeyFromEnv ? 2200 : 900);
         return;
       }
 

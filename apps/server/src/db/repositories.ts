@@ -1161,9 +1161,21 @@ export class OracleAccountsRepository {
     params.push(new Date().toISOString());
     params.push(id);
 
-    this.db
-      .prepare(`UPDATE oracle_accounts SET ${sets.join(', ')} WHERE id = ?`)
-      .run(...params);
+    withTransaction(this.db, () => {
+      if (input.privateKeyPem !== undefined && input.privateKeyPem.trim().length > 0) {
+        // Explicitly scrub previous encrypted key before writing replacement ciphertext.
+        this.db
+          .prepare('UPDATE oracle_accounts SET private_key_pem_enc = NULL, has_private_key = 0 WHERE id = ?')
+          .run(id);
+        this.db
+          .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NOT NULL AND fingerprint = ?')
+          .run(existing.keyFingerprint);
+      }
+
+      this.db
+        .prepare(`UPDATE oracle_accounts SET ${sets.join(', ')} WHERE id = ?`)
+        .run(...params);
+    });
 
     return this.getAccountById(id);
   }
@@ -1184,36 +1196,76 @@ export class OracleAccountsRepository {
   }
 
   deleteAccount(id: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM oracle_accounts WHERE id = ?')
-      .run(id);
-    return Number(res.changes) > 0;
+    return withTransaction(this.db, () => {
+      const existing = this.db
+        .prepare('SELECT key_fingerprint FROM oracle_accounts WHERE id = ?')
+        .get(id) as { key_fingerprint: string } | undefined;
+      if (!existing) return false;
+
+      // Scrub sensitive encrypted fields cleanly before deleting the account row.
+      this.db
+        .prepare(
+          `UPDATE oracle_accounts
+           SET private_key_pem_enc = NULL,
+               has_private_key = 0,
+               tenancy_ocid_enc = '',
+               user_ocid_enc = ''
+           WHERE id = ?`,
+        )
+        .run(id);
+      this.db
+        .prepare('DELETE FROM generated_oci_keys WHERE fingerprint = ?')
+        .run(existing.key_fingerprint);
+      const res = this.db
+        .prepare('DELETE FROM oracle_accounts WHERE id = ?')
+        .run(id);
+      return Number(res.changes) > 0;
+    });
   }
 
   /**
-   * Stores an encrypted server-generated OCI API signing key pair and returns strictly the
-   * non-secret public metadata (`keyId`, `fingerprint`, `publicKeyPem`, `createdAt`).
+   * Sweeps expired unconsumed generated keys and clears any lingering ciphertext on consumed rows.
+   */
+  purgeExpiredGeneratedKeys(nowIso: string = new Date().toISOString()): number {
+    return withTransaction(this.db, () => {
+      this.db
+        .prepare('UPDATE generated_oci_keys SET private_key_pem_enc = NULL WHERE consumed_at IS NOT NULL AND private_key_pem_enc IS NOT NULL')
+        .run();
+      const res = this.db
+        .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NULL AND expires_at <= ?')
+        .run(nowIso);
+      return Number(res.changes);
+    });
+  }
+
+  /**
+   * Stores an encrypted server-generated OCI API signing key pair with explicit expiry and returns
+   * strictly the non-secret public metadata (`keyId`, `fingerprint`, `publicKeyPem`, `createdAt`).
    */
   storeGeneratedKey(input: {
     fingerprint: string;
     publicKeyPem: string;
     privateKeyPem: string;
     createdByUserId?: string | null;
+    ttlMs?: number;
   }): GeneratedOciKeySummary {
     const keyId = randomUUID();
-    const now = new Date().toISOString();
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const ttlMs =
+      typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) && input.ttlMs > 0
+        ? input.ttlMs
+        : 60 * 60 * 1000;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const enc = this.vault.encrypt(input.privateKeyPem);
 
     withTransaction(this.db, () => {
-      this.db
-        .prepare('DELETE FROM generated_oci_keys WHERE consumed_at IS NULL AND created_at < ?')
-        .run(cutoff);
+      this.purgeExpiredGeneratedKeys(now);
       this.db
         .prepare(
           `INSERT INTO generated_oci_keys (
-            id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?)`,
+            id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           keyId,
@@ -1222,6 +1274,7 @@ export class OracleAccountsRepository {
           enc,
           input.createdByUserId ?? null,
           now,
+          expiresAt,
         );
     });
 
@@ -1234,18 +1287,23 @@ export class OracleAccountsRepository {
   }
 
   /**
-   * Retrieves a pending server-generated key pair internally (for pre-save OCI connection testing).
+   * Retrieves a non-expired pending server-generated key pair internally (for pre-save OCI testing).
    */
   getPendingGeneratedKey(
     keyId: string,
   ): { keyId: string; fingerprint: string; privateKeyPem: string } | null {
+    const now = new Date().toISOString();
+    this.purgeExpiredGeneratedKeys(now);
     const row = this.db
       .prepare(
         `SELECT id, fingerprint, private_key_pem_enc
          FROM generated_oci_keys
-         WHERE id = ? AND consumed_at IS NULL`,
+         WHERE id = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?
+           AND private_key_pem_enc IS NOT NULL`,
       )
-      .get(keyId) as Row | undefined;
+      .get(keyId, now) as Row | undefined;
     if (!row) return null;
     return {
       keyId: String(row.id),
@@ -1255,8 +1313,8 @@ export class OracleAccountsRepository {
   }
 
   /**
-   * Atomically marks a generated key handle as consumed and returns its decrypted private PEM + fingerprint
-   * so the private key binds directly to an `oracle_accounts` row without ever leaving the server.
+   * Atomically marks a generated key handle as consumed, nulls `private_key_pem_enc`, and returns
+   * its decrypted private PEM + fingerprint so the key binds strictly to one `oracle_accounts` row.
    */
   consumeGeneratedKey(keyId: string): {
     keyId: string;
@@ -1264,18 +1322,20 @@ export class OracleAccountsRepository {
     privateKeyPem: string;
   } {
     return withTransaction(this.db, () => {
+      const now = new Date().toISOString();
       const pending = this.getPendingGeneratedKey(keyId);
       if (!pending) {
-        throw new Error('Generated OCI key handle was not found or has already been consumed.');
+        throw new Error('Generated OCI key handle was not found, expired, or has already been consumed.');
       }
-      const now = new Date().toISOString();
       const res = this.db
         .prepare(
-          'UPDATE generated_oci_keys SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL',
+          `UPDATE generated_oci_keys
+           SET consumed_at = ?, private_key_pem_enc = NULL
+           WHERE id = ? AND consumed_at IS NULL AND expires_at > ?`,
         )
-        .run(now, keyId);
+        .run(now, keyId, now);
       if (Number(res.changes) !== 1) {
-        throw new Error('Generated OCI key handle has already been consumed.');
+        throw new Error('Generated OCI key handle has already been consumed or expired.');
       }
       return pending;
     });
@@ -2545,6 +2605,11 @@ export class DktxRepositories {
         this.db.prepare(`DELETE FROM ${table}`).run();
       }
     });
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Ignore checkpoint errors on in-memory test DBs.
+    }
   }
 }
 

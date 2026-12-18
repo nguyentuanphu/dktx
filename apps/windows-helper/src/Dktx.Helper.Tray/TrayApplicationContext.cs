@@ -78,6 +78,14 @@ public sealed class TrayApplicationContext : ApplicationContext
         };
         _notifyIcon.DoubleClick += (_, _) => _ = OpenDashboardAsync(routeSuffix: null, interactiveErrors: true);
 
+        if (_config.HasStartupAclWarning)
+        {
+            ShowTrayBalloon(
+                "HVR Folder Security Warning / Cảnh báo quyền thư mục",
+                $"{_config.StartupAclWarningEn}\r\n{_config.StartupAclWarningVi}",
+                ToolTipIcon.Warning);
+        }
+
         _ = InitializeLocalBackendAsync(openBrowserOnReady);
         _ = RunBackgroundUpdateCheckLoopAsync();
     }
@@ -167,6 +175,26 @@ public sealed class TrayApplicationContext : ApplicationContext
         var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
         var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
         var checkUpdatesItem = new ToolStripMenuItem("Check for HVR Updates...", null, (_, _) => _ = CheckAndPromptUpdateAsync());
+        var fixAclMenuItem = new ToolStripMenuItem("Fix Folder Permissions / Sửa quyền thư mục...", null, (_, _) =>
+        {
+            var report = _config.EnforceUserOnlyDirectoryPermissions();
+            if (report.UserOnly)
+            {
+                MessageBox.Show(
+                    $"User-only NTFS ACL & owner enforced cleanly on:\r\n{report.DirectoryPath}\r\n\r\nĐã khôi phục quyền chỉ dành cho user hiện tại.",
+                    "HNMO VPS Remote (HVR) — Folder Permissions / Quyền thư mục",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                MessageBox.Show(
+                    $"Folder permission repair failed / Sửa quyền thư mục chưa thành công:\r\n{_config.StartupAclWarningEn}\r\n{_config.StartupAclWarningVi}",
+                    "HNMO VPS Remote (HVR) — Folder Security Warning",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        });
 
         _startupMenuItem = new ToolStripMenuItem("Start With Windows")
         {
@@ -190,6 +218,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             new ToolStripSeparator(),
             manageKeysItem,
             pairingItem,
+            fixAclMenuItem,
             checkUpdatesItem,
             _startupMenuItem,
             new ToolStripSeparator(),
@@ -213,6 +242,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         var (ok, msg) = await _localServer.EnsureRunningAsync(
             port,
             _config.GetWorkspacePath(),
+            _config.ManagedServerDataDirectory,
             progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
 
         SetTrayTooltip(DefaultTrayTooltip());
@@ -259,6 +289,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             var (ok, msg) = await _localServer.EnsureRunningAsync(
                 localPort,
                 _config.GetWorkspacePath(),
+                _config.ManagedServerDataDirectory,
                 progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
             SetTrayTooltip(DefaultTrayTooltip());
 
@@ -401,13 +432,13 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
             ShowTrayBalloon(
                 "HNMO VPS Remote (HVR)",
-                $"Erased {removed} local app-data file(s) from {_config.DataDirectory}.",
+                $"Erased {removed} local file(s) (HVR, legacy dktx-helper & local server DB/master.key). / Đã xóa {removed} file dữ liệu cục bộ.",
                 ToolTipIcon.Info);
-            return (true, $"Erased {removed} local app-data file(s) cleanly from {_config.DataDirectory}.");
+            return (true, $"EN: Erased {removed} local file(s) across {_config.DataDirectory}, {_config.ManagedServerDataDirectory}, and {_config.LegacyDataDirectory}.\r\nVI: Đã xóa {removed} file dữ liệu cục bộ (gồm thư mục cũ dktx-helper và DB/master.key cục bộ).");
         }
         catch (Exception ex)
         {
-            return (false, $"Failed to erase local HVR data: {ex.Message}");
+            return (false, $"Failed to erase local HVR data / Không thể xóa dữ liệu cục bộ: {ex.Message}");
         }
     }
 

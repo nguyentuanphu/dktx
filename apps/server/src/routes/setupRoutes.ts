@@ -25,6 +25,7 @@ import {
 import {
   buildRecommendedTailscaleAcl,
   fetchAndAuditTailscaleAcl,
+  normalizeGamePortAllowlist,
   normalizeTailscaleOwnerIdentity,
 } from '../services/tailscaleAcl.js';
 import {
@@ -370,12 +371,32 @@ export function createSetupRouter(
     }),
   );
 
+  const getSavedGamePorts = (): string[] => {
+    const raw = services.repos.kvConfig.get('tailscale_acl_game_ports_json');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return normalizeGamePortAllowlist(
+            parsed.filter((p): p is string => typeof p === 'string'),
+          );
+        }
+      } catch {
+        // Fallback to default port allow-list.
+      }
+    }
+    return normalizeGamePortAllowlist();
+  };
+
   const buildAclConfigSummary = (gamePorts?: string[]): TailscaleAclConfigSummary => {
     const ownerIdentity =
       services.repos.kvConfig.get('tailscale_acl_owner_identity') || null;
     const tailnet = services.repos.kvConfig.get('tailscale_acl_tailnet') || null;
     const hasApiToken = Boolean(
       services.repos.kvConfig.get('tailscale_acl_api_token_enc'),
+    );
+    const effectivePorts = normalizeGamePortAllowlist(
+      gamePorts && gamePorts.length > 0 ? gamePorts : getSavedGamePorts(),
     );
     let lastAudit: TailscaleAclAuditResult | null = null;
     const rawAudit = services.repos.kvConfig.get('tailscale_acl_last_audit_json');
@@ -390,7 +411,10 @@ export function createSetupRouter(
       ownerIdentity,
       tailnet,
       hasApiToken,
-      generatedAclJson: buildRecommendedTailscaleAcl({ ownerIdentity, gamePorts }),
+      generatedAclJson: buildRecommendedTailscaleAcl({
+        ownerIdentity,
+        gamePorts: effectivePorts,
+      }),
       lastAudit,
     };
   };
@@ -422,6 +446,7 @@ export function createSetupRouter(
         tailnet?: unknown;
         apiToken?: unknown;
         clearApiToken?: unknown;
+        gamePorts?: unknown;
       };
 
       let normalizedOwner: string | null = null;
@@ -464,6 +489,16 @@ export function createSetupRouter(
         services.repos.kvConfig.set('tailscale_acl_tailnet', tailnet);
       } else {
         services.repos.kvConfig.delete('tailscale_acl_tailnet');
+      }
+
+      if (Array.isArray(body.gamePorts)) {
+        const cleanPorts = normalizeGamePortAllowlist(
+          body.gamePorts.filter((p): p is string => typeof p === 'string'),
+        );
+        services.repos.kvConfig.set(
+          'tailscale_acl_game_ports_json',
+          JSON.stringify(cleanPorts),
+        );
       }
 
       if (body.clearApiToken === true) {
@@ -533,16 +568,35 @@ export function createSetupRouter(
         detectedTailnet ||
         '-';
 
-      const ownerIdentity =
-        (typeof body.ownerIdentity === 'string' && body.ownerIdentity.trim()) ||
-        services.repos.kvConfig.get('tailscale_acl_owner_identity') ||
-        null;
+      const rawOwner =
+        typeof body.ownerIdentity === 'string' && body.ownerIdentity.trim()
+          ? body.ownerIdentity
+          : services.repos.kvConfig.get('tailscale_acl_owner_identity') || null;
+
+      let ownerIdentity: string | null = null;
+      try {
+        ownerIdentity = normalizeTailscaleOwnerIdentity(rawOwner);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid Tailscale owner identity.',
+        });
+        return;
+      }
+
+      const gamePorts = Array.isArray((body as { gamePorts?: unknown }).gamePorts)
+        ? normalizeGamePortAllowlist(
+            ((body as { gamePorts?: unknown[] }).gamePorts ?? []).filter(
+              (p): p is string => typeof p === 'string',
+            ),
+          )
+        : getSavedGamePorts();
 
       try {
         const result = await fetchAndAuditTailscaleAcl({
           tailnet,
           apiToken: rawToken,
           ownerIdentity,
+          gamePorts,
           apiBaseUrl: options.tailscaleApiBaseUrl,
           fetchImpl: options.tailscaleFetch,
         });

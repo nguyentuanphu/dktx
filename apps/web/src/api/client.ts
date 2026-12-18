@@ -698,10 +698,10 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return unwrapList<OracleAccountSummary>(data, 'accounts');
     },
 
-    async generateOciKey(): Promise<GeneratedOciKeySummary> {
+    async generateOciKey(stepUp: StepUpProof): Promise<GeneratedOciKeySummary> {
       const { data } = await request<unknown>('/api/accounts/oci-keys/generate', {
         method: 'POST',
-        body: {},
+        body: { stepUp },
       });
       const rec = asRecord(data);
       return (rec?.key as GeneratedOciKeySummary) ?? (data as GeneratedOciKeySummary);
@@ -822,6 +822,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
       tailnet?: string | null;
       apiToken?: string;
       clearApiToken?: boolean;
+      gamePorts?: string[];
       stepUp: StepUpProof;
     }): Promise<TailscaleAclConfigSummary> {
       const { data } = await request<TailscaleAclConfigSummary>('/api/setup/tailscale/acl-config', {
@@ -835,6 +836,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
       tailnet?: string;
       apiToken?: string;
       ownerIdentity?: string;
+      gamePorts?: string[];
     }): Promise<TailscaleAclAuditResult> {
       const { data } = await request<TailscaleAclAuditResult>('/api/setup/tailscale/acl-audit', {
         method: 'POST',
@@ -1182,8 +1184,22 @@ export function createApiClient(options: ApiClientOptions = {}) {
 
     async eraseLocalData(
       stepUp: StepUpProof,
-    ): Promise<{ ok: boolean; erasedAt: string; wipedFiles: string[] }> {
-      const { data } = await request<{ ok: boolean; erasedAt: string; wipedFiles: string[] }>(
+    ): Promise<{
+      ok: boolean;
+      erasedAt: string;
+      wipedFiles: string[];
+      masterKeyFromEnv?: boolean;
+      processRestartPending?: boolean;
+      warnings?: string[];
+    }> {
+      const { data } = await request<{
+        ok: boolean;
+        erasedAt: string;
+        wipedFiles: string[];
+        masterKeyFromEnv?: boolean;
+        processRestartPending?: boolean;
+        warnings?: string[];
+      }>(
         '/api/security/erase-local-data',
         {
           method: 'POST',

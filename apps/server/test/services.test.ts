@@ -994,10 +994,10 @@ test('SyncWorker syncAllEnabledAccounts isolates per-account failures and polls 
   }
 });
 
-test('Mode T Tailscale ACL generator, HuJSON parser, and owner-only auditor catch tag:mgmt exposure', () => {
+test('Mode T Tailscale ACL generator, HuJSON parser, and owner-only auditor catch wildcards, CIDRs, aliases, ranges, SSH & Funnel', () => {
   assert.equal(normalizeTailscaleOwnerIdentity(' Owner@Example.COM '), 'owner@example.com');
   assert.throws(() => normalizeTailscaleOwnerIdentity('*'));
-  assert.throws(() => normalizeTailscaleOwnerIdentity('autogroup:members'));
+  assert.throws(() => normalizeTailscaleOwnerIdentity('autogroup:member'));
   assert.throws(() => normalizeTailscaleOwnerIdentity('tag:mgmt'));
 
   const generated = buildRecommendedTailscaleAcl({
@@ -1008,43 +1008,66 @@ test('Mode T Tailscale ACL generator, HuJSON parser, and owner-only auditor catc
   const cleanAudit = auditTailscaleAclPolicy(parsedGenerated, {
     ownerIdentities: ['owner@example.com'],
     tailnet: 'example.ts.net',
+    gamePorts: ['80', '443', '44405'],
   });
   assert.equal(cleanAudit.safe, true);
   assert.equal(cleanAudit.findings.length, 0);
 
-  // HuJSON comments, trailing commas, and non-owner exposure across acls / grants / ssh / tagOwners
+  // HuJSON comments, trailing commas, and non-owner exposure across wildcards, CIDRs, hosts aliases,
+  // tag:game ranges/extra ports, SSH on tag:game/tag:mgmt, and Funnel in nodeAttrs
   const exposedHuJson = `{
     // Preserves URL string literal despite //
+    "hosts": {
+      "ctrl-alias": "100.64.0.10",
+    },
     "tagOwners": {
       "tag:mgmt": ["autogroup:owner", "friend@example.com"],
       "tag:game": ["autogroup:owner"],
     },
     "acls": [
-      { "action": "accept", "src": ["autogroup:members"], "dst": ["tag:mgmt:*"] },
-      { "action": "accept", "src": ["autogroup:shared"], "dst": ["tag:game:22"] },
+      { "action": "accept", "src": ["autogroup:member"], "dst": ["*:22"] },
+      { "action": "accept", "src": ["autogroup:member"], "dst": ["100.64.0.0/10:*"] },
+      { "action": "accept", "src": ["autogroup:member"], "dst": ["ctrl-alias:443"] },
+      { "action": "accept", "src": ["autogroup:shared"], "dst": ["tag:game:1-65535"] },
+      { "action": "accept", "src": ["group:friends"], "dst": ["tag:game:8080"] },
+      { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:game:22"] },
     ],
     "grants": [
-      { "src": ["*"], "dst": ["tag:mgmt:3410"] },
+      { "src": ["friend@example.com"], "dst": ["100.64.0.50:3410"] },
+      { "src": ["autogroup:shared"], "dst": ["tag:game"], "ip": ["tcp:1-1024", "8095"] },
     ],
     "ssh": [
       { "action": "accept", "src": ["autogroup:shared"], "dst": ["tag:mgmt"] },
+      { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:game"] },
+    ],
+    "nodeAttrs": [
+      { "target": ["tag:game"], "attr": ["funnel"] },
+      { "target": ["*"], "attr": ["funnel"] },
     ],
   }`;
 
   const warned = auditTailscaleAclPolicy(exposedHuJson, {
     ownerIdentities: ['owner@example.com'],
     tailnet: 'example.ts.net',
+    gamePorts: ['80', '443', '44405'],
   });
   assert.equal(warned.safe, false);
-  const criticalMessages = warned.findings
+  const criticalTexts = warned.findings
     .filter((f) => f.severity === 'critical')
-    .map((f) => f.message)
+    .map((f) => `${f.ruleSummary} => ${f.message}`)
     .join('\n');
-  assert.match(criticalMessages, /friend@example\.com/);
-  assert.match(criticalMessages, /autogroup:members/);
-  assert.match(criticalMessages, /management port\(s\)/i);
-  assert.match(criticalMessages, /Grant exposes tag:mgmt/i);
-  assert.match(criticalMessages, /Tailscale SSH rule exposes tag:mgmt/i);
+  assert.match(criticalTexts, /friend@example\.com/);
+  assert.match(criticalTexts, /\*:22/);
+  assert.match(criticalTexts, /100\.64\.0\.0\/10:\*/);
+  assert.match(criticalTexts, /ctrl-alias:443/);
+  assert.match(criticalTexts, /100\.64\.0\.50:3410/);
+  assert.match(criticalTexts, /1-65535/);
+  assert.match(criticalTexts, /8080/);
+  assert.match(criticalTexts, /8095/);
+  assert.match(criticalTexts, /ssh:.*tag:mgmt/i);
+  assert.match(criticalTexts, /ssh:.*tag:game/i);
+  assert.match(criticalTexts, /Funnel.*tag:game/i);
+  assert.match(criticalTexts, /Funnel.*\*/i);
 });
 
 test('fetchAndAuditTailscaleAcl queries tailnet ACL API with Bearer token and redacts token on errors', async () => {

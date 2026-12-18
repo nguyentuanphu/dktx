@@ -13,7 +13,7 @@ import {
 } from '@dktx/shared';
 import { evaluateFreeTierUsage } from '../oci/freeTier.js';
 import { createOciProvider } from '../oci/provider.js';
-import { generateOciApiKeyPair } from '../oci/signer.js';
+import { generateOciApiKeyPairAsync } from '../oci/signer.js';
 import { withTransaction } from '../db/database.js';
 import {
   asyncRoute,
@@ -255,9 +255,30 @@ export function createAccountRouter(services: AppServices): Router {
     '/accounts/oci-keys/generate',
     requireAuth(services),
     requireRole(services, 'oci:account_write'),
-    asyncRoute((req, res) => {
+    asyncRoute(async (req, res) => {
       const auth = (req as RequestWithAuth).auth!;
-      const generated = generateOciApiKeyPair();
+
+      const keygenRate = services.stepUpLimiter.check(
+        `oci_keygen:${auth.user.id}:${auth.sourceIp}`,
+        10,
+        5 * 60_000,
+      );
+      if (!keygenRate.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(keygenRate.retryAfterMs / 1000)));
+        res.status(429).json({
+          error: 'Too many OCI key generation requests. Please wait before generating another key pair.',
+        });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'oci_api_key',
+        targetId: 'generate-oci-key',
+      });
+      if (!stepUpOk) return;
+
+      const generated = await generateOciApiKeyPairAsync();
       const summary = services.repos.oracleAccounts.storeGeneratedKey({
         fingerprint: generated.fingerprint,
         publicKeyPem: generated.publicKeyPem,

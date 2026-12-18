@@ -7,6 +7,7 @@ import {
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   statSync,
@@ -88,66 +89,107 @@ function redactValue(val: unknown, seen: WeakSet<object>): unknown {
   return out;
 }
 
+let cachedWindowsSid: string | null | undefined;
+
+function assertNotSymlink(targetPath: string): void {
+  try {
+    const st = lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to follow symbolic link or junction at "${targetPath}".`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+}
+
+export function getCurrentWindowsUserSid(): string | null {
+  if (process.platform !== 'win32') return null;
+  if (cachedWindowsSid !== undefined) return cachedWindowsSid;
+  try {
+    const out = execFileSync('whoami', ['/user', '/fo', 'csv', '/nh'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+    });
+    const match = out.match(/(S-1-\d+(?:-\d+)+)/i);
+    cachedWindowsSid = match ? match[1]! : null;
+  } catch {
+    cachedWindowsSid = null;
+  }
+  return cachedWindowsSid;
+}
+
+function getWindowsOwnerGrantPrincipal(): string {
+  const sid = getCurrentWindowsUserSid();
+  if (sid) {
+    return `*${sid}`;
+  }
+  const username = userInfo().username?.trim();
+  const account =
+    process.env.USERDOMAIN && username
+      ? `${process.env.USERDOMAIN}\\${username}`
+      : username;
+  if (!account) {
+    throw new Error('Unable to determine current Windows user SID or account for ACL lockdown.');
+  }
+  return account;
+}
+
 /**
- * Restricts secret file access to the current owner (POSIX `0o600` or best-effort
- * NTFS ACL inheritance removal on Windows Server).
+ * Restricts secret file access to the current owner (`0o600` on POSIX,
+ * removed inheritance + current user SID ONLY on Windows). Never follows symlinks.
  */
 export function restrictSecretFilePermissions(filePath: string): void {
+  assertNotSymlink(filePath);
   if (process.platform !== 'win32') {
     chmodSync(filePath, 0o600);
     return;
   }
 
+  const principal = getWindowsOwnerGrantPrincipal();
   try {
-    const username = userInfo().username?.trim();
-    const account =
-      process.env.USERDOMAIN && username
-        ? `${process.env.USERDOMAIN}\\${username}`
-        : username;
-    const grants = ['*S-1-5-18:(F)', '*S-1-5-32-544:(F)'];
-    if (account) {
-      grants.push(`${account}:(F)`);
-    }
     execFileSync(
       'icacls',
-      [filePath, '/inheritance:r', '/grant:r', ...grants],
-      { stdio: 'ignore', windowsHide: true, timeout: 5_000 },
+      [filePath, '/inheritance:r', '/grant:r', `${principal}:(F)`],
+      { stdio: 'pipe', windowsHide: true, timeout: 5_000 },
     );
-  } catch {
-    // Best-effort under restricted sandboxes; documented manual ACL steps still apply.
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[dktx][security] Failed to apply strict NTFS file ACL on ${filePath}: ${msg}`);
+    throw err;
   }
 }
 
 /**
  * Restricts secret directory access to the current owner (`0o700` on POSIX,
- * removed inheritance + owner/SYSTEM/Administrators ACEs on Windows).
+ * removed inheritance + current user SID ONLY on Windows). Never follows symlinks.
  */
 export function restrictDirectoryPermissions(dirPath: string): void {
+  assertNotSymlink(dirPath);
   if (!existsSync(dirPath)) {
     mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   }
+  assertNotSymlink(dirPath);
+
   if (process.platform !== 'win32') {
     chmodSync(dirPath, 0o700);
     return;
   }
 
+  const principal = getWindowsOwnerGrantPrincipal();
   try {
-    const username = userInfo().username?.trim();
-    const account =
-      process.env.USERDOMAIN && username
-        ? `${process.env.USERDOMAIN}\\${username}`
-        : username;
-    const grants = ['*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'];
-    if (account) {
-      grants.push(`${account}:(OI)(CI)F`);
-    }
     execFileSync(
       'icacls',
-      [dirPath, '/inheritance:r', '/grant:r', ...grants],
-      { stdio: 'ignore', windowsHide: true, timeout: 5_000 },
+      [dirPath, '/inheritance:r', '/grant:r', `${principal}:(OI)(CI)F`],
+      { stdio: 'pipe', windowsHide: true, timeout: 5_000 },
     );
-  } catch {
-    // Best-effort under restricted sandboxes.
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[dktx][security] Failed to apply strict NTFS folder ACL on ${dirPath}: ${msg}`);
+    throw err;
   }
 }
 
@@ -163,16 +205,20 @@ const WINDOWS_BROAD_PRINCIPALS = new Set([
   'nt authority\\interactive',
   'all application packages',
   'application package authority\\all application packages',
+  'administrators',
+  'builtin\\administrators',
+  '*s-1-5-32-544',
 ]);
 
 /**
- * Pure parser/auditor for Windows `icacls` output confirming no broad groups or extra non-owner
- * accounts hold permissions on the target directory.
+ * Pure parser/auditor for Windows `icacls` output confirming no broad groups, Administrators,
+ * or non-owner accounts hold permissions on the target directory (matches Windows Helper ACL policy).
  */
 export function auditWindowsAclOutput(
   icaclsStdout: string,
   currentUsername?: string | null,
   expectedDirPath?: string | null,
+  currentUserSid?: string | null,
 ): { userOnly: boolean; summary: string; issues: string[] } {
   const issues: string[] = [];
   const principals: string[] = [];
@@ -234,19 +280,16 @@ export function auditWindowsAclOutput(
       continue;
     }
 
-    const isSystem =
-      lowerPrincipal === 'nt authority\\system' ||
-      lowerPrincipal === 'system' ||
-      lowerPrincipal === '*s-1-5-18';
-    const isAdminGroup =
-      lowerPrincipal === 'builtin\\administrators' ||
-      lowerPrincipal === 'administrators' ||
-      lowerPrincipal === '*s-1-5-32-544';
+    const cleanSid = currentUserSid?.trim().toLowerCase() || '';
+    const isCurrentUserSid =
+      Boolean(cleanSid) &&
+      (lowerPrincipal === cleanSid || lowerPrincipal === `*${cleanSid}`);
     const isCurrentUser =
-      Boolean(cleanUser) && (lowerPrincipal === cleanUser || shortName === cleanUser);
+      isCurrentUserSid ||
+      (Boolean(cleanUser) && (lowerPrincipal === cleanUser || shortName === cleanUser));
 
-    if (!isCurrentUser && !isSystem && !isAdminGroup) {
-      issues.push(`Other account "${principal}" holds ACL grant ${rights}`);
+    if (!isCurrentUser) {
+      issues.push(`Non-owner account "${principal}" holds ACL grant ${rights}`);
     }
   }
 
@@ -293,7 +336,10 @@ export function auditLocalFolderPermissions(
   dirPath: string,
 ): LocalStorageFolderCheck {
   const resolved = path.resolve(dirPath);
-  if (!existsSync(resolved)) {
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(resolved);
+  } catch {
     return {
       label,
       path: resolved,
@@ -304,10 +350,20 @@ export function auditLocalFolderPermissions(
     };
   }
 
+  if (lst.isSymbolicLink()) {
+    return {
+      label,
+      path: resolved,
+      exists: true,
+      userOnly: false,
+      summary: 'Symbolic link / reparse point detected',
+      issues: ['Storage directory must not be a symbolic link or junction.'],
+    };
+  }
+
   if (process.platform !== 'win32') {
-    const st = statSync(resolved);
-    const currentUid = typeof process.getuid === 'function' ? process.getuid() : st.uid;
-    const audited = auditPosixMode(st.mode, st.uid, currentUid);
+    const currentUid = typeof process.getuid === 'function' ? process.getuid() : lst.uid;
+    const audited = auditPosixMode(lst.mode, lst.uid, currentUid);
     return {
       label,
       path: resolved,
@@ -330,7 +386,12 @@ export function auditLocalFolderPermissions(
     } catch {
       // Fallback to USERNAME env.
     }
-    const audited = auditWindowsAclOutput(stdout, username, resolved);
+    const audited = auditWindowsAclOutput(
+      stdout,
+      username,
+      resolved,
+      getCurrentWindowsUserSid(),
+    );
     return {
       label,
       path: resolved,
@@ -383,13 +444,23 @@ export function auditLocalStorageSecurity(paths: {
 }
 
 /**
- * Securely overwrites and deletes an optional file on disk when erasing local state.
+ * Securely overwrites and deletes an optional regular file on disk when erasing local state.
+ * Symlinks/reparse points are unlinked directly without zero-filling or touching their target.
  */
 export function wipeLocalFileIfPresent(filePath: string): boolean {
-  if (!existsSync(filePath)) return false;
+  let st: ReturnType<typeof lstatSync>;
   try {
-    const st = statSync(filePath);
-    if (st.size > 0 && st.size <= 1_048_576) {
+    st = lstatSync(filePath);
+  } catch {
+    return false;
+  }
+
+  try {
+    if (st.isSymbolicLink()) {
+      unlinkSync(filePath);
+      return true;
+    }
+    if (st.isFile() && st.size > 0 && st.size <= 8 * 1024 * 1024) {
       writeFileSync(filePath, Buffer.alloc(st.size, 0));
     }
     unlinkSync(filePath);
@@ -397,6 +468,24 @@ export function wipeLocalFileIfPresent(filePath: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Deletes the primary SQLite database and companion `-wal`, `-shm`, and `-journal` files
+ * cleanly after the DB connection has been closed.
+ */
+export function deleteSqliteDatabaseFiles(dbPath: string): string[] {
+  if (!dbPath || dbPath === ':memory:' || dbPath.startsWith('file:')) {
+    return [];
+  }
+  const wiped: string[] = [];
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const candidate = `${dbPath}${suffix}`;
+    if (wipeLocalFileIfPresent(candidate)) {
+      wiped.push(path.basename(candidate));
+    }
+  }
+  return wiped;
 }
 
 export interface LoadOrCreateVaultOptions {
@@ -433,12 +522,14 @@ export class CryptoVault {
     }
 
     const { masterKeyPath } = options;
+    assertNotSymlink(masterKeyPath);
     if (existsSync(masterKeyPath)) {
       const fileContent = readFileSync(masterKeyPath, 'utf8');
       return new CryptoVault(parseMasterKey(fileContent));
     }
 
     const keyDir = dirname(masterKeyPath);
+    assertNotSymlink(keyDir);
     mkdirSync(keyDir, { recursive: true });
     if (path.resolve(keyDir) !== path.resolve(tmpdir())) {
       restrictDirectoryPermissions(keyDir);
@@ -534,5 +625,12 @@ export class CryptoVault {
    */
   static redactObject<T>(val: T): T {
     return redactValue(val, new WeakSet<object>()) as T;
+  }
+
+  /**
+   * Zeros the in-memory AES master key buffer when wiping local control-plane state.
+   */
+  destroy(): void {
+    this.masterKey.fill(0);
   }
 }

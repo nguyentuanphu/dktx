@@ -9,6 +9,7 @@ import {
 } from '@dktx/shared';
 import {
   auditLocalStorageSecurity,
+  deleteSqliteDatabaseFiles,
   wipeLocalFileIfPresent,
 } from '../security/cryptoVault.js';
 import {
@@ -50,10 +51,17 @@ function resolveSafetyLockTargetName(
   return kind;
 }
 
+export interface SafetyRouterOptions {
+  onLocalDataErased?: () => void;
+}
+
 /**
  * Safety Locks (`/api/safety-locks`) and Tamper-Evident Audit Log (`/api/audit`) routes.
  */
-export function createSafetyAuditRouter(services: AppServices): Router {
+export function createSafetyAuditRouter(
+  services: AppServices,
+  options: SafetyRouterOptions = {},
+): Router {
   const router = Router();
 
   router.get(
@@ -363,8 +371,17 @@ export function createSafetyAuditRouter(services: AppServices): Router {
       services.syncWorker.stop();
       services.safetyLocks.dispose();
       services.repos.eraseAllLocalData();
+      services.vault.destroy();
 
-      const wipedFiles: string[] = [];
+      try {
+        services.repos.db.close();
+      } catch {
+        // Ignore if already closed.
+      }
+
+      const wipedFiles: string[] = [
+        ...deleteSqliteDatabaseFiles(services.config.dbPath),
+      ];
       for (const candidate of [
         services.config.setupTokenPath,
         path.join(services.config.dataDir, 'bootstrap.log'),
@@ -375,6 +392,14 @@ export function createSafetyAuditRouter(services: AppServices): Router {
         }
       }
 
+      const masterKeyFromEnv = Boolean(process.env.DKTX_MASTER_KEY?.trim());
+      const warnings: string[] = [];
+      if (masterKeyFromEnv) {
+        warnings.push(
+          'DKTX_MASTER_KEY environment variable is set externally; unset or rotate it in your service environment.',
+        );
+      }
+
       res.clearCookie(SESSION_COOKIE_NAME, {
         httpOnly: true,
         sameSite: 'strict',
@@ -382,10 +407,19 @@ export function createSafetyAuditRouter(services: AppServices): Router {
         path: '/',
       });
 
+      if (options.onLocalDataErased) {
+        res.once('finish', () => {
+          options.onLocalDataErased?.();
+        });
+      }
+
       res.json({
         ok: true,
         erasedAt: new Date().toISOString(),
         wipedFiles,
+        masterKeyFromEnv,
+        processRestartPending: Boolean(options.onLocalDataErased),
+        warnings,
       });
     }),
   );

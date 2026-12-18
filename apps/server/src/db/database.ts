@@ -24,6 +24,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA secure_delete = ON;
   `);
 
   initSchema(db);
@@ -320,13 +321,51 @@ export function initSchema(db: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       fingerprint TEXT NOT NULL,
       public_key_pem TEXT NOT NULL,
-      private_key_pem_enc TEXT NOT NULL,
+      private_key_pem_enc TEXT,
       created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
       consumed_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_created ON generated_oci_keys(created_at DESC);
   `);
+
+  const genKeyCols = db
+    .prepare('PRAGMA table_info(generated_oci_keys)')
+    .all() as Array<{ name: string; notnull: number }>;
+  const encCol = genKeyCols.find((c) => c.name === 'private_key_pem_enc');
+  const hasExpires = genKeyCols.some((c) => c.name === 'expires_at');
+  if ((encCol && encCol.notnull === 1) || !hasExpires) {
+    db.exec(`
+      CREATE TABLE generated_oci_keys_migrated (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        public_key_pem TEXT NOT NULL,
+        private_key_pem_enc TEXT,
+        created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      INSERT INTO generated_oci_keys_migrated (
+        id, fingerprint, public_key_pem, private_key_pem_enc, created_by_user_id, created_at, expires_at, consumed_at
+      )
+      SELECT
+        id,
+        fingerprint,
+        public_key_pem,
+        CASE WHEN consumed_at IS NOT NULL THEN NULL ELSE private_key_pem_enc END,
+        created_by_user_id,
+        created_at,
+        COALESCE(datetime(created_at, '+1 hour'), created_at),
+        consumed_at
+      FROM generated_oci_keys;
+      DROP TABLE generated_oci_keys;
+      ALTER TABLE generated_oci_keys_migrated RENAME TO generated_oci_keys;
+      CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_created ON generated_oci_keys(created_at DESC);
+    `);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_generated_oci_keys_expires ON generated_oci_keys(expires_at);');
 
   const userCols = new Set(
     (

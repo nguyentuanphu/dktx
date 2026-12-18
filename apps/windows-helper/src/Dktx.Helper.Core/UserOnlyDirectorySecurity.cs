@@ -50,7 +50,9 @@ public static class UserOnlyDirectorySecurity
         IReadOnlyList<AclGrantEntry> grants,
         string? currentUserAccount,
         string? currentUserSid = null,
-        bool exists = true)
+        bool exists = true,
+        string? ownerAccount = null,
+        string? ownerSid = null)
     {
         var issues = new List<string>();
         var sawCurrentUserAllow = false;
@@ -58,6 +60,25 @@ public static class UserOnlyDirectorySecurity
         var shortAccount = cleanAccount.Contains('\\')
             ? cleanAccount.Split('\\').Last()
             : cleanAccount;
+
+        if (!string.IsNullOrWhiteSpace(ownerSid) || !string.IsNullOrWhiteSpace(ownerAccount))
+        {
+            var ownerMatchesSid = !string.IsNullOrWhiteSpace(currentUserSid) &&
+                                  !string.IsNullOrWhiteSpace(ownerSid) &&
+                                  string.Equals(ownerSid.Trim(), currentUserSid.Trim(), StringComparison.OrdinalIgnoreCase);
+            var cleanOwner = ownerAccount?.Trim() ?? string.Empty;
+            var shortOwner = cleanOwner.Contains('\\') ? cleanOwner.Split('\\').Last() : cleanOwner;
+            var ownerMatchesName = !string.IsNullOrWhiteSpace(cleanAccount) &&
+                                   !string.IsNullOrWhiteSpace(cleanOwner) &&
+                                   (string.Equals(cleanOwner, cleanAccount, StringComparison.OrdinalIgnoreCase) ||
+                                    (!string.IsNullOrWhiteSpace(shortAccount) &&
+                                     string.Equals(shortOwner, shortAccount, StringComparison.OrdinalIgnoreCase)));
+            if (!ownerMatchesSid && !ownerMatchesName)
+            {
+                var displayOwner = !string.IsNullOrWhiteSpace(cleanOwner) ? cleanOwner : ownerSid!;
+                issues.Add($"Directory owner '{displayOwner}' is not the current user ('{cleanAccount}'). / Chủ sở hữu thư mục không phải user hiện tại.");
+            }
+        }
 
         foreach (var grant in grants)
         {
@@ -117,9 +138,75 @@ public static class UserOnlyDirectorySecurity
             Issues: issues);
     }
 
+    private static bool IsReparsePointOrSymlink(FileSystemInfo info) =>
+        (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null;
+
+    private static void EnsurePathContainedUnderRoot(string rootFullPath, string targetFullPath)
+    {
+        var normalizedRoot = rootFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var normalizedTarget = Path.GetFullPath(targetFullPath);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(normalizedTarget, normalizedRoot, comparison))
+        {
+            return;
+        }
+        if (!normalizedTarget.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, comparison))
+        {
+            throw new UnauthorizedAccessException($"Refusing path outside local data folder: '{normalizedTarget}'.");
+        }
+    }
+
     /// <summary>
-    /// Ensures <paramref name="directoryPath"/> exists with user-only permissions
-    /// (inheritance stripped + strictly current Windows user on Windows; POSIX 0700 elsewhere).
+    /// Non-throwing wrapper around <see cref="EnsureUserOnlyDirectory"/> + <see cref="AuditDirectory"/>
+    /// so Helper startup never crashes if folder ACLs/WRITE_DAC cannot be modified immediately.
+    /// </summary>
+    public static bool TryEnsureUserOnlyDirectory(
+        string directoryPath,
+        out FolderSecurityReport report,
+        out string? errorEn,
+        out string? errorVi)
+    {
+        try
+        {
+            EnsureUserOnlyDirectory(directoryPath);
+            report = AuditDirectory(directoryPath);
+            if (!report.UserOnly)
+            {
+                var detail = report.Issues.Count > 0 ? string.Join(" | ", report.Issues) : report.Summary;
+                errorEn = $"Folder '{report.DirectoryPath}' is not strictly user-only: {detail}. Use 'Fix Permissions'.";
+                errorVi = $"Thư mục '{report.DirectoryPath}' chưa khóa quyền chỉ cho user hiện tại: {detail}. Hãy bấm 'Sửa quyền ACL'.";
+                return false;
+            }
+            errorEn = null;
+            errorVi = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                report = AuditDirectory(directoryPath);
+            }
+            catch
+            {
+                report = new FolderSecurityReport(
+                    Ok: false,
+                    DirectoryPath: Path.GetFullPath(directoryPath),
+                    Exists: Directory.Exists(directoryPath),
+                    UserOnly: false,
+                    Summary: ex.Message,
+                    Issues: [ex.Message]);
+            }
+            errorEn = $"Failed to enforce user-only permissions on '{report.DirectoryPath}': {ex.Message}. Click 'Fix Permissions'.";
+            errorVi = $"Không thể áp quyền chỉ dành cho user hiện tại trên '{report.DirectoryPath}': {ex.Message}. Hãy bấm 'Sửa quyền ACL'.";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Ensures <paramref name="directoryPath"/> exists with user-only permissions and owner
+    /// (inheritance stripped + current Windows user owner &amp; SID on Windows; POSIX 0700 elsewhere).
+    /// Never follows symbolic links or NTFS junctions.
     /// </summary>
     public static void EnsureUserOnlyDirectory(string directoryPath)
     {
@@ -129,45 +216,70 @@ public static class UserOnlyDirectorySecurity
         }
 
         var fullPath = Path.GetFullPath(directoryPath);
-        Directory.CreateDirectory(fullPath);
+        if (Directory.Exists(fullPath))
+        {
+            var existingDir = new DirectoryInfo(fullPath);
+            if (IsReparsePointOrSymlink(existingDir))
+            {
+                throw new IOException($"Refusing to modify ACL on symbolic link or junction '{fullPath}'.");
+            }
+        }
+        else if (File.Exists(fullPath))
+        {
+            throw new IOException($"Expected a directory at '{fullPath}', found a file.");
+        }
+        else
+        {
+            Directory.CreateDirectory(fullPath);
+        }
 
         if (OperatingSystem.IsWindows())
         {
             ApplyWindowsUserOnlyAcl(fullPath);
-            foreach (var file in Directory.EnumerateFiles(fullPath))
+            var opts = new EnumerationOptions { IgnoreInaccessible = false, RecurseSubdirectories = false, AttributesToSkip = 0 };
+            foreach (var file in new DirectoryInfo(fullPath).EnumerateFiles("*", opts))
             {
-                ApplyWindowsUserOnlyFileAcl(file);
+                EnsurePathContainedUnderRoot(fullPath, file.FullName);
+                if (!IsReparsePointOrSymlink(file))
+                {
+                    ApplyWindowsUserOnlyFileAcl(file.FullName);
+                }
             }
             return;
         }
 
-        try
-        {
-            File.SetUnixFileMode(
-                fullPath,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-        catch
-        {
-            // Best-effort under restricted runtimes.
-        }
+        File.SetUnixFileMode(
+            fullPath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     /// <summary>
-    /// Audits an app-data folder for user-only permissions cleanly across Windows NTFS and POSIX.
+    /// Audits an app-data folder for user-only permissions and ownership cleanly across Windows NTFS and POSIX.
     /// </summary>
     public static FolderSecurityReport AuditDirectory(string directoryPath)
     {
         var fullPath = Path.GetFullPath(directoryPath);
-        if (!Directory.Exists(fullPath))
+        var dirInfo = new DirectoryInfo(fullPath);
+        if (!dirInfo.Exists)
         {
             return new FolderSecurityReport(
                 Ok: false,
                 DirectoryPath: fullPath,
                 Exists: false,
                 UserOnly: false,
-                Summary: "App data folder does not exist yet",
-                Issues: ["Folder has not been created yet."]);
+                Summary: "App data folder does not exist yet / Thư mục dữ liệu chưa tồn tại",
+                Issues: ["Folder has not been created yet. / Thư mục chưa được tạo."]);
+        }
+
+        if (IsReparsePointOrSymlink(dirInfo))
+        {
+            return new FolderSecurityReport(
+                Ok: false,
+                DirectoryPath: fullPath,
+                Exists: true,
+                UserOnly: false,
+                Summary: "Symbolic link or junction detected",
+                Issues: ["Data folder must not be a symbolic link or junction. / Thư mục dữ liệu không được là symlink hoặc junction."]);
         }
 
         if (OperatingSystem.IsWindows())
@@ -175,28 +287,41 @@ public static class UserOnlyDirectorySecurity
             return AuditWindowsDirectory(fullPath);
         }
 
-        var mode = File.GetUnixFileMode(fullPath);
-        var disallowed =
-            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
-        var issues = new List<string>();
-        if ((mode & disallowed) != 0)
+        try
         {
-            issues.Add($"POSIX mode '{mode}' allows group or world access (expected user-only 0700).");
-        }
+            var mode = File.GetUnixFileMode(fullPath);
+            var disallowed =
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+            var issues = new List<string>();
+            if ((mode & disallowed) != 0)
+            {
+                issues.Add($"POSIX mode '{mode}' allows group or world access (expected user-only 0700).");
+            }
 
-        return new FolderSecurityReport(
-            Ok: issues.Count == 0,
-            DirectoryPath: fullPath,
-            Exists: true,
-            UserOnly: issues.Count == 0,
-            Summary: $"POSIX mode {mode}",
-            Issues: issues);
+            return new FolderSecurityReport(
+                Ok: issues.Count == 0,
+                DirectoryPath: fullPath,
+                Exists: true,
+                UserOnly: issues.Count == 0,
+                Summary: $"POSIX mode {mode}",
+                Issues: issues);
+        }
+        catch (Exception ex)
+        {
+            return new FolderSecurityReport(
+                Ok: false,
+                DirectoryPath: fullPath,
+                Exists: true,
+                UserOnly: false,
+                Summary: "Permission check failed",
+                Issues: [ex.Message]);
+        }
     }
 
     /// <summary>
-    /// Overwrites sensitive files with zeros and deletes persisted files inside <paramref name="directoryPath"/>.
-    /// Returns the number of removed files.
+    /// Overwrites regular files with zeros and deletes persisted files inside <paramref name="directoryPath"/>.
+    /// Symbolic links and junctions are unlinked directly without descending into or zero-filling targets.
     /// </summary>
     public static int EraseLocalDataDirectory(string directoryPath)
     {
@@ -206,17 +331,44 @@ public static class UserOnlyDirectorySecurity
         }
 
         var fullPath = Path.GetFullPath(directoryPath);
-        if (!Directory.Exists(fullPath))
+        var rootInfo = new DirectoryInfo(fullPath);
+        if (!rootInfo.Exists)
         {
             return 0;
         }
 
-        var deleted = 0;
-        foreach (var file in Directory.EnumerateFiles(fullPath, "*", SearchOption.TopDirectoryOnly))
+        if (IsReparsePointOrSymlink(rootInfo))
         {
+            Directory.Delete(fullPath, recursive: false);
+            return 0;
+        }
+
+        return EraseDirectoryContentsSafe(fullPath, fullPath);
+    }
+
+    private static int EraseDirectoryContentsSafe(string rootFullPath, string currentDirPath)
+    {
+        var deleted = 0;
+        var opts = new EnumerationOptions
+        {
+            IgnoreInaccessible = false,
+            RecurseSubdirectories = false,
+            AttributesToSkip = 0,
+        };
+        var currentDir = new DirectoryInfo(currentDirPath);
+
+        foreach (var file in currentDir.EnumerateFiles("*", opts))
+        {
+            EnsurePathContainedUnderRoot(rootFullPath, file.FullName);
             try
             {
-                WipeAndDeleteFile(file);
+                if (IsReparsePointOrSymlink(file))
+                {
+                    File.Delete(file.FullName);
+                    continue;
+                }
+
+                WipeAndDeleteFile(file.FullName);
                 deleted++;
             }
             catch
@@ -225,23 +377,20 @@ public static class UserOnlyDirectorySecurity
             }
         }
 
-        foreach (var subDir in Directory.EnumerateDirectories(fullPath, "*", SearchOption.TopDirectoryOnly))
+        foreach (var subDir in currentDir.EnumerateDirectories("*", opts))
         {
+            EnsurePathContainedUnderRoot(rootFullPath, subDir.FullName);
             try
             {
-                foreach (var nestedFile in Directory.EnumerateFiles(subDir, "*", SearchOption.AllDirectories))
+                if (IsReparsePointOrSymlink(subDir))
                 {
-                    try
-                    {
-                        WipeAndDeleteFile(nestedFile);
-                        deleted++;
-                    }
-                    catch
-                    {
-                        // Ignore locked temp artifacts.
-                    }
+                    // Remove only the junction/symlink itself — never follow into target directories.
+                    Directory.Delete(subDir.FullName, recursive: false);
+                    continue;
                 }
-                Directory.Delete(subDir, recursive: true);
+
+                deleted += EraseDirectoryContentsSafe(rootFullPath, subDir.FullName);
+                Directory.Delete(subDir.FullName, recursive: false);
             }
             catch
             {
@@ -254,9 +403,15 @@ public static class UserOnlyDirectorySecurity
 
     private static void WipeAndDeleteFile(string filePath)
     {
+        var info = new FileInfo(filePath);
+        if (IsReparsePointOrSymlink(info))
+        {
+            File.Delete(filePath);
+            return;
+        }
+
         try
         {
-            var info = new FileInfo(filePath);
             if (info.Exists && info.Length is > 0 and <= 8 * 1024 * 1024)
             {
                 using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Write, FileShare.None);
@@ -288,20 +443,36 @@ public static class UserOnlyDirectorySecurity
             ?? throw new InvalidOperationException("Unable to determine current Windows user SID.");
 
         var dirInfo = new DirectoryInfo(directoryPath);
-        var security = dirInfo.GetAccessControl();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        foreach (FileSystemAccessRule existing in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        if (IsReparsePointOrSymlink(dirInfo))
         {
-            security.RemoveAccessRuleSpecific(existing);
+            throw new IOException($"Refusing to apply ACL to symbolic link or junction '{directoryPath}'.");
         }
 
-        security.ResetAccessRule(new FileSystemAccessRule(
+        var security = dirInfo.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+        var currentOwner = security.GetOwner(typeof(SecurityIdentifier));
+        var needOwnerChange = !userSid.Equals(currentOwner);
+        var aclToWrite = needOwnerChange
+            ? security
+            : dirInfo.GetAccessControl(AccessControlSections.Access);
+
+        if (needOwnerChange)
+        {
+            aclToWrite.SetOwner(userSid);
+        }
+
+        aclToWrite.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (FileSystemAccessRule existing in aclToWrite.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        {
+            aclToWrite.RemoveAccessRuleSpecific(existing);
+        }
+
+        aclToWrite.ResetAccessRule(new FileSystemAccessRule(
             userSid,
             FileSystemRights.FullControl,
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
             PropagationFlags.None,
             AccessControlType.Allow));
-        dirInfo.SetAccessControl(security);
+        dirInfo.SetAccessControl(aclToWrite);
     }
 
     [SupportedOSPlatform("windows")]
@@ -315,18 +486,34 @@ public static class UserOnlyDirectorySecurity
         }
 
         var fileInfo = new FileInfo(filePath);
-        var security = fileInfo.GetAccessControl();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        foreach (FileSystemAccessRule existing in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        if (IsReparsePointOrSymlink(fileInfo))
         {
-            security.RemoveAccessRuleSpecific(existing);
+            return;
         }
 
-        security.ResetAccessRule(new FileSystemAccessRule(
+        var security = fileInfo.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+        var currentOwner = security.GetOwner(typeof(SecurityIdentifier));
+        var needOwnerChange = !userSid.Equals(currentOwner);
+        var aclToWrite = needOwnerChange
+            ? security
+            : fileInfo.GetAccessControl(AccessControlSections.Access);
+
+        if (needOwnerChange)
+        {
+            aclToWrite.SetOwner(userSid);
+        }
+
+        aclToWrite.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (FileSystemAccessRule existing in aclToWrite.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        {
+            aclToWrite.RemoveAccessRuleSpecific(existing);
+        }
+
+        aclToWrite.ResetAccessRule(new FileSystemAccessRule(
             userSid,
             FileSystemRights.FullControl,
             AccessControlType.Allow));
-        fileInfo.SetAccessControl(security);
+        fileInfo.SetAccessControl(aclToWrite);
     }
 
     [SupportedOSPlatform("windows")]
@@ -337,7 +524,37 @@ public static class UserOnlyDirectorySecurity
         var currentUserName = identity.Name;
 
         var dirInfo = new DirectoryInfo(directoryPath);
-        var security = dirInfo.GetAccessControl();
+        FileSystemSecurity security;
+        try
+        {
+            security = dirInfo.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or PrivilegeNotHeldException)
+        {
+            return new FolderSecurityReport(
+                Ok: false,
+                DirectoryPath: directoryPath,
+                Exists: true,
+                UserOnly: false,
+                Summary: "Missing ACL read/write permission (READ_CONTROL/WRITE_DAC)",
+                Issues: [$"Cannot read or modify folder ACL/owner: {ex.Message} / Thiếu quyền đọc hoặc chỉnh ACL thư mục."]);
+        }
+
+        var ownerRef = security.GetOwner(typeof(SecurityIdentifier));
+        var ownerSid = ownerRef?.Value;
+        string? ownerAccount = null;
+        if (ownerRef is not null)
+        {
+            try
+            {
+                ownerAccount = ownerRef.Translate(typeof(NTAccount)).Value;
+            }
+            catch
+            {
+                ownerAccount = ownerSid;
+            }
+        }
+
         var rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
         var grants = new List<AclGrantEntry>();
 
@@ -353,7 +570,6 @@ public static class UserOnlyDirectorySecurity
                 principalName = rule.IdentityReference.Value;
             }
 
-            // Use SID match for the current user even if Translate returns DOMAIN\user vs user.
             if (!string.IsNullOrEmpty(currentUserSid) &&
                 string.Equals(rule.IdentityReference.Value, currentUserSid, StringComparison.OrdinalIgnoreCase))
             {
@@ -367,11 +583,40 @@ public static class UserOnlyDirectorySecurity
                 IsDeny: rule.AccessControlType == AccessControlType.Deny));
         }
 
-        return AuditAclGrants(
+        var report = AuditAclGrants(
             directoryPath,
             grants,
             currentUserAccount: currentUserName,
             currentUserSid: currentUserSid,
-            exists: true);
+            exists: true,
+            ownerAccount: ownerAccount,
+            ownerSid: ownerSid);
+
+        if (!report.UserOnly)
+        {
+            return report;
+        }
+
+        // Also verify caller actually holds WRITE_DAC by reading/checking current access rights on the ACL.
+        var hasWriteDac = false;
+        foreach (FileSystemAccessRule rule in rules)
+        {
+            if (rule.AccessControlType == AccessControlType.Allow &&
+                !string.IsNullOrEmpty(currentUserSid) &&
+                string.Equals(rule.IdentityReference.Value, currentUserSid, StringComparison.OrdinalIgnoreCase) &&
+                (rule.FileSystemRights & FileSystemRights.ChangePermissions) == FileSystemRights.ChangePermissions)
+            {
+                hasWriteDac = true;
+                break;
+            }
+        }
+
+        if (!hasWriteDac)
+        {
+            var mergedIssues = report.Issues.Concat(["Current user lacks ChangePermissions (WRITE_DAC) on data folder. / User hiện tại thiếu quyền WRITE_DAC trên thư mục."]).ToArray();
+            return report with { Ok = false, UserOnly = false, Issues = mergedIssues };
+        }
+
+        return report;
     }
 }

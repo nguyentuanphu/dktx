@@ -16,6 +16,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Dktx.Helper.Tray.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Dktx.Helper.Core\Dktx.Helper.Core.csproj" />
   </ItemGroup>
 

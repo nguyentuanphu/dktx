@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+
+const generateKeyPairAsync = promisify(crypto.generateKeyPair);
 
 /** Credentials required to sign OCI REST requests with HTTP Signature v1 (rsa-sha256). */
 export interface OciSigningCredentials {
@@ -45,6 +48,22 @@ export function computeOciPublicKeyFingerprint(publicKeyPem: string): string {
  */
 export function generateOciApiKeyPair(): GeneratedOciKeyPair {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return {
+    publicKeyPem: publicKey,
+    privateKeyPem: privateKey,
+    fingerprint: computeOciPublicKeyFingerprint(publicKey),
+  };
+}
+
+/**
+ * Generates an OCI-compatible 2048-bit RSA API signing key pair off the Node.js event loop.
+ */
+export async function generateOciApiKeyPairAsync(): Promise<GeneratedOciKeyPair> {
+  const { publicKey, privateKey } = await generateKeyPairAsync('rsa', {
     modulusLength: 2048,
     publicKeyEncoding: { type: 'spki', format: 'pem' },
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
