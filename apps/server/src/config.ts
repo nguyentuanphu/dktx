@@ -24,6 +24,8 @@ export interface ServerConfig {
   googleAuthUrl: string;
   googleTokenUrl: string;
   googleTokenInfoUrl: string;
+  hnmoBackupMaxBytes?: number;
+  hnmoBackupBodyTimeoutMs?: number;
 }
 
 function parseIntegerEnv(
@@ -178,6 +180,26 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     readOptionalEnv(process.env.DKTX_GOOGLE_TOKENINFO_URL) ??
     'https://oauth2.googleapis.com/tokeninfo';
 
+  const hnmoBackupMaxBytes =
+    overrides.hnmoBackupMaxBytes ??
+    parseIntegerEnv(
+      process.env.DKTX_HNMO_BACKUP_MAX_BYTES,
+      512 * 1024 * 1024,
+      'DKTX_HNMO_BACKUP_MAX_BYTES',
+      1024,
+      4 * 1024 * 1024 * 1024,
+    );
+
+  const hnmoBackupBodyTimeoutMs =
+    overrides.hnmoBackupBodyTimeoutMs ??
+    parseIntegerEnv(
+      process.env.DKTX_HNMO_BACKUP_BODY_TIMEOUT_MS,
+      120_000,
+      'DKTX_HNMO_BACKUP_BODY_TIMEOUT_MS',
+      1_000,
+      3_600_000,
+    );
+
   return {
     host,
     port,
@@ -201,5 +223,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     googleAuthUrl,
     googleTokenUrl,
     googleTokenInfoUrl,
+    hnmoBackupMaxBytes,
+    hnmoBackupBodyTimeoutMs,
   };
 }

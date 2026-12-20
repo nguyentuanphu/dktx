@@ -1022,6 +1022,63 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
       err.code === 'BRIDGE_UNREACHABLE' &&
       err.statusCode === 504,
   );
+
+  // Follow-up 1: Stalled HTTP error response body must time out instead of hanging forever
+  const stalledErrorBodyClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupErrorBodyTimeoutMs: 40,
+    fetchFn: async (_url, init) => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              ctrl.error(new Error('aborted'));
+            } catch {
+              // ignore already closed
+            }
+          });
+        },
+      });
+      return new Response(bodyStream, {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await assert.rejects(
+    () => stalledErrorBodyClient.openBackupDownloadStream(tailTarget, 'snap.zip'),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504,
+  );
+
+  // Follow-up 2: Slow steady backup delivering chunks every 25ms succeeds past a 45ms idle timeout
+  const steadySlowClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 45,
+    fetchFn: async () => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        async start(ctrl) {
+          for (let i = 0; i < 4; i++) {
+            await delay(25);
+            ctrl.enqueue(new Uint8Array(8).fill(0x5a));
+          }
+          ctrl.close();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+  const steadyOpened = await steadySlowClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  let steadyBytes = 0;
+  for await (const chunk of steadyOpened.stream) {
+    steadyBytes += (chunk as Buffer).byteLength;
+  }
+  assert.equal(steadyBytes, 32);
 });
 
 test('SshTicketService enforces single-use consumption, TTL expiration, and private-mesh policy', () => {
