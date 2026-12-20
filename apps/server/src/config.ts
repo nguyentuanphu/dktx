@@ -26,6 +26,7 @@ export interface ServerConfig {
   googleTokenInfoUrl: string;
   hnmoBackupMaxBytes?: number;
   hnmoBackupBodyTimeoutMs?: number;
+  hnmoBackupTotalTimeoutMs?: number;
 }
 
 function parseIntegerEnv(
@@ -200,6 +201,16 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       3_600_000,
     );
 
+  const hnmoBackupTotalTimeoutMs =
+    overrides.hnmoBackupTotalTimeoutMs ??
+    parseIntegerEnv(
+      process.env.DKTX_HNMO_BACKUP_TOTAL_TIMEOUT_MS,
+      1_800_000,
+      'DKTX_HNMO_BACKUP_TOTAL_TIMEOUT_MS',
+      1_000,
+      86_400_000,
+    );
+
   return {
     host,
     port,
@@ -225,5 +236,6 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     googleTokenInfoUrl,
     hnmoBackupMaxBytes,
     hnmoBackupBodyTimeoutMs,
+    hnmoBackupTotalTimeoutMs,
   };
 }
