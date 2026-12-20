@@ -6,18 +6,21 @@
     "apiVersion",
     "version",
     "adminUrl",
+    "websiteAdminPath",
     "healthy",
     "uptimeSeconds",
     "disk",
     "lastBackupUtc",
     "crashWatch",
     "updateAvailable",
+    "hostWindow",
     "realms"
   ],
   "properties": {
     "apiVersion": { "const": "v2" },
     "version": { "type": "string" },
     "adminUrl": { "type": "string" },
+    "websiteAdminPath": { "type": "string" },
     "healthy": { "type": "boolean" },
     "uptimeSeconds": { "type": "integer", "minimum": 0 },
     "disk": {
@@ -41,6 +44,24 @@
       }
     },
     "updateAvailable": { "type": "boolean" },
+    "hostWindow": {
+      "type": "object",
+      "required": ["maintenance", "weekendBoost", "scheduledRestart"],
+      "properties": {
+        "maintenance": { "type": "boolean" },
+        "weekendBoost": { "type": "boolean" },
+        "scheduledRestart": {
+          "type": "object",
+          "required": ["active", "minutes", "targetUtc", "remainingSeconds"],
+          "properties": {
+            "active": { "type": "boolean" },
+            "minutes": { "type": ["integer", "null"] },
+            "targetUtc": { "type": ["string", "null"], "format": "date-time" },
+            "remainingSeconds": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        }
+      }
+    },
     "realms": {
       "type": "array",
       "minItems": 4,

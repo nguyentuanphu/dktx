@@ -12,6 +12,7 @@ import {
   type ControlV2RealmKey,
   type ControlV2RealmStatus,
   type ControlV2RestoreResponse,
+  type ControlV2ScheduledRestartState,
   type ControlV2StatusResponse,
   type ControlV2UpdateResponse,
   type HnmoControlStatus,
@@ -91,7 +92,7 @@ interface MockBridgeState {
   operations: Map<string, ControlV2OperationResponse>;
   maintenance: boolean;
   weekendBoost: boolean;
-  scheduledRestart: NonNullable<ControlV2HostWindowResponse['scheduledRestart']>;
+  scheduledRestart: ControlV2ScheduledRestartState;
   updateState: ControlV2UpdateResponse;
 }
 
@@ -166,6 +167,9 @@ export function normalizeV2ToHnmoControlStatus(
 
   const v2Backups = backupsResponse?.backups ?? [];
   const primaryRealm = realms.find((r) => r.enabled) ?? realms[0];
+  const effectiveScheduledRestart = extras?.scheduledRestart ?? v2.hostWindow?.scheduledRestart;
+  const effectiveMaintenance = extras?.emergencyLocked ?? v2.hostWindow?.maintenance ?? false;
+  const effectiveWeekendBoost = v2.hostWindow?.weekendBoost ?? false;
 
   return {
     apiVersion: 'v2',
@@ -227,17 +231,20 @@ export function normalizeV2ToHnmoControlStatus(
           incidents: [],
         }
       : null,
-    scheduledRestart: extras?.scheduledRestart
+    scheduledRestart: effectiveScheduledRestart
       ? {
-          active: extras.scheduledRestart.active,
-          minutes: extras.scheduledRestart.minutes ?? null,
-          targetUtc: extras.scheduledRestart.targetUtc ?? null,
-          remainingSeconds: extras.scheduledRestart.remainingSeconds ?? null,
+          active: effectiveScheduledRestart.active,
+          minutes: effectiveScheduledRestart.minutes ?? null,
+          targetUtc: effectiveScheduledRestart.targetUtc ?? null,
+          remainingSeconds: effectiveScheduledRestart.remainingSeconds ?? null,
         }
       : { active: false, targetUtc: null, remainingSeconds: null },
     version: v2.version,
     adminUrl: v2.adminUrl,
-    emergencyLocked: extras?.emergencyLocked ?? false,
+    websiteAdminPath: v2.websiteAdminPath,
+    maintenance: effectiveMaintenance,
+    weekendBoost: effectiveWeekendBoost,
+    emergencyLocked: effectiveMaintenance,
     updateAvailableBool: v2.updateAvailable,
     updateAvailable: v2.updateAvailable ? { version: 'available' } : null,
     ports: primaryRealm
@@ -312,7 +319,8 @@ function createInitialMockState(): MockBridgeState {
     v2Status: {
       apiVersion: 'v2',
       version: '1.0.9-mock',
-      adminUrl: 'http://100.64.0.10:8095',
+      adminUrl: 'http://100.64.0.10:8080/adminpanel/',
+      websiteAdminPath: 'adminpanel',
       healthy: true,
       uptimeSeconds: 3600,
       disk: {
@@ -328,6 +336,16 @@ function createInitialMockState(): MockBridgeState {
         totalIncidents: 0,
       },
       updateAvailable: false,
+      hostWindow: {
+        maintenance: false,
+        weekendBoost: false,
+        scheduledRestart: {
+          active: false,
+          minutes: null,
+          targetUtc: null,
+          remainingSeconds: null,
+        },
+      },
       realms,
     },
     backups: {
@@ -762,6 +780,7 @@ export class HnmoBridgeClient {
 
     if (method === 'POST' && path === '/api/control/v2/host-window/maintenance') {
       state.maintenance = Boolean(payload.enabled);
+      state.v2Status.hostWindow.maintenance = state.maintenance;
       const res: ControlV2HostWindowResponse = {
         apiVersion: 'v2',
         ok: true,
@@ -774,6 +793,7 @@ export class HnmoBridgeClient {
 
     if (method === 'POST' && path === '/api/control/v2/host-window/weekend-boost') {
       state.weekendBoost = Boolean(payload.enabled);
+      state.v2Status.hostWindow.weekendBoost = state.weekendBoost;
       const res: ControlV2HostWindowResponse = {
         apiVersion: 'v2',
         ok: true,
@@ -796,6 +816,7 @@ export class HnmoBridgeClient {
         targetUtc,
         remainingSeconds: minutes * 60,
       };
+      state.v2Status.hostWindow.scheduledRestart = { ...state.scheduledRestart };
       const res: ControlV2HostWindowResponse = {
         apiVersion: 'v2',
         ok: true,
@@ -812,6 +833,7 @@ export class HnmoBridgeClient {
         targetUtc: null,
         remainingSeconds: null,
       };
+      state.v2Status.hostWindow.scheduledRestart = { ...state.scheduledRestart };
       const res: ControlV2HostWindowResponse = {
         apiVersion: 'v2',
         ok: true,
@@ -822,6 +844,7 @@ export class HnmoBridgeClient {
 
     if (method === 'POST' && path === '/api/control/v2/emergency-lock') {
       state.maintenance = true;
+      state.v2Status.hostWindow.maintenance = true;
       for (const r of state.v2Status.realms) {
         r.running = false;
         r.webReady = false;

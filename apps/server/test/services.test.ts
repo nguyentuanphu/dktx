@@ -564,7 +564,8 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
   const mockV2Status: ControlV2StatusResponse = {
     apiVersion: 'v2',
     version: '1.0.9',
-    adminUrl: 'https://hnmo-host.tailnet.ts.net:8095',
+    adminUrl: 'https://hnmo-host.tailnet.ts.net:8080/adminpanel/',
+    websiteAdminPath: 'adminpanel',
     healthy: true,
     uptimeSeconds: 7200,
     disk: {
@@ -580,6 +581,16 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
       totalIncidents: 0,
     },
     updateAvailable: true,
+    hostWindow: {
+      maintenance: true,
+      weekendBoost: true,
+      scheduledRestart: {
+        active: true,
+        minutes: 10,
+        targetUtc: '2026-12-20T01:00:00Z',
+        remainingSeconds: 420,
+      },
+    },
     realms: [
       {
         realm: 's6',
@@ -755,6 +766,27 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
   assert.equal(pairReq.legacyHostTokenHeader, null);
   assert.equal(JSON.parse(pairReq.body ?? '{}').code, 'PAIR-7711-AB');
 
+  // Unified v2 pairing error envelope (050416508)
+  nextMockError = {
+    status: 400,
+    body: {
+      apiVersion: 'v2',
+      ok: false,
+      error: 'invalid_pairing_code',
+      message: 'Pairing code is invalid.',
+      messageVi: 'Mã ghép nối không hợp lệ.',
+      details: {},
+    },
+  };
+  await assert.rejects(
+    () => client.redeemPairing('https://100.64.0.10:8080', { code: 'BAD-CODE', name: 'PC' }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.statusCode === 400 &&
+      err.bridgeErrorCode === 'invalid_pairing_code' &&
+      err.messageVi === 'Mã ghép nối không hợp lệ.',
+  );
+
   // Legacy pairing error shape + v2 error envelope both handled cleanly
   nextMockError = { status: 401, body: { error: 'pairing_expired' } };
   await assert.rejects(
@@ -765,7 +797,7 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
       err.bridgeErrorCode === 'pairing_expired',
   );
 
-  // Status + backups normalized cleanly across all 4 realms
+  // Status + hostWindow + backups normalized cleanly across all 4 realms
   const status = await client.getStatus({
     bridgeBaseUrl: 'https://100.64.0.10:8080/',
     bearerToken: 'bridge-test-token',
@@ -773,6 +805,13 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
   assert.equal(status.apiVersion, 'v2');
   assert.equal(status.gameServer, true);
   assert.equal(status.updateAvailableBool, true);
+  assert.equal(status.websiteAdminPath, 'adminpanel');
+  assert.equal(status.maintenance, true);
+  assert.equal(status.emergencyLocked, true);
+  assert.equal(status.weekendBoost, true);
+  assert.equal(status.scheduledRestart?.active, true);
+  assert.equal(status.scheduledRestart?.minutes, 10);
+  assert.equal(status.scheduledRestart?.remainingSeconds, 420);
   assert.equal(status.realms?.length, 4);
   assert.equal(status.backups[0]?.fileName, 'snap.zip');
   assert.equal(status.totalOnlinePlayers, 29);

@@ -266,12 +266,18 @@ public sealed class HelperTraySecurityTests : IDisposable
                       "apiVersion": "v2",
                       "version": "1.0.9",
                       "adminUrl": "http://127.0.0.1:8095",
+                      "websiteAdminPath": "adminpanel",
                       "healthy": true,
                       "uptimeSeconds": 100,
                       "disk": { "freeBytes": 1000, "totalBytes": 2000, "saveBytes": 100, "lowDiskWarning": false },
                       "lastBackupUtc": null,
                       "crashWatch": { "autoRestartOnCrash": true, "unacknowledgedCount": 0, "totalIncidents": 0 },
                       "updateAvailable": false,
+                      "hostWindow": {
+                        "maintenance": false,
+                        "weekendBoost": false,
+                        "scheduledRestart": { "active": false, "minutes": null, "targetUtc": null, "remainingSeconds": null }
+                      },
                       "realms": [
                         { "realm": "s6", "displayName": "Season 6.3", "enabled": true, "running": true, "webReady": true, "desktopReady": true, "state": "ready", "onlineCount": 1, "connectServerPort": 44406, "adminPort": 8095 },
                         { "realm": "s9", "displayName": "Season 9", "enabled": true, "running": true, "webReady": true, "desktopReady": true, "state": "ready", "onlineCount": 1, "connectServerPort": 44506, "adminPort": 8096 },

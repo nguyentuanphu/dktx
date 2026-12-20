@@ -544,16 +544,31 @@ export interface ControlV2CrashWatchSummary {
   totalIncidents: number;
 }
 
+export interface ControlV2ScheduledRestartState {
+  active: boolean;
+  minutes: number | null;
+  targetUtc: string | null;
+  remainingSeconds: number | null;
+}
+
+export interface ControlV2HostWindowState {
+  maintenance: boolean;
+  weekendBoost: boolean;
+  scheduledRestart: ControlV2ScheduledRestartState;
+}
+
 export interface ControlV2StatusResponse {
   apiVersion: 'v2';
   version: string;
   adminUrl: string;
+  websiteAdminPath: string;
   healthy: boolean;
   uptimeSeconds: number;
   disk: ControlV2DiskSummary;
   lastBackupUtc: string | null;
   crashWatch: ControlV2CrashWatchSummary;
   updateAvailable: boolean;
+  hostWindow: ControlV2HostWindowState;
   realms: ControlV2RealmStatus[];
 }
 
@@ -760,6 +775,9 @@ export interface HnmoControlStatus {
   version?: string;
   os?: string;
   adminUrl?: string;
+  websiteAdminPath?: string;
+  maintenance?: boolean;
+  weekendBoost?: boolean;
   emergencyLocked?: boolean;
   updateAvailableBool?: boolean;
   updateAvailable?: {

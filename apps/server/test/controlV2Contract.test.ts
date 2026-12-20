@@ -163,10 +163,16 @@ test('All 11 control-v2 fixtures validate strictly against their JSON schemas', 
   ) as JsonSchemaNode;
   const statusFixture = JSON.parse(
     fs.readFileSync(path.join(dir, 'status.fixture.json'), 'utf8'),
-  ) as { realms: Array<{ realm: string }> };
+  ) as {
+    websiteAdminPath: string;
+    hostWindow: { maintenance: boolean; weekendBoost: boolean; scheduledRestart: { active: boolean } };
+    realms: Array<{ realm: string }>;
+  };
   assert.ok(
     validateAgainstSchema({ ...statusFixture, realms: statusFixture.realms.slice(0, 2) }, statusSchema).length > 0,
   );
+  assert.equal(statusFixture.websiteAdminPath, 'adminpanel');
+  assert.equal(typeof statusFixture.hostWindow.maintenance, 'boolean');
   assert.ok(
     statusFixture.realms.some((r) => r.realm === 'classic'),
     'Canonical status fixture must include classic realm',
@@ -181,6 +187,13 @@ test('All 11 control-v2 fixtures validate strictly against their JSON schemas', 
   assert.ok(
     validateAgainstSchema({ ...errorFixture, extraLeak: 'stack trace' }, errorSchema).length > 0,
   );
+  for (const code of ['invalid_name', 'invalid_pairing_code', 'pairing_expired']) {
+    assert.deepEqual(
+      validateAgainstSchema({ ...errorFixture, error: code }, errorSchema),
+      [],
+      `Expected unified pairing error code "${code}" to validate against error.schema.json`,
+    );
+  }
 });
 
 test('HnmoBridgeClient mockMode produces control-v2 schema-valid payloads across all 4 realms', async () => {
@@ -237,6 +250,12 @@ test('HnmoBridgeClient mockMode produces control-v2 schema-valid payloads across
   assert.deepEqual(validateAgainstSchema(hwBoost, loadSchema('host-window')), []);
   const hwCountdown = await client.startRestartCountdown(target, { minutes: 10 });
   assert.deepEqual(validateAgainstSchema(hwCountdown, loadSchema('host-window')), []);
+  const updatedStatus = await client.getV2Status(target);
+  assert.deepEqual(validateAgainstSchema(updatedStatus, loadSchema('status')), []);
+  assert.equal(updatedStatus.hostWindow.maintenance, true);
+  assert.equal(updatedStatus.hostWindow.weekendBoost, true);
+  assert.equal(updatedStatus.hostWindow.scheduledRestart.active, true);
+  assert.equal(updatedStatus.hostWindow.scheduledRestart.minutes, 10);
   const hwCancel = await client.cancelRestartCountdown(target);
   assert.deepEqual(validateAgainstSchema(hwCancel, loadSchema('host-window')), []);
 
