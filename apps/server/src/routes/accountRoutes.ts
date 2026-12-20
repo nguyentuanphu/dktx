@@ -275,6 +275,8 @@ export function createAccountRouter(services: AppServices): Router {
         return;
       }
 
+      const body = (req.body ?? {}) as { apply?: unknown; replace?: unknown };
+      const replaceMode = body.replace === true;
       const provider = createOciProvider(creds.providerMode);
       const discovered = await provider.discoverRegions(
         {
@@ -284,14 +286,13 @@ export function createAccountRouter(services: AppServices): Router {
           privateKeyPem: creds.privateKeyPem ?? '',
         },
         creds.homeRegion,
-        existing.regions,
+        replaceMode ? [] : existing.regions,
       );
 
       recordDiscoveredRegions(
         discovered.catalog.map((c) => ({ key: c.code, name: c.id })),
       );
 
-      const body = (req.body ?? {}) as { apply?: unknown; replace?: unknown };
       let updatedAccount = sanitizeAccountSummary(existing);
       let addedRegions: string[] = [];
       let removedRegions: string[] = [];
@@ -308,19 +309,36 @@ export function createAccountRouter(services: AppServices): Router {
         });
         if (!ok) return;
 
-        const replaceMode = body.replace === true;
-        const discoveredRegions = sanitizeRegions(discovered.monitoredRegions, discovered.homeRegion);
+        // Re-read the account immediately before writing so regions added while
+        // awaiting OCI discovery or 2FA step-up are never silently overwritten.
+        const latest = services.repos.oracleAccounts.getAccountById(existing.id);
+        if (!latest) {
+          res.status(404).json({ error: 'Oracle account not found.' });
+          return;
+        }
+
+        // In OCI, each tenancy has one authoritative homeRegion (isHomeRegion=true); update it
+        // in both merge and replace modes when OCI reports it so suggestedHomeRegion fixes mistyped
+        // initial setup, otherwise preserve latest.homeRegion.
+        const authoritativeHome = discovered.subscribedRegions.some((s) => s.isHomeRegion);
+        const nextHomeRegion = authoritativeHome ? discovered.homeRegion : latest.homeRegion;
+        const readySubscribed = discovered.subscribedRegions
+          .filter((s) => s.status === 'READY' || !s.status)
+          .map((s) => s.regionName);
+        const discoveredPool =
+          readySubscribed.length > 0 ? readySubscribed : discovered.monitoredRegions;
+        const discoveredRegions = sanitizeRegions(discoveredPool, nextHomeRegion);
         const nextRegions = replaceMode
           ? discoveredRegions
-          : sanitizeRegions([...existing.regions, ...discoveredRegions], discovered.homeRegion);
-        addedRegions = nextRegions.filter((r) => !existing.regions.includes(r));
-        removedRegions = existing.regions.filter((r) => !nextRegions.includes(r));
+          : sanitizeRegions([...latest.regions, ...discoveredRegions], nextHomeRegion);
+        addedRegions = nextRegions.filter((r) => !latest.regions.includes(r));
+        removedRegions = latest.regions.filter((r) => !nextRegions.includes(r));
 
-        const saved = services.repos.oracleAccounts.updateAccount(existing.id, {
-          homeRegion: discovered.homeRegion,
+        const saved = services.repos.oracleAccounts.updateAccount(latest.id, {
+          homeRegion: nextHomeRegion,
           regions: nextRegions,
         });
-        services.repos.kvConfig.delete(`region_suggestion:${existing.id}`);
+        services.repos.kvConfig.delete(`region_suggestion:${latest.id}`);
         if (saved) {
           updatedAccount = sanitizeAccountSummary(saved);
           services.repos.audit.log({
@@ -330,12 +348,12 @@ export function createAccountRouter(services: AppServices): Router {
             sourceIp: auth.sourceIp,
             operation: 'oci.account.regions_apply',
             targetType: 'oracle_account',
-            targetId: existing.id,
+            targetId: latest.id,
             outcome: 'success',
             details: {
-              previousHomeRegion: existing.homeRegion,
+              previousHomeRegion: latest.homeRegion,
               homeRegion: saved.homeRegion,
-              previousRegions: existing.regions,
+              previousRegions: latest.regions,
               regions: saved.regions,
               addedRegions,
               removedRegions,
