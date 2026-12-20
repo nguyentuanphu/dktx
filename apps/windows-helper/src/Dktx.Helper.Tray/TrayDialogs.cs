@@ -442,7 +442,7 @@ internal sealed class PairingSettingsForm : Form
     public PairingSettingsForm(
         HelperConfigStore config,
         int listeningPort,
-        Func<(bool Ok, string Message)>? onEraseLocalData = null)
+        Func<Task<(bool Ok, string Message)>>? onEraseLocalData = null)
     {
         _config = config;
         Text = "HNMO VPS Remote (HVR) — Connection & Pairing Settings";
@@ -720,14 +720,14 @@ internal sealed class PairingSettingsForm : Form
         eraseLocalBtn.ForeColor = Color.DarkRed;
         eraseLocalBtn.Margin = new Padding(0);
         eraseLocalBtn.Visible = onEraseLocalData is not null;
-        eraseLocalBtn.Click += (_, _) =>
+        eraseLocalBtn.Click += async (_, _) =>
         {
             if (onEraseLocalData is null) return;
             var confirm = MessageBox.Show(
                 this,
-                "EN: Erase ALL local HVR data (HVR-Remote, legacy dktx-helper, local Control Plane DB & master.key, SSH keys, known hosts, pairing token)?\r\n" +
-                "VI: XÓA TOÀN BỘ dữ liệu HVR cục bộ (gồm thư mục cũ dktx-helper, DB & master.key local, khóa SSH, known hosts, pairing token)?\r\n\r\n" +
-                $"Folders / Thư mục:\r\n• {_config.DataDirectory}\r\n• {_config.ManagedServerDataDirectory}\r\n• {_config.LegacyDataDirectory}\r\n\r\n" +
+                "EN: Erase ALL local HVR data (HVR-Remote, WebView2 profile, legacy dktx-helper, local Control Plane DB & master.key, SSH keys, known hosts, pairing token)?\r\n" +
+                "VI: XÓA TOÀN BỘ dữ liệu HVR cục bộ (gồm HVR-Remote, hồ sơ WebView2, thư mục cũ dktx-helper, DB & master.key local, khóa SSH, known hosts, pairing token)?\r\n\r\n" +
+                $"Folders / Thư mục:\r\n• {_config.DataDirectory}\r\n• {_config.ManagedWebViewDataDirectory}\r\n• {_config.ManagedServerDataDirectory}\r\n• {_config.LegacyDataDirectory}\r\n\r\n" +
                 "EN: Your Oracle Cloud resources & remote 24/7 VPS are NOT touched.\r\n" +
                 "VI: Tài nguyên Oracle Cloud và VPS 24/7 từ xa KHÔNG bị ảnh hưởng.",
                 "HNMO VPS Remote (HVR) — Erase Local Data / Xóa dữ liệu cục bộ",
@@ -736,7 +736,25 @@ internal sealed class PairingSettingsForm : Form
                 MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
-            var res = onEraseLocalData();
+            eraseLocalBtn.Enabled = false;
+            (bool Ok, string Message) res;
+            try
+            {
+                res = await onEraseLocalData();
+            }
+            catch (Exception ex)
+            {
+                res = (false, $"Erase failed / Xóa dữ liệu thất bại: {ex.Message}");
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    eraseLocalBtn.Enabled = true;
+                }
+            }
+
+            if (IsDisposed) return;
             MessageBox.Show(
                 this,
                 res.Message,

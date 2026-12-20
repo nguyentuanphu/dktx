@@ -446,29 +446,69 @@ public sealed class HelperConfigStore
             out var report,
             out var errEn,
             out var errVi);
+        var issues = new List<string>(report.Issues);
+        var combinedUserOnly = report.UserOnly;
+        var combinedOk = ok;
+        var finalErrEn = errEn;
+        var finalErrVi = errVi;
+
         if (!string.IsNullOrWhiteSpace(ManagedServerDataDirectory) &&
             !string.Equals(ManagedServerDataDirectory, DataDirectory, StringComparison.OrdinalIgnoreCase))
         {
-            UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+            var srvOk = UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
                 ManagedServerDataDirectory,
-                out _,
-                out _,
-                out _);
+                out var srvReport,
+                out var srvErrEn,
+                out var srvErrVi);
+            combinedOk &= srvOk;
+            combinedUserOnly &= srvReport.UserOnly;
+            if (!srvOk)
+            {
+                issues.AddRange(srvReport.Issues);
+                finalErrEn ??= srvErrEn;
+                finalErrVi ??= srvErrVi;
+            }
         }
 
-        UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+        var wvOk = UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
             ManagedWebViewDataDirectory,
-            out _,
-            out _,
-            out _);
+            out var wvReport,
+            out var wvErrEn,
+            out var wvErrVi);
+        combinedOk &= wvOk;
+        combinedUserOnly &= wvReport.UserOnly;
+        if (!wvOk)
+        {
+            issues.AddRange(wvReport.Issues);
+            finalErrEn ??= wvErrEn;
+            finalErrVi ??= wvErrVi;
+        }
 
-        StartupFolderSecurityReport = report;
-        StartupAclWarningEn = ok ? null : errEn;
-        StartupAclWarningVi = ok ? null : errVi;
-        return report;
+        var combinedReport = new FolderSecurityReport(
+            combinedOk,
+            report.DirectoryPath,
+            report.Exists,
+            combinedUserOnly,
+            combinedOk ? report.Summary : (finalErrEn ?? report.Summary),
+            issues);
+        StartupFolderSecurityReport = combinedReport;
+        StartupAclWarningEn = combinedOk ? null : finalErrEn;
+        StartupAclWarningVi = combinedOk ? null : finalErrVi;
+        return combinedReport;
     }
 
-    public int EraseAllLocalData()
+    public int EraseAllLocalData() => EraseAllLocalDataDetailed().RemovedFiles;
+
+    internal sealed record EraseLocalDataResult(int RemovedFiles, IReadOnlyList<string> RemainingPaths);
+
+    /// <summary>
+    /// Securely wipes all HVR local data directories, retrying briefly so asynchronous
+    /// Chromium/WebView2 helper processes release file locks (e.g., Cookies / Local Storage),
+    /// and returns any paths that remained locked after retries finish.
+    /// </summary>
+    internal EraseLocalDataResult EraseAllLocalDataDetailed(
+        int retryTimeoutMs = 2500,
+        int retryIntervalMs = 100)
     {
         lock (_sync)
         {
@@ -479,49 +519,111 @@ public sealed class HelperConfigStore
             SetStartWithWindowsEnabled(false);
 
             var removed = 0;
-            var wipedRoots = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            var candidateSpecs = new (string? Path, bool DeleteEmptyRoot)[]
+            {
+                (ManagedServerDataDirectory, true),
+                (ManagedWebViewDataDirectory, true),
+                (DataDirectory, false),
+                (LegacyDataDirectory, true),
+                (legacyWorkspaceDataDir, true),
+            };
 
-            void WipeCandidateRoot(string? rawPath, bool deleteEmptyLegacyDirectory)
+            var normalizedCandidates = new List<(string FullPath, bool DeleteEmptyRoot)>();
+            var seenRoots = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            foreach (var (rawPath, deleteEmptyRoot) in candidateSpecs)
             {
                 if (string.IsNullOrWhiteSpace(rawPath))
                 {
-                    return;
+                    continue;
                 }
 
                 var fullPath = Path.GetFullPath(rawPath)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (!wipedRoots.Add(fullPath))
+                if (seenRoots.Add(fullPath))
                 {
-                    return;
-                }
-
-                removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(fullPath);
-
-                if (deleteEmptyLegacyDirectory && Directory.Exists(fullPath))
-                {
-                    var dirInfo = new DirectoryInfo(fullPath);
-                    if (!UserOnlyDirectorySecurity.IsReparsePointOrSymlink(dirInfo))
-                    {
-                        try
-                        {
-                            Directory.Delete(fullPath, recursive: false);
-                        }
-                        catch
-                        {
-                            // Ignore if OS holds directory handle or non-empty files remain.
-                        }
-                    }
+                    normalizedCandidates.Add((fullPath, deleteEmptyRoot));
                 }
             }
 
-            // Wipe separate managed Control Plane & WebView2 cache folders first, then DataDirectory.
-            WipeCandidateRoot(ManagedServerDataDirectory, deleteEmptyLegacyDirectory: false);
-            WipeCandidateRoot(ManagedWebViewDataDirectory, deleteEmptyLegacyDirectory: false);
-            WipeCandidateRoot(DataDirectory, deleteEmptyLegacyDirectory: false);
-            WipeCandidateRoot(LegacyDataDirectory, deleteEmptyLegacyDirectory: true);
-            WipeCandidateRoot(legacyWorkspaceDataDir, deleteEmptyLegacyDirectory: true);
+            List<string> CollectRemainingFiles()
+            {
+                var remaining = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                var enumOpts = new EnumerationOptions
+                {
+                    IgnoreInaccessible = true,
+                    RecurseSubdirectories = true,
+                    AttributesToSkip = 0,
+                };
+                foreach (var (fullPath, _) in normalizedCandidates)
+                {
+                    if (!Directory.Exists(fullPath))
+                    {
+                        continue;
+                    }
 
-            return removed;
+                    var rootInfo = new DirectoryInfo(fullPath);
+                    if (UserOnlyDirectorySecurity.IsReparsePointOrSymlink(rootInfo))
+                    {
+                        remaining.Add(fullPath);
+                        continue;
+                    }
+
+                    try
+                    {
+                        foreach (var file in rootInfo.EnumerateFiles("*", enumOpts))
+                        {
+                            remaining.Add(file.FullName);
+                        }
+                    }
+                    catch
+                    {
+                        remaining.Add(fullPath);
+                    }
+                }
+
+                return remaining.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            var deadlineTick = Environment.TickCount64 + Math.Max(0, retryTimeoutMs);
+            List<string> remainingPaths;
+            while (true)
+            {
+                foreach (var (fullPath, deleteEmptyRoot) in normalizedCandidates)
+                {
+                    if (!Directory.Exists(fullPath))
+                    {
+                        continue;
+                    }
+
+                    removed += UserOnlyDirectorySecurity.EraseLocalDataDirectory(fullPath);
+
+                    if (deleteEmptyRoot && Directory.Exists(fullPath))
+                    {
+                        var dirInfo = new DirectoryInfo(fullPath);
+                        if (!UserOnlyDirectorySecurity.IsReparsePointOrSymlink(dirInfo))
+                        {
+                            try
+                            {
+                                Directory.Delete(fullPath, recursive: false);
+                            }
+                            catch
+                            {
+                                // Ignore if OS holds directory handle or locked files remain.
+                            }
+                        }
+                    }
+                }
+
+                remainingPaths = CollectRemainingFiles();
+                if (remainingPaths.Count == 0 || Environment.TickCount64 >= deadlineTick)
+                {
+                    break;
+                }
+
+                Thread.Sleep(Math.Clamp(retryIntervalMs, 10, 500));
+            }
+
+            return new EraseLocalDataResult(removed, remainingPaths);
         }
     }
 

@@ -34,6 +34,9 @@ internal sealed class HvrMainWindow : Form
 
     private Uri? _configuredDashboardUri;
     private string _currentTargetUrl = HelperConfigStore.DefaultDashboardUrl;
+    private CoreWebView2Environment? _webViewEnvironment;
+    private TaskCompletionSource<bool>? _browserExitedTcs;
+    private uint _browserProcessId;
     private bool _webViewInitialized;
     private bool _webViewUnavailable;
     private bool _allowCloseForExit;
@@ -315,6 +318,70 @@ internal sealed class HvrMainWindow : Form
         }
     }
 
+    public async Task ForceCloseAndWaitForBrowserExitAsync(TimeSpan timeout)
+    {
+        var exitTask = _browserExitedTcs?.Task;
+        var browserPids = new HashSet<int>();
+        if (_browserProcessId > 0)
+        {
+            browserPids.Add((int)_browserProcessId);
+        }
+
+        try
+        {
+            if (_webViewEnvironment is not null)
+            {
+                foreach (var info in _webViewEnvironment.GetProcessInfos())
+                {
+                    if (info.ProcessId > 0)
+                    {
+                        browserPids.Add(info.ProcessId);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore process enumeration errors if WebView2 environment already tore down.
+        }
+
+        ForceCloseForExit();
+
+        if (exitTask is not null && !exitTask.IsCompleted)
+        {
+            await Task.WhenAny(exitTask, Task.Delay(timeout)).ConfigureAwait(false);
+        }
+
+        if (browserPids.Count > 0)
+        {
+            var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+            while (Environment.TickCount64 < deadline && browserPids.Count > 0)
+            {
+                foreach (var pid in browserPids.ToArray())
+                {
+                    try
+                    {
+                        using var proc = Process.GetProcessById(pid);
+                        if (proc.HasExited)
+                        {
+                            browserPids.Remove(pid);
+                        }
+                    }
+                    catch
+                    {
+                        // Process already exited.
+                        browserPids.Remove(pid);
+                    }
+                }
+
+                if (browserPids.Count > 0)
+                {
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (!_allowCloseForExit && e.CloseReason == CloseReason.UserClosing)
@@ -339,10 +406,26 @@ internal sealed class HvrMainWindow : Form
             return;
         }
 
-        UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(_webViewDataDir, out _, out _, out _);
+        if (!UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+                _webViewDataDir,
+                out _,
+                out var aclErrEn,
+                out _))
+        {
+            throw new InvalidOperationException(
+                string.IsNullOrWhiteSpace(aclErrEn)
+                    ? "WebView2 data directory could not be locked to owner-only permissions."
+                    : aclErrEn);
+        }
+
+        var exitedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _browserExitedTcs = exitedTcs;
+
         var env = await CoreWebView2Environment.CreateAsync(
             browserExecutableFolder: null,
             userDataFolder: _webViewDataDir).ConfigureAwait(true);
+        _webViewEnvironment = env;
+        env.BrowserProcessExited += (_, _) => exitedTcs.TrySetResult(true);
 
         await _webView.EnsureCoreWebView2Async(env).ConfigureAwait(true);
         var core = _webView.CoreWebView2;
@@ -350,14 +433,21 @@ internal sealed class HvrMainWindow : Form
         {
             return;
         }
+        _browserProcessId = core.BrowserProcessId;
         core.Settings.AreHostObjectsAllowed = false;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.IsGeneralAutofillEnabled = false;
         core.Settings.IsPasswordAutosaveEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = true;
+#if !DEBUG
+        core.Settings.AreDevToolsEnabled = false;
+#endif
 
         core.NavigationStarting += OnNavigationStarting;
+        core.FrameNavigationStarting += OnFrameNavigationStarting;
         core.NewWindowRequested += OnNewWindowRequested;
+        core.DownloadStarting += OnDownloadStarting;
+        core.PermissionRequested += OnPermissionRequested;
         core.NavigationCompleted += (_, args) =>
         {
             if (IsDisposed) return;
@@ -394,6 +484,15 @@ internal sealed class HvrMainWindow : Form
         }
     }
 
+    private void OnFrameNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var targetUri) ||
+            !IsAllowedInAppNavigation(targetUri, _configuredDashboardUri))
+        {
+            e.Cancel = true;
+        }
+    }
+
     private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
     {
         e.Handled = true;
@@ -402,6 +501,22 @@ internal sealed class HvrMainWindow : Form
         {
             _openExternalUrl(targetUri.AbsoluteUri);
         }
+    }
+
+    private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+    {
+        if (!IsAllowedDownloadUri(e.DownloadOperation?.Uri, _configuredDashboardUri))
+        {
+            e.Cancel = true;
+            e.Handled = true;
+        }
+    }
+
+    private void OnPermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
+    {
+        e.State = CoreWebView2PermissionState.Deny;
+        e.SavesInProfile = false;
+        e.Handled = true;
     }
 
     private void ShowWebViewFallback(string? reason = null)
@@ -453,8 +568,34 @@ internal sealed class HvrMainWindow : Form
         return IsSameAppOrigin(targetUri, configuredDashboardUri);
     }
 
+    /// <summary>
+    /// Allows downloads only when initiated from the configured Control Plane origin
+    /// (including same-origin <c>blob:</c> exports such as .rdp and backup archives).
+    /// </summary>
+    internal static bool IsAllowedDownloadUri(string? rawUri, Uri? configuredDashboardUri)
+    {
+        if (configuredDashboardUri is null ||
+            string.IsNullOrWhiteSpace(rawUri) ||
+            !Uri.TryCreate(rawUri, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (string.Equals(uri.Scheme, "about", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return IsAllowedInAppNavigation(uri, configuredDashboardUri);
+    }
+
     private static bool IsSameAppOrigin(Uri a, Uri b)
     {
+        if (!string.IsNullOrEmpty(a.UserInfo) || !string.IsNullOrEmpty(b.UserInfo))
+        {
+            return false;
+        }
+
         var aHttp = string.Equals(a.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(a.Scheme, "https", StringComparison.OrdinalIgnoreCase);
         if (!aHttp || !string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase))

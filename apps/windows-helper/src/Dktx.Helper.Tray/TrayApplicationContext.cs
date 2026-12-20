@@ -69,7 +69,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             applyUpdateAsync: ApplyUpdateInternalAsync,
             getFolderSecurity: () => _config.AuditDataDirectory(),
             fixFolderSecurity: () => _config.EnforceUserOnlyDirectoryPermissions(),
-            eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternal, ct),
+            eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternalAsync, ct),
             resolveTicketPublicKeyAsync: ResolveServerTicketPublicKeyAsync);
         _server.Start();
 
@@ -129,25 +129,61 @@ public sealed class TrayApplicationContext : ApplicationContext
         return $"HVR.Remote.Pipe.{hash}";
     }
 
+    internal static NamedPipeServerStream CreateActivationPipeServer(
+        string pipeName,
+        PipeSecurity? pipeSecurity)
+    {
+        const PipeOptions serverOptions =
+            PipeOptions.Asynchronous |
+            PipeOptions.CurrentUserOnly |
+            PipeOptions.FirstPipeInstance;
+
+        return pipeSecurity is not null
+            ? NamedPipeServerStreamAcl.Create(
+                pipeName,
+                PipeDirection.In,
+                1,
+                PipeTransmissionMode.Byte,
+                serverOptions,
+                0,
+                0,
+                pipeSecurity)
+            : new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.In,
+                1,
+                PipeTransmissionMode.Byte,
+                serverOptions);
+    }
+
     public static bool TrySignalExistingInstanceToShow(string? scopeDirectory = null)
     {
-        try
+        var pipeName = BuildSingleInstancePipeName(scopeDirectory);
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            using var client = new NamedPipeClientStream(
-                ".",
-                BuildSingleInstancePipeName(scopeDirectory),
-                PipeDirection.Out,
-                PipeOptions.None);
-            client.Connect(750);
-            var payload = Encoding.UTF8.GetBytes("SHOW\n");
-            client.Write(payload, 0, payload.Length);
-            client.Flush();
-            return true;
+            try
+            {
+                using var client = new NamedPipeClientStream(
+                    ".",
+                    pipeName,
+                    PipeDirection.Out,
+                    PipeOptions.CurrentUserOnly);
+                client.Connect(350);
+                var payload = Encoding.UTF8.GetBytes("SHOW\n");
+                client.Write(payload, 0, payload.Length);
+                client.Flush();
+                return true;
+            }
+            catch
+            {
+                if (attempt < 2)
+                {
+                    Thread.Sleep(40);
+                }
+            }
         }
-        catch
-        {
-            return false;
-        }
+
+        return false;
     }
 
     /// <summary>
@@ -312,22 +348,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             try
             {
-                await using var server = pipeSecurity is not null
-                    ? NamedPipeServerStreamAcl.Create(
-                        pipeName,
-                        PipeDirection.In,
-                        1,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous,
-                        0,
-                        0,
-                        pipeSecurity)
-                    : new NamedPipeServerStream(
-                        pipeName,
-                        PipeDirection.In,
-                        1,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous);
+                await using var server = CreateActivationPipeServer(pipeName, pipeSecurity);
 
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
                 using var reader = new StreamReader(server, Encoding.UTF8);
@@ -640,7 +661,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort, EraseLocalDataInternal);
+        _pairingForm = new PairingSettingsForm(_config, _server.ListeningPort, EraseLocalDataInternalAsync);
         _pairingForm.FormClosed += (_, _) =>
         {
             _pairingForm = null;
@@ -652,27 +673,50 @@ public sealed class TrayApplicationContext : ApplicationContext
         _pairingForm.Show();
     }
 
-    private (bool Ok, string Message) EraseLocalDataInternal()
+    private async Task<(bool Ok, string Message)> EraseLocalDataInternalAsync()
     {
         try
         {
-            _mainWindow?.ForceCloseForExit();
+            var win = _mainWindow;
             _mainWindow = null;
             _keysForm?.Close();
+            if (win is not null)
+            {
+                await win.ForceCloseAndWaitForBrowserExitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
+            }
+
             _localServer.StopManagedServer();
             _vault.ClearAllKeys();
             var legacyWorkspaceDataDir = _config.GetLegacyWorkspaceServerDataDirectory();
-            var removed = _config.EraseAllLocalData();
+            var eraseResult = await Task.Run(() =>
+                _config.EraseAllLocalDataDetailed(retryTimeoutMs: 3000, retryIntervalMs: 100)).ConfigureAwait(true);
             if (_startupMenuItem is not null)
             {
                 _startupMenuItem.Checked = false;
             }
+
+            if (eraseResult.RemainingPaths.Count > 0)
+            {
+                var sample = string.Join(", ", eraseResult.RemainingPaths.Take(8));
+                var more = eraseResult.RemainingPaths.Count > 8
+                    ? $" (+{eraseResult.RemainingPaths.Count - 8} more)"
+                    : string.Empty;
+                ShowTrayBalloon(
+                    "HNMO VPS Remote (HVR)",
+                    $"Partial erase: removed {eraseResult.RemovedFiles} file(s), {eraseResult.RemainingPaths.Count} locked item(s) remain.",
+                    ToolTipIcon.Warning);
+                return (
+                    false,
+                    $"EN: Removed {eraseResult.RemovedFiles} local file(s), but {eraseResult.RemainingPaths.Count} item(s) remained locked (for example by WebView2/Edge): {sample}{more}. Close any open HVR/WebView2 windows and retry.\r\n" +
+                    $"VI: Đã xóa {eraseResult.RemovedFiles} file, nhưng còn {eraseResult.RemainingPaths.Count} mục đang bị khóa (ví dụ WebView2/Edge): {sample}{more}. Hãy đóng hết cửa sổ và thử lại.");
+            }
+
             ShowTrayBalloon(
                 "HNMO VPS Remote (HVR)",
-                $"Erased {removed} local file(s) (HVR, legacy dktx-helper, workspace ./data & local server DB/master.key). / Đã xóa {removed} file dữ liệu cục bộ.",
+                $"Erased {eraseResult.RemovedFiles} local file(s) (HVR, WebView2 profile, legacy dktx-helper, workspace ./data & local server DB/master.key). / Đã xóa {eraseResult.RemovedFiles} file dữ liệu cục bộ.",
                 ToolTipIcon.Info);
             var wsNote = string.IsNullOrWhiteSpace(legacyWorkspaceDataDir) ? string.Empty : $", {legacyWorkspaceDataDir}";
-            return (true, $"EN: Erased {removed} local file(s) across {_config.DataDirectory}, {_config.ManagedServerDataDirectory}, {_config.LegacyDataDirectory}{wsNote}.\r\nVI: Đã xóa {removed} file dữ liệu cục bộ (gồm thư mục cũ dktx-helper, dữ liệu workspace cũ và DB/master.key cục bộ).");
+            return (true, $"EN: Erased {eraseResult.RemovedFiles} local file(s) across {_config.DataDirectory}, {_config.ManagedWebViewDataDirectory}, {_config.ManagedServerDataDirectory}, {_config.LegacyDataDirectory}{wsNote}.\r\nVI: Đã xóa {eraseResult.RemovedFiles} file dữ liệu cục bộ (gồm hồ sơ WebView2, thư mục cũ dktx-helper, dữ liệu workspace cũ và DB/master.key cục bộ).");
         }
         catch (Exception ex)
         {
@@ -810,6 +854,31 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         return accepted;
+    }
+
+    private async Task<T> RunOnUiThreadAsync<T>(Func<Task<T>> asyncFunc, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<Task<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+        _uiContext.Post(_ =>
+        {
+            if (ct.IsCancellationRequested)
+            {
+                tcs.TrySetCanceled(ct);
+                return;
+            }
+
+            try
+            {
+                tcs.TrySetResult(asyncFunc());
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }, null);
+        var innerTask = await tcs.Task.ConfigureAwait(false);
+        return await innerTask.WaitAsync(ct).ConfigureAwait(false);
     }
 
     private Task<T> RunOnUiThreadAsync<T>(Func<T> func, CancellationToken ct)
