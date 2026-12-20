@@ -714,6 +714,59 @@ public sealed class HelperTraySecurityTests : IDisposable
         Assert.Contains("already been used", replayBody, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void HvrMainWindow_NavigationOriginGuard_AllowsConfiguredDashboardAndBlocksForeignOrigins()
+    {
+        var localDash = new Uri("http://localhost:3410/");
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://localhost:3410/#/guide"), localDash));
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://127.0.0.1:3410/api/auth/me"), localDash));
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("about:blank"), localDash));
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("blob:http://localhost:3410/1234-5678"), localDash));
+
+        // Different port, scheme, foreign host, file/javascript schemes must NEVER navigate inside app WebView2
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://127.0.0.1:8095/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://accounts.google.com/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://evil.example.org/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("file:///C:/Windows/win.ini"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("javascript:alert(1)"), localDash));
+
+        var tailDash = new Uri("https://hvr-ctrl.tailnet.ts.net:8443/");
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://hvr-ctrl.tailnet.ts.net:8443/#/instances/1"), tailDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://hvr-ctrl.tailnet.ts.net:8443/"), tailDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://other.tailnet.ts.net:8443/"), tailDash));
+    }
+
+    [Fact]
+    public void HelperConfigStore_ManagesWebViewDataDirectory_WithUserOnlyAclAndSingleInstancePipeName()
+    {
+        var hvrDir = Path.Combine(_tempRoot, "HVR-WebView-Acl");
+        var serverDataDir = Path.Combine(hvrDir, "server-data");
+        var store = new HelperConfigStore(hvrDir, new TestMockProtector(), legacyDataDirectory: string.Empty, serverDataDirectory: serverDataDir);
+
+        var wvDir = store.ManagedWebViewDataDirectory;
+        Assert.Equal(Path.GetFullPath(Path.Combine(hvrDir, "webview2")), wvDir);
+
+        var aclReport = store.EnforceUserOnlyDirectoryPermissions();
+        Assert.True(aclReport.UserOnly);
+        Assert.True(Directory.Exists(wvDir));
+
+        var cacheFile = Path.Combine(wvDir, "EBWebView", "test.dat");
+        Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
+        File.WriteAllText(cacheFile, "webview-cache-stub");
+
+        var p1 = TrayApplicationContext.BuildSingleInstancePipeName(@"C:\Apps\HVR\");
+        var p2 = TrayApplicationContext.BuildSingleInstancePipeName(@"c:\apps\hvr");
+        var p3 = TrayApplicationContext.BuildSingleInstancePipeName(@"C:\Apps\HVR-Other");
+        Assert.StartsWith("HVR.Remote.Pipe.", p1, StringComparison.Ordinal);
+        Assert.Equal(p1, p2);
+        Assert.NotEqual(p1, p3);
+
+        var removed = store.EraseAllLocalData();
+        Assert.True(removed >= 1);
+        Assert.False(File.Exists(cacheFile));
+        Assert.False(Directory.Exists(wvDir));
+    }
+
     private sealed class StubHnmoProbeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
         : HttpMessageHandler
     {

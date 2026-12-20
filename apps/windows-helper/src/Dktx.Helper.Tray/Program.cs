@@ -40,6 +40,11 @@ internal static class Program
         {
             if (!trayOnly)
             {
+                if (TrayApplicationContext.TrySignalExistingInstanceToShow())
+                {
+                    return;
+                }
+
                 var config = new HelperConfigStore(HelperConfigStore.GetDefaultDataDirectory(), new DpapiSecretProtector());
                 var url = config.GetDashboardUrl();
                 var answer = MessageBox.Show(
@@ -65,7 +70,7 @@ internal static class Program
 
         try
         {
-            using var context = new TrayApplicationContext(portOverride, openBrowserOnReady: !trayOnly);
+            using var context = new TrayApplicationContext(portOverride, openWindowOnReady: !trayOnly);
             Application.Run(context);
         }
         finally

@@ -96,6 +96,8 @@ public sealed class HelperConfigStore
 
     public string ManagedServerDataDirectory { get; }
 
+    public string ManagedWebViewDataDirectory => Path.Combine(DataDirectory, "webview2");
+
     public string VaultFilePath { get; }
 
     public string? GetLegacyWorkspaceServerDataDirectory()
@@ -454,6 +456,12 @@ public sealed class HelperConfigStore
                 out _);
         }
 
+        UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(
+            ManagedWebViewDataDirectory,
+            out _,
+            out _,
+            out _);
+
         StartupFolderSecurityReport = report;
         StartupAclWarningEn = ok ? null : errEn;
         StartupAclWarningVi = ok ? null : errVi;
@@ -506,8 +514,9 @@ public sealed class HelperConfigStore
                 }
             }
 
-            // Wipe separate managed Control Plane server data folder first if distinct from DataDirectory.
+            // Wipe separate managed Control Plane & WebView2 cache folders first, then DataDirectory.
             WipeCandidateRoot(ManagedServerDataDirectory, deleteEmptyLegacyDirectory: false);
+            WipeCandidateRoot(ManagedWebViewDataDirectory, deleteEmptyLegacyDirectory: false);
             WipeCandidateRoot(DataDirectory, deleteEmptyLegacyDirectory: false);
             WipeCandidateRoot(LegacyDataDirectory, deleteEmptyLegacyDirectory: true);
             WipeCandidateRoot(legacyWorkspaceDataDir, deleteEmptyLegacyDirectory: true);

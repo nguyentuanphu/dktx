@@ -2,10 +2,13 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO.Pipes;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Dktx.Helper.Core;
 
@@ -31,10 +34,12 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private ManageKeysForm? _keysForm;
     private PairingSettingsForm? _pairingForm;
+    private HvrMainWindow? _mainWindow;
     private ToolStripMenuItem? _startupMenuItem;
+    private readonly CancellationTokenSource _pipeCts = new();
     private int _disposed;
 
-    public TrayApplicationContext(int? cliPortOverride = null, bool openBrowserOnReady = false)
+    public TrayApplicationContext(int? cliPortOverride = null, bool openWindowOnReady = false)
     {
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         var protector = new DpapiSecretProtector();
@@ -77,7 +82,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             ContextMenuStrip = menu,
             Visible = true,
         };
-        _notifyIcon.DoubleClick += (_, _) => _ = OpenDashboardAsync(routeSuffix: null, interactiveErrors: true);
+        _notifyIcon.DoubleClick += (_, _) => _ = OpenAppWindowAsync(routeSuffix: null, interactiveErrors: true);
 
         if (_config.HasStartupAclWarning)
         {
@@ -87,7 +92,13 @@ public sealed class TrayApplicationContext : ApplicationContext
                 ToolTipIcon.Warning);
         }
 
-        _ = InitializeLocalBackendAsync(openBrowserOnReady);
+        if (openWindowOnReady)
+        {
+            EnsureMainWindowCreated().ShowAndFocus();
+        }
+
+        _ = RunActivationPipeListenerAsync(_pipeCts.Token);
+        _ = InitializeLocalBackendAsync(openWindowOnReady);
         _ = RunBackgroundUpdateCheckLoopAsync();
     }
 
@@ -102,6 +113,41 @@ public sealed class TrayApplicationContext : ApplicationContext
             .ToLowerInvariant();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..16];
         return $"Local\\HVR.Remote.{hash}";
+    }
+
+    /// <summary>
+    /// Computes a deterministic per-install named-pipe name so duplicate non-tray launches
+    /// can cleanly bring the existing HVR App Window to foreground.
+    /// </summary>
+    public static string BuildSingleInstancePipeName(string? scopeDirectory = null)
+    {
+        var target = string.IsNullOrWhiteSpace(scopeDirectory) ? AppContext.BaseDirectory : scopeDirectory;
+        var normalized = Path.GetFullPath(target)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            .ToLowerInvariant();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..16];
+        return $"HVR.Remote.Pipe.{hash}";
+    }
+
+    public static bool TrySignalExistingInstanceToShow(string? scopeDirectory = null)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(
+                ".",
+                BuildSingleInstancePipeName(scopeDirectory),
+                PipeDirection.Out,
+                PipeOptions.None);
+            client.Connect(750);
+            var payload = Encoding.UTF8.GetBytes("SHOW\n");
+            client.Write(payload, 0, payload.Length);
+            client.Flush();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -170,8 +216,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             Enabled = false,
         };
-        var openDashItem = new ToolStripMenuItem("Open Web Console (Dashboard)", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
-        var openSetupItem = new ToolStripMenuItem("Open Built-In Setup && Auto-Discovery", null, (_, _) => _ = OpenDashboardAsync("/#/guide", interactiveErrors: true));
+        var openWindowItem = new ToolStripMenuItem("Show HVR App Window", null, (_, _) => _ = OpenAppWindowAsync(null, interactiveErrors: true));
+        var openDashItem = new ToolStripMenuItem("Open Web Console in Browser", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
+        var openSetupItem = new ToolStripMenuItem("Open Built-In Setup && Auto-Discovery", null, (_, _) => _ = OpenAppWindowAsync("/#/guide", interactiveErrors: true));
         var openHnmoItem = new ToolStripMenuItem("Open Local HNMO Admin Panel (Auto-Detect)", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
         var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
         var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
@@ -213,6 +260,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.AddRange([
             statusItem,
             new ToolStripSeparator(),
+            openWindowItem,
             openDashItem,
             openSetupItem,
             openHnmoItem,
@@ -228,14 +276,91 @@ public sealed class TrayApplicationContext : ApplicationContext
         return menu;
     }
 
-    private async Task InitializeLocalBackendAsync(bool openBrowserOnReady)
+    private HvrMainWindow EnsureMainWindowCreated()
+    {
+        if (_mainWindow is not null && !_mainWindow.IsDisposed)
+        {
+            return _mainWindow;
+        }
+
+        _mainWindow = new HvrMainWindow(
+            _config.ManagedWebViewDataDirectory,
+            _trayIcon,
+            LaunchBrowserUrl,
+            ShowManageKeysDialog,
+            ShowPairingSettingsDialog,
+            () => ShowTrayBalloon(
+                "HNMO VPS Remote (HVR)",
+                "HVR is still running in the system tray. Double-click the tray icon anytime to re-open.",
+                ToolTipIcon.Info));
+        return _mainWindow;
+    }
+
+    private async Task RunActivationPipeListenerAsync(CancellationToken ct)
+    {
+        var pipeName = BuildSingleInstancePipeName();
+        using var identity = WindowsIdentity.GetCurrent();
+        var userSid = identity.User;
+        PipeSecurity? pipeSecurity = null;
+        if (userSid is not null)
+        {
+            pipeSecurity = new PipeSecurity();
+            pipeSecurity.AddAccessRule(new PipeAccessRule(userSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        }
+
+        while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+        {
+            try
+            {
+                await using var server = pipeSecurity is not null
+                    ? NamedPipeServerStreamAcl.Create(
+                        pipeName,
+                        PipeDirection.In,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        0,
+                        0,
+                        pipeSecurity)
+                    : new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.In,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous);
+
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                using var reader = new StreamReader(server, Encoding.UTF8);
+                var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                if (string.Equals(line?.Trim(), "SHOW", StringComparison.OrdinalIgnoreCase))
+                {
+                    _uiContext.Post(_ => _ = OpenAppWindowAsync(routeSuffix: null, interactiveErrors: true), null);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                await Task.Delay(250, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task InitializeLocalBackendAsync(bool openWindowOnReady)
     {
         var url = _config.GetDashboardUrl();
         if (!LocalServerManager.TryGetLocalDashboardPort(url, out var port))
         {
-            if (openBrowserOnReady)
+            if (openWindowOnReady)
             {
-                LaunchBrowserUrl(url);
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowAndFocus();
+                    _ = win.NavigateToDashboardAsync(url, url);
+                }, null);
             }
             return;
         }
@@ -244,16 +369,32 @@ public sealed class TrayApplicationContext : ApplicationContext
             port,
             _config.GetWorkspacePath(),
             _config.ManagedServerDataDirectory,
-            progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
+            progress =>
+            {
+                SetTrayTooltip($"HVR — {progress}");
+                _uiContext.Post(_ =>
+                {
+                    if (_mainWindow is not null && !_mainWindow.IsDisposed)
+                    {
+                        _mainWindow.SetLoadingMessage(progress);
+                    }
+                }, null);
+            }).ConfigureAwait(false);
 
         SetTrayTooltip(DefaultTrayTooltip());
 
         if (ok)
         {
             var (_, bootstrapRequired) = await LocalServerManager.ProbeControlPlaneAsync(port).ConfigureAwait(false);
-            if (openBrowserOnReady || bootstrapRequired)
+            if (openWindowOnReady || bootstrapRequired)
             {
-                LaunchBrowserUrl(bootstrapRequired ? $"{url.TrimEnd('/')}/#/guide" : url);
+                var target = bootstrapRequired ? $"{url.TrimEnd('/')}/#/guide" : url;
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowAndFocus();
+                    _ = win.NavigateToDashboardAsync(target, url);
+                }, null);
             }
             else
             {
@@ -270,18 +411,91 @@ public sealed class TrayApplicationContext : ApplicationContext
                     ToolTipIcon.Warning);
             }
 
-            if (openBrowserOnReady)
+            if (openWindowOnReady)
             {
                 _uiContext.Post(_ =>
                 {
-                    MessageBox.Show(
+                    var win = EnsureMainWindowCreated();
+                    win.ShowBackendErrorState(
+                        "Control Plane Offline",
                         $"Could not auto-start local HVR Control Plane:\r\n{msg}\r\n\r\nIf connecting to a remote VPS over Tailscale, set your https://*.ts.net Dashboard URL in Connection & Pairing Settings.",
-                        "HNMO VPS Remote (HVR)",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
+                        url);
+                    win.ShowAndFocus();
                 }, null);
             }
         }
+    }
+
+    private async Task OpenAppWindowAsync(string? routeSuffix, bool interactiveErrors)
+    {
+        var baseUrl = _config.GetDashboardUrl().TrimEnd('/');
+        if (!HelperConfigStore.IsSafeWebUrl(baseUrl))
+        {
+            if (interactiveErrors)
+            {
+                MessageBox.Show("Configured dashboard URL is invalid.", "HNMO VPS Remote (HVR)", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            return;
+        }
+
+        _uiContext.Post(_ =>
+        {
+            var win = EnsureMainWindowCreated();
+            win.ShowAndFocus();
+        }, null);
+
+        if (LocalServerManager.TryGetLocalDashboardPort(baseUrl, out var localPort))
+        {
+            var (ok, msg) = await _localServer.EnsureRunningAsync(
+                localPort,
+                _config.GetWorkspacePath(),
+                _config.ManagedServerDataDirectory,
+                progress =>
+                {
+                    SetTrayTooltip($"HVR — {progress}");
+                    _uiContext.Post(_ =>
+                    {
+                        if (_mainWindow is not null && !_mainWindow.IsDisposed)
+                        {
+                            _mainWindow.SetLoadingMessage(progress);
+                        }
+                    }, null);
+                }).ConfigureAwait(false);
+            SetTrayTooltip(DefaultTrayTooltip());
+
+            if (!ok)
+            {
+                if (!string.IsNullOrWhiteSpace(_localServer.LastMigrationWarningEn))
+                {
+                    ShowTrayBalloon(
+                        "HVR Data Migration Warning / Cảnh báo chuyển dữ liệu",
+                        $"{_localServer.LastMigrationWarningEn}\r\n{_localServer.LastMigrationWarningVi}",
+                        ToolTipIcon.Warning);
+                }
+
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowBackendErrorState(
+                        "Control Plane Offline",
+                        $"Control Plane is not reachable at {baseUrl}.\r\n{msg}",
+                        baseUrl);
+                    if (interactiveErrors)
+                    {
+                        win.ShowAndFocus();
+                    }
+                }, null);
+                return;
+            }
+        }
+
+        var finalUrl = string.IsNullOrEmpty(routeSuffix) ? baseUrl : $"{baseUrl}{routeSuffix}";
+        _uiContext.Post(_ =>
+        {
+            var win = EnsureMainWindowCreated();
+            win.ShowAndFocus();
+            _ = win.NavigateToDashboardAsync(finalUrl, baseUrl);
+        }, null);
     }
 
     private async Task OpenDashboardAsync(string? routeSuffix, bool interactiveErrors)
@@ -442,6 +656,8 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
+            _mainWindow?.ForceCloseForExit();
+            _mainWindow = null;
             _keysForm?.Close();
             _localServer.StopManagedServer();
             _vault.ClearAllKeys();
@@ -881,6 +1097,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void QuitApplication()
     {
+        _mainWindow?.ForceCloseForExit();
         ExitThread();
     }
 
@@ -888,6 +1105,17 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            try
+            {
+                _pipeCts.Cancel();
+            }
+            catch
+            {
+                // Ignore pipe cancellation races.
+            }
+            _pipeCts.Dispose();
+            _mainWindow?.ForceCloseForExit();
+            _mainWindow?.Dispose();
             try
             {
                 _server.DisposeAsync().AsTask().GetAwaiter().GetResult();

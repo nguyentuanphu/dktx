@@ -210,6 +210,10 @@ function main() {
     if (fs.existsSync(full)) copyTree(full, path.join(stageWin, winRel));
   }
   fs.copyFileSync(exePath, path.join(stageWin, 'HVR.exe'));
+  const loaderSibling = path.join(path.dirname(exePath), 'WebView2Loader.dll');
+  if (fs.existsSync(loaderSibling)) {
+    fs.copyFileSync(loaderSibling, path.join(stageWin, 'WebView2Loader.dll'));
+  }
 
   const standaloneExe = path.join(outDir, 'HVR.exe');
   const winZip = path.join(outDir, 'HVR-Windows-x64.zip');
