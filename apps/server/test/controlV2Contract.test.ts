@@ -36,6 +36,20 @@ interface JsonSchemaNode {
   minimum?: number;
   maximum?: number;
   format?: string;
+  oneOf?: JsonSchemaNode[];
+  $defs?: Record<string, JsonSchemaNode>;
+  $ref?: string;
+}
+
+function resolveSchemaRef(schema: JsonSchemaNode, rootSchema: JsonSchemaNode): JsonSchemaNode {
+  if (!schema.$ref) return schema;
+  const prefix = '#/$defs/';
+  if (schema.$ref.startsWith(prefix) && rootSchema.$defs) {
+    const key = schema.$ref.slice(prefix.length);
+    const resolved = rootSchema.$defs[key];
+    if (resolved) return resolved;
+  }
+  throw new Error(`Unsupported or missing JSON schema $ref: ${schema.$ref}`);
 }
 
 const ISO_DATE_TIME_RE =
@@ -56,10 +70,23 @@ function matchesSingleType(val: unknown, expectedType: string): boolean {
 
 export function validateAgainstSchema(
   value: unknown,
-  schema: JsonSchemaNode,
+  rawSchema: JsonSchemaNode,
   pointer = '$',
+  rootSchema: JsonSchemaNode = rawSchema,
 ): string[] {
+  const schema = resolveSchemaRef(rawSchema, rootSchema);
   const errors: string[] = [];
+
+  if (schema.oneOf) {
+    const branchErrors = schema.oneOf.map((branch) =>
+      validateAgainstSchema(value, branch, pointer, rootSchema),
+    );
+    const matching = branchErrors.filter((errs) => errs.length === 0).length;
+    if (matching !== 1) {
+      errors.push(`${pointer}: expected exactly 1 oneOf branch match, got ${matching}`);
+      return errors;
+    }
+  }
 
   if (schema.const !== undefined && value !== schema.const) {
     errors.push(`${pointer}: expected const ${JSON.stringify(schema.const)}, got ${JSON.stringify(value)}`);
@@ -98,7 +125,7 @@ export function validateAgainstSchema(
     }
     if (schema.items) {
       for (let i = 0; i < value.length; i += 1) {
-        errors.push(...validateAgainstSchema(value[i], schema.items, `${pointer}[${i}]`));
+        errors.push(...validateAgainstSchema(value[i], schema.items, `${pointer}[${i}]`, rootSchema));
       }
     }
   } else if (value !== null && typeof value === 'object') {
@@ -113,7 +140,7 @@ export function validateAgainstSchema(
     if (schema.properties) {
       for (const [k, propSchema] of Object.entries(schema.properties)) {
         if (Object.prototype.hasOwnProperty.call(obj, k)) {
-          errors.push(...validateAgainstSchema(obj[k], propSchema, `${pointer}.${k}`));
+          errors.push(...validateAgainstSchema(obj[k], propSchema, `${pointer}.${k}`, rootSchema));
         }
       }
       if (schema.additionalProperties === false) {
@@ -141,6 +168,7 @@ const CONTRACT_NAMES = [
   'restore',
   'status',
   'update',
+  'update-trigger',
 ] as const;
 
 test('All 11 control-v2 fixtures validate strictly against their JSON schemas', () => {
@@ -187,11 +215,19 @@ test('All 11 control-v2 fixtures validate strictly against their JSON schemas', 
   assert.ok(
     validateAgainstSchema({ ...errorFixture, extraLeak: 'stack trace' }, errorSchema).length > 0,
   );
-  for (const code of ['invalid_name', 'invalid_pairing_code', 'pairing_expired']) {
+  for (const code of [
+    'invalid_name',
+    'invalid_pairing_code',
+    'pairing_expired',
+    'invalid_role',
+    'device_not_found',
+    'not_found',
+    'backup_in_progress',
+  ]) {
     assert.deepEqual(
       validateAgainstSchema({ ...errorFixture, error: code }, errorSchema),
       [],
-      `Expected unified pairing error code "${code}" to validate against error.schema.json`,
+      `Expected error code "${code}" to validate against error.schema.json`,
     );
   }
 });
@@ -242,7 +278,7 @@ test('HnmoBridgeClient mockMode produces control-v2 schema-valid payloads across
   const updateCheck = await client.checkUpdate(target, true);
   assert.deepEqual(validateAgainstSchema(updateCheck, loadSchema('update')), []);
   const updateRun = await client.triggerUpdate(target);
-  assert.deepEqual(validateAgainstSchema(updateRun, loadSchema('update')), []);
+  assert.deepEqual(validateAgainstSchema(updateRun, loadSchema('update-trigger')), []);
 
   const hwMaint = await client.setMaintenance(target, { enabled: true });
   assert.deepEqual(validateAgainstSchema(hwMaint, loadSchema('host-window')), []);

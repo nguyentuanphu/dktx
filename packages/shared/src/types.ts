@@ -488,15 +488,19 @@ export type ControlV2ErrorCode =
   | 'insufficient_role'
   | 'invalid_realm'
   | 'invalid_log_file'
+  | 'invalid_role'
   | 'invalid_backup_filename'
   | 'invalid_minutes'
   | 'invalid_json'
   | 'confirmation_required'
   | 'launcher_disabled'
   | 'operation_not_found'
+  | 'device_not_found'
   | 'backup_not_found'
+  | 'not_found'
   | 'update_in_progress'
   | 'restore_in_progress'
+  | 'backup_in_progress'
   | 'install_id_choice_required'
   | 'restore_missing_realms'
   | 'backup_failed'
@@ -623,7 +627,7 @@ export interface ControlV2BackupCreateResponse {
     sizeBytes: number;
     createdSydney: string;
     hasDatabaseDump: boolean;
-    databases: string[];
+    databases: string[] | null;
   };
   summary: {
     totalKept: number;
@@ -662,6 +666,12 @@ export interface ControlV2UpdateResponse {
   percent: number;
   message: string | null;
   offerSigned: boolean;
+}
+
+export interface ControlV2UpdateTriggerResponse {
+  apiVersion: 'v2';
+  ok: true;
+  message: string;
 }
 
 export interface ControlV2EmergencyLockResponse {

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2UpdateTriggerResponse",
+  "type": "object",
+  "required": ["apiVersion", "ok", "message"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "ok": { "const": true },
+    "message": { "type": "string" }
+  }
+}

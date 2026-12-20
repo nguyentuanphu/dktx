@@ -5,8 +5,8 @@
   "required": ["apiVersion", "locked", "databaseKeptUp", "maintenanceRealms", "stoppedRealms", "errors"],
   "properties": {
     "apiVersion": { "const": "v2" },
-    "locked": { "const": true },
-    "databaseKeptUp": { "const": true },
+    "locked": { "type": "boolean" },
+    "databaseKeptUp": { "type": "boolean" },
     "maintenanceRealms": {
       "type": "array",
       "items": { "enum": ["s6", "s9", "arena", "classic"] }

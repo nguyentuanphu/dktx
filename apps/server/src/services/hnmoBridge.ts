@@ -15,6 +15,7 @@ import {
   type ControlV2ScheduledRestartState,
   type ControlV2StatusResponse,
   type ControlV2UpdateResponse,
+  type ControlV2UpdateTriggerResponse,
   type HnmoControlStatus,
   type HnmoPairingRedeemResult,
   type HnmoRealmStatus,
@@ -869,11 +870,10 @@ export class HnmoBridgeClient {
     }
 
     if (method === 'POST' && path === '/api/control/v2/update') {
-      const res: ControlV2UpdateResponse = {
-        ...state.updateState,
-        state: 'idle',
-        percent: 100,
-        message: 'Update triggered cleanly on v2 mock bridge.',
+      const res: ControlV2UpdateTriggerResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        message: 'The update started.',
       };
       return res as T;
     }
@@ -1301,8 +1301,8 @@ export class HnmoBridgeClient {
     );
   }
 
-  triggerUpdate(target: HnmoBridgeTarget): Promise<ControlV2UpdateResponse> {
-    return this.requestJson<ControlV2UpdateResponse>(
+  triggerUpdate(target: HnmoBridgeTarget): Promise<ControlV2UpdateTriggerResponse> {
+    return this.requestJson<ControlV2UpdateTriggerResponse>(
       target,
       'POST',
       '/api/control/v2/update',
