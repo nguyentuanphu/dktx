@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import net from 'node:net';
+import { Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -1079,6 +1081,131 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
     steadyBytes += (chunk as Buffer).byteLength;
   }
   assert.equal(steadyBytes, 32);
+
+  // Pull-based backpressure: 4 MiB body into a slow 16 KiB sink must complete without hanging at 64 KiB
+  const fourMibBytes = 4 * 1024 * 1024;
+  const chunkSize = 64 * 1024;
+  const sourcePayload = randomBytes(fourMibBytes);
+  const expectedHash = createHash('sha256').update(sourcePayload).digest('hex');
+
+  const slowSinkClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    maxBackupDownloadBytes: fourMibBytes + 1024,
+    backupBodyTimeoutMs: 2_000,
+    backupTotalTimeoutMs: 15_000,
+    fetchFn: async () => {
+      let offset = 0;
+      const bodyStream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (offset >= sourcePayload.byteLength) {
+            ctrl.close();
+            return;
+          }
+          const end = Math.min(offset + chunkSize, sourcePayload.byteLength);
+          ctrl.enqueue(sourcePayload.subarray(offset, end));
+          offset = end;
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'content-length': String(fourMibBytes),
+        },
+      });
+    },
+  });
+
+  const backpressureOpened = await slowSinkClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  let receivedBytes = 0;
+  const sinkHash = createHash('sha256');
+  const slowSink = new Writable({
+    highWaterMark: 16 * 1024,
+    write(chunk: Buffer, _encoding, cb) {
+      receivedBytes += chunk.byteLength;
+      sinkHash.update(chunk);
+      setTimeout(cb, 1);
+    },
+  });
+  await pipeline(backpressureOpened.stream, slowSink);
+  assert.equal(receivedBytes, fourMibBytes);
+  assert.equal(sinkHash.digest('hex'), expectedHash);
+
+  // Overall download deadline terminates both continuous slow streams and stalled-sink backpressure
+  const totalDeadlineClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 120,
+    backupTotalTimeoutMs: 55,
+    fetchFn: async (_url, init) => {
+      let stopped = false;
+      init?.signal?.addEventListener('abort', () => {
+        stopped = true;
+      });
+      const bodyStream = new ReadableStream<Uint8Array>({
+        async pull(ctrl) {
+          if (stopped) return;
+          await delay(15);
+          if (stopped) return;
+          ctrl.enqueue(new Uint8Array(32 * 1024).fill(0x41));
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+
+  const deadlineOpened = await totalDeadlineClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of deadlineOpened.stream) {
+        // Consume until overall deadline hits
+      }
+    },
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504 &&
+      /overall deadline/i.test(err.message),
+  );
+
+  let upstreamAbortedOnFrozenSink = false;
+  const frozenSinkClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 2_000,
+    backupTotalTimeoutMs: 50,
+    fetchFn: async (_url, init) => {
+      init?.signal?.addEventListener('abort', () => {
+        upstreamAbortedOnFrozenSink = true;
+      });
+      const bodyStream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          ctrl.enqueue(new Uint8Array(64 * 1024).fill(0x42));
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+
+  const frozenOpened = await frozenSinkClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  const frozenSink = new Writable({
+    highWaterMark: 16 * 1024,
+    write(_chunk, _encoding, _cb) {
+      // Intentionally never invoke callback so Readable push() stops returning true
+    },
+  });
+  await assert.rejects(
+    () => pipeline(frozenOpened.stream, frozenSink),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504,
+  );
+  assert.equal(upstreamAbortedOnFrozenSink, true);
 });
 
 test('SshTicketService enforces single-use consumption, TTL expiration, and private-mesh policy', () => {

@@ -92,6 +92,7 @@ export function createApp(
     allowedTailnetSuffix: config.tailnetSuffix,
     maxBackupDownloadBytes: config.hnmoBackupMaxBytes,
     backupBodyTimeoutMs: config.hnmoBackupBodyTimeoutMs,
+    backupTotalTimeoutMs: config.hnmoBackupTotalTimeoutMs,
   });
   const syncWorker = new SyncWorker(
     repos,
