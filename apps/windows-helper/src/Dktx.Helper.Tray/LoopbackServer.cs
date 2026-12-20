@@ -15,6 +15,7 @@ public enum HelperConsentKind
 {
     Rdp,
     Ssh,
+    ImportSshKey,
     AdminTunnel,
     SelfUpdate,
     EraseLocalData,
@@ -279,6 +280,22 @@ public sealed class LoopbackServer : IAsyncDisposable
                  string.Equals(path, "/api/keys", StringComparison.OrdinalIgnoreCase)))
             {
                 await WriteJsonAsync(netStream, 200, new { keys = _vault.ListKeys() }, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                (string.Equals(path, "/keys/import", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(path, "/api/keys/import", StringComparison.OrdinalIgnoreCase)))
+            {
+                await HandleImportKeyAsync(netStream, req, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                (string.Equals(path, "/keys/delete", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(path, "/api/keys/delete", StringComparison.OrdinalIgnoreCase)))
+            {
+                await HandleDeleteKeyAsync(netStream, req, allowedOrigin, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -559,6 +576,89 @@ public sealed class LoopbackServer : IAsyncDisposable
 
         await _launchRdpAsync(clean, rdpContent, ct).ConfigureAwait(false);
         await WriteJsonAsync(stream, 200, new { ok = true, message = "RDP launched via local Windows Helper." }, allowedOrigin, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleImportKeyAsync(
+        Stream stream,
+        ParsedHttpRequest req,
+        string? allowedOrigin,
+        CancellationToken ct)
+    {
+        ImportKeyPayload? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<ImportKeyPayload>(req.Body, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(stream, 400, new { error = "Invalid JSON payload." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(req.Body);
+        }
+
+        if (payload is null || string.IsNullOrWhiteSpace(payload.Label) || string.IsNullOrWhiteSpace(payload.PrivateKeyContent))
+        {
+            await WriteJsonAsync(stream, 400, new { error = "label and privateKeyContent are required." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var cleanLabel = payload.Label.Trim();
+        var consent = await _requestConsentAsync(
+            new HelperConsentRequest(
+                HelperConsentKind.ImportSshKey,
+                allowedOrigin ?? "local",
+                cleanLabel,
+                "127.0.0.1",
+                ListeningPort,
+                Environment.UserName,
+                "hvr-dpapi-vault"),
+            ct).ConfigureAwait(false);
+
+        if (!consent)
+        {
+            await WriteJsonAsync(stream, 403, new { error = "User denied saving SSH key to Windows Helper DPAPI vault." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            var meta = _vault.ImportKey(cleanLabel, payload.PrivateKeyContent, payload.Passphrase);
+            await WriteJsonAsync(stream, 201, new { ok = true, key = meta }, allowedOrigin, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await WriteJsonAsync(stream, 400, new { error = ex.Message }, allowedOrigin, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandleDeleteKeyAsync(
+        Stream stream,
+        ParsedHttpRequest req,
+        string? allowedOrigin,
+        CancellationToken ct)
+    {
+        DeleteKeyPayload? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<DeleteKeyPayload>(req.Body, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(stream, 400, new { error = "Invalid JSON payload." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (payload is null || string.IsNullOrWhiteSpace(payload.Id))
+        {
+            await WriteJsonAsync(stream, 400, new { error = "Key id is required." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var deleted = _vault.DeleteKey(payload.Id);
+        await WriteJsonAsync(stream, deleted ? 200 : 404, new { ok = deleted }, allowedOrigin, ct).ConfigureAwait(false);
     }
 
     private async Task HandleProbeAsync(
@@ -1237,6 +1337,14 @@ public sealed class LoopbackServer : IAsyncDisposable
     private sealed record ProbePayload(
         [property: JsonPropertyName("host")] string Host,
         [property: JsonPropertyName("port")] int Port);
+
+    private sealed record ImportKeyPayload(
+        [property: JsonPropertyName("label")] string Label,
+        [property: JsonPropertyName("privateKeyContent")] string PrivateKeyContent,
+        [property: JsonPropertyName("passphrase")] string? Passphrase);
+
+    private sealed record DeleteKeyPayload(
+        [property: JsonPropertyName("id")] string Id);
 
     private sealed record AdminTunnelPayload(
         [property: JsonPropertyName("instanceId")] string? InstanceId,

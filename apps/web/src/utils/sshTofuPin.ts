@@ -95,6 +95,16 @@ export function buildAuthorizedKeysInstallCommand(publicKeyOpenSsh: string): str
   return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '${escaped}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
 }
 
+/**
+ * Generates an idempotent POSIX command to append a new device key once connected with an existing key
+ * without creating duplicate lines in `~/.ssh/authorized_keys`.
+ */
+export function buildAppendNewKeyCommand(publicKeyOpenSsh: string): string {
+  const clean = publicKeyOpenSsh.replace(/[\r\n]+/g, ' ').trim();
+  const escaped = clean.replace(/'/g, "'\\''");
+  return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF '${escaped}' ~/.ssh/authorized_keys || echo '${escaped}' >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys && echo "__HVR_KEY_ADDED__"`;
+}
+
 export function buildCredentialFreeRdpFilename(displayName: string, instanceId: string): string {
   const slug = displayName
     .toLowerCase()

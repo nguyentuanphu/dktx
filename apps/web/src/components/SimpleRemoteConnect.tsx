@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import {
   canPerform,
   isPrivateMeshHost,
+  type HelperKeyMetadata,
   type HelperRdpLaunchRequest,
   type StepUpProof,
   type UserProfile,
@@ -17,19 +18,39 @@ import {
   type BrowserSsh2Session,
   type SshHostKeyInfo,
 } from '../utils/browserSsh2';
+import { hasGuideBeenUsed, markGuideUsed } from '../utils/collapsePrefs';
 import {
+  deleteImportedSshKey,
+  getImportedSshKeyMetadata,
   getOrCreateDeviceSshIdentity,
+  importDeviceSshKey,
   rotateDeviceSshIdentity,
+  unlockImportedSshIdentityAfter2Fa,
   type DeviceSshIdentity,
+  type ImportedSshKeyMetadata,
 } from '../utils/deviceSshKey';
+import { buildSignedHelperWsUrl } from '../utils/helperWsAuth';
 import {
+  detectOsKindFromInstance,
+  getDefaultUsernameForOsKind,
+  type SimpleOsKind,
+} from '../utils/osSelection';
+import {
+  SshKeyImportError,
+  SUPPORTED_SSH_KEY_TYPES_SUMMARY_EN,
+  SUPPORTED_SSH_KEY_TYPES_SUMMARY_VI,
+} from '../utils/sshKeyParser';
+import {
+  buildAppendNewKeyCommand,
   buildAuthorizedKeysInstallCommand,
   buildCredentialFreeRdpFilename,
   evaluateSshHostKeyTofu,
   writePinnedSshHostKey,
   type SshHostPinRecord,
 } from '../utils/sshTofuPin';
+import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
+import { OsFirstPicker } from './OsFirstPicker';
 import { SafeSecretInput } from './SafeSecretInput';
 import { StepUpDialog } from './StepUpDialog';
 
@@ -42,6 +63,7 @@ export interface SimpleRemoteConnectProps {
 }
 
 type SshUiState = 'idle' | 'connecting' | 'connected' | 'closed' | 'error';
+type SshKeySourceMode = 'device' | 'existing';
 
 type HostKeyPromptState =
   | {
@@ -87,10 +109,13 @@ function getSafeStorage(): Storage | null {
 }
 
 /**
- * Simple Mode "Kết nối" panel (Screens 9a Linux Phone Browser SSH2 & 9b Windows RDP Phase A).
- * - Linux: browser-resident non-extractable keypair, 2FA-gated single-use ticket (<=60s),
- *   strict TOFU host-key pinning, 15m idle disconnect, Phone Touch Keybar, and 1-tap `ssh://` fallback.
- * - Windows: 2FA-gated RDP intent returning credential-less `rdp://` + `.rdp` download + HVR helper loopback.
+ * Simple Mode "Kết nối / Vào máy" panel (Screens 9a Linux & 9b Windows):
+ * - OS-first picker (`"Máy này chạy gì? Windows / Ubuntu / Linux khác"` auto-selected with `"Đổi"` link).
+ * - Distinct `"Khoá SSH (để vào máy Linux)"` identity (emerald accent) so never confused with Oracle API keys.
+ * - Offers BOTH `"Tạo khoá mới trên thiết bị này"` and `"Dùng khoá SSH có sẵn"` (paste/file pick + passphrase,
+ *   encrypted on-device in HVR DPAPI or WebCrypto IndexedDB behind 2FA, showing only fingerprint), plus
+ *   `"Thêm khoá mới vào máy"` migration once connected.
+ * - Long/wide blocks collapsed by default (`Xem thêm / Thu gọn`), zero horizontal overflow at `390 px`.
  */
 export function SimpleRemoteConnect({
   instance,
@@ -100,10 +125,18 @@ export function SimpleRemoteConnect({
   helperPairingToken = '',
 }: SimpleRemoteConnectProps) {
   const { bi } = useSimpleMode();
-  const isWindows = instance.osType === 'windows';
+
+  // Item 4: Choose OS first, auto-selected from Oracle image with 1-tap "Đổi"
+  const [selectedOs, setSelectedOs] = useState<SimpleOsKind>(() => detectOsKindFromInstance(instance));
+  const [customSshUser, setCustomSshUser] = useState<string>(() => instance.sshUsername?.trim() || '');
+  const isWindows = selectedOs === 'windows';
+  const sshUser = useMemo(() => {
+    if (customSshUser.trim()) return customSshUser.trim();
+    return getDefaultUsernameForOsKind(selectedOs);
+  }, [customSshUser, selectedOs]);
+
   const privateHost = useMemo(() => resolvePrivateHost(instance), [instance]);
   const meshReady = Boolean(privateHost);
-  const sshUser = instance.sshUsername?.trim() || 'ubuntu';
   const sshPort = instance.sshPort || 22;
 
   const canSsh = canPerform(user.role, 'instance:ssh');
@@ -113,9 +146,26 @@ export function SimpleRemoteConnect({
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<unknown>(null);
 
-  // Device key state (Linux)
+  // Item 3: Device key vs Existing key
+  const [keySourceMode, setKeySourceMode] = useState<SshKeySourceMode>('device');
   const [deviceIdentity, setDeviceIdentity] = useState<DeviceSshIdentity | null>(null);
-  const [showPublicKeyCmd, setShowPublicKeyCmd] = useState(false);
+  const [importedMeta, setImportedMeta] = useState<ImportedSshKeyMetadata | null>(null);
+  const [helperKeys, setHelperKeys] = useState<HelperKeyMetadata[]>([]);
+  const [selectedHelperKeyId, setSelectedHelperKeyId] = useState<string>('');
+  const [helperPairedReady, setHelperPairedReady] = useState(false);
+
+  // Ephemeral import inputs (cleared from RAM immediately on import/cancel)
+  const [showImportForm, setShowImportForm] = useState(false);
+  const [importLabel, setImportLabel] = useState('Oracle SSH Key');
+  const [importKeyText, setImportKeyText] = useState('');
+  const [importPassphrase, setImportPassphrase] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [importErr, setImportErr] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Migration ("Thêm khoá mới vào máy") once connected with existing key
+  const [connectedUsingExisting, setConnectedUsingExisting] = useState(false);
+  const [confirmAppendOpen, setConfirmAppendOpen] = useState(false);
   const [keyBusy, setKeyBusy] = useState(false);
 
   // Step-up 2FA state
@@ -123,7 +173,7 @@ export function SimpleRemoteConnect({
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [stepUpError, setStepUpError] = useState<string | null>(null);
 
-  // Linux Browser SSH2 state
+  // Linux Browser SSH2 / Helper PTY state
   const [sshState, setSshState] = useState<SshUiState>('idle');
   const [sshStatusMsg, setSshStatusMsg] = useState<string | null>(null);
   const [ctrlArmed, setCtrlArmed] = useState(false);
@@ -141,8 +191,14 @@ export function SimpleRemoteConnect({
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const sessionRef = useRef<BrowserSsh2Session | null>(null);
+  const helperWsRef = useRef<WebSocket | null>(null);
   const ctrlArmedRef = useRef(false);
   const terminalMounted = !isWindows && sshState !== 'idle';
+
+  useEffect(() => {
+    setSelectedOs(detectOsKindFromInstance(instance));
+    setCustomSshUser(instance.sshUsername?.trim() || '');
+  }, [instance]);
 
   useEffect(() => {
     ctrlArmedRef.current = ctrlArmed;
@@ -156,14 +212,62 @@ export function SimpleRemoteConnect({
         if (active) setDeviceIdentity(id);
       })
       .catch(() => {
-        // Handled lazily when connecting if WebCrypto fails.
+        // Handled cleanly on connect attempt.
       });
+    void getImportedSshKeyMetadata()
+      .then((meta) => {
+        if (active) setImportedMeta(meta);
+      })
+      .catch(() => {
+        // Ignore if IndexedDB unavailable.
+      });
+
+    const token = helperPairingToken.trim();
+    if (token.length >= 16) {
+      void fetch(`http://127.0.0.1:${helperPort}/keys`, {
+        headers: { 'X-Dktx-Pairing-Token': token },
+      })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const body = (await res.json()) as { keys?: HelperKeyMetadata[] };
+          if (!active) return;
+          setHelperPairedReady(true);
+          const keys = Array.isArray(body.keys) ? body.keys : [];
+          setHelperKeys(keys);
+          if (keys.length > 0) setSelectedHelperKeyId((prev) => prev || keys[0]!.id);
+        })
+        .catch(() => {
+          if (active) setHelperPairedReady(false);
+        });
+    } else if (helperBridge) {
+      void helperBridge
+        .listKeys()
+        .then((keys) => {
+          if (!active || keys.length === 0) return;
+          setHelperPairedReady(true);
+          setHelperKeys(keys);
+          setSelectedHelperKeyId((prev) => prev || keys[0]!.id);
+        })
+        .catch(() => {
+          // Optional PC helper.
+        });
+    }
+
     return () => {
       active = false;
     };
-  }, [isWindows]);
+  }, [isWindows, helperPort, helperPairingToken, helperBridge]);
 
-  // Mount xterm once when Linux terminal surface opens; do not dispose on sshState transitions.
+  const sendActiveTerminalInput = (data: string) => {
+    const hws = helperWsRef.current;
+    if (hws && hws.readyState === WebSocket.OPEN) {
+      hws.send(JSON.stringify({ type: 'input', data }));
+      return;
+    }
+    sessionRef.current?.sendInput(data);
+  };
+
+  // Mount xterm once when Linux terminal opens; keep alive across state transitions
   useEffect(() => {
     if (!terminalMounted) return;
     const hostEl = terminalHostRef.current;
@@ -195,15 +299,20 @@ export function SimpleRemoteConnect({
       if (ctrlArmedRef.current && data.length === 1) {
         const upper = data.toUpperCase().charCodeAt(0);
         if (upper >= 64 && upper <= 95) {
-          sessionRef.current?.sendInput(String.fromCharCode(upper - 64));
+          sendActiveTerminalInput(String.fromCharCode(upper - 64));
           ctrlArmedRef.current = false;
           setCtrlArmed(false);
           return;
         }
       }
-      sessionRef.current?.sendInput(data);
+      sendActiveTerminalInput(data);
     });
     const onResizeDisp = term.onResize(({ cols, rows }) => {
+      const hws = helperWsRef.current;
+      if (hws && hws.readyState === WebSocket.OPEN) {
+        hws.send(JSON.stringify({ type: 'resize', cols, rows }));
+        return;
+      }
       sessionRef.current?.resize(cols, rows);
     });
     const handleFit = () => {
@@ -224,6 +333,14 @@ export function SimpleRemoteConnect({
       onResizeDisp.dispose();
       sessionRef.current?.close();
       sessionRef.current = null;
+      if (helperWsRef.current) {
+        try {
+          helperWsRef.current.close(1000, 'Terminal unmounted');
+        } catch {
+          // ignore
+        }
+        helperWsRef.current = null;
+      }
       fitAddon.dispose();
       term.dispose();
       termRef.current = null;
@@ -244,16 +361,22 @@ export function SimpleRemoteConnect({
       : `ssh://${userPart}@${privateHost}:${sshPort}`;
   }, [privateHost, sshUser, sshPort]);
 
+  const handleOsKindChanged = (nextOs: SimpleOsKind) => {
+    setSelectedOs(nextOs);
+    setCustomSshUser(getDefaultUsernameForOsKind(nextOs));
+    setNotice(null);
+    setErr(null);
+  };
+
   const handleCopyText = async (text: string, okMsg: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setNotice(okMsg);
     } catch {
-      setShowPublicKeyCmd(true);
       setNotice(
         bi(
-          'Trình duyệt chặn tự chép — hãy chạm giữ đoạn lệnh bên dưới để sao chép thủ công.',
-          'Clipboard access was blocked — press and hold the command box below to copy manually.',
+          'Trình duyệt chặn tự chép — hãy mở khung chi tiết và chạm giữ để sao chép.',
+          'Clipboard blocked — expand details below to copy manually.',
         ),
       );
     }
@@ -268,8 +391,8 @@ export function SimpleRemoteConnect({
       setDeviceIdentity(next);
       setNotice(
         bi(
-          'Đã tạo khóa SSH mới gắn trên thiết bị này. Hãy chạy lại lệnh thêm khóa vào VPS.',
-          'Generated a new device-bound SSH keypair. Run the install command on the VPS to trust it.',
+          'Đã tạo Khoá SSH mới trên thiết bị này. Hãy chép lệnh và thêm vào VPS.',
+          'Generated a new device-bound SSH keypair. Run the install command on your VPS.',
         ),
       );
     } catch (e) {
@@ -277,6 +400,111 @@ export function SimpleRemoteConnect({
     } finally {
       setKeyBusy(false);
     }
+  };
+
+  const handleFilePick = async (file: File | undefined) => {
+    if (!file) return;
+    setImportErr(null);
+    try {
+      const text = await file.text();
+      setImportKeyText(text);
+      if (!importLabel.trim() || importLabel === 'Oracle SSH Key') {
+        setImportLabel(file.name.slice(0, 60));
+      }
+    } catch {
+      setImportErr(bi('Không đọc được tệp khóa đã chọn.', 'Could not read selected key file.'));
+    }
+  };
+
+  const handleSaveImportedKey = async () => {
+    setImportBusy(true);
+    setImportErr(null);
+    setErr(null);
+    setNotice(null);
+
+    const rawKey = importKeyText;
+    const rawPass = importPassphrase;
+    const labelText = importLabel.trim() || 'Oracle SSH Key';
+
+    try {
+      const token = helperPairingToken.trim();
+      if (helperPairedReady && token.length >= 16) {
+        const res = await fetch(`http://127.0.0.1:${helperPort}/keys/import`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Dktx-Pairing-Token': token,
+          },
+          body: JSON.stringify({
+            label: labelText,
+            privateKeyContent: rawKey,
+            ...(rawPass ? { passphrase: rawPass } : {}),
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          key?: HelperKeyMetadata;
+          error?: string;
+        };
+        if (!res.ok || !json.key) {
+          throw new Error(json.error || `HVR Helper từ chối lưu khóa (HTTP ${res.status}).`);
+        }
+        setHelperKeys((prev) => [json.key!, ...prev]);
+        setSelectedHelperKeyId(json.key.id);
+        setImportKeyText('');
+        setImportPassphrase('');
+        setShowImportForm(false);
+        setNotice(
+          bi(
+            `Đã mã hóa DPAPI và lưu khóa "${json.key.label}" ngay trên Windows PC này (chỉ hiện dấu vân tay).`,
+            `Encrypted and saved "${json.key.label}" inside HVR Windows DPAPI vault.`,
+          ),
+        );
+        return;
+      }
+
+      // Phone / Browser path: parse in RAM, store non-extractably in WebCrypto/IndexedDB behind 2FA
+      const meta = await importDeviceSshKey(labelText, rawKey, rawPass || undefined);
+      setImportedMeta(meta);
+      setImportKeyText('');
+      setImportPassphrase('');
+      setShowImportForm(false);
+      setNotice(
+        bi(
+          `Đã mã hóa khóa "${meta.label}" trong WebCrypto trên thiết bị này (khóa chỉ mở khi xác nhận 2FA; không bao giờ tải lên máy chủ).`,
+          `Encrypted "${meta.label}" in on-device WebCrypto IndexedDB behind 2FA unlock (never uploaded).`,
+        ),
+      );
+    } catch (e) {
+      if (e instanceof SshKeyImportError) {
+        setImportErr(e.message);
+      } else {
+        setImportErr(e instanceof Error ? e.message : bi('Không nhập được khóa SSH.', 'Failed to import SSH key.'));
+      }
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleDeleteImportedKey = async () => {
+    setErr(null);
+    setNotice(null);
+    const token = helperPairingToken.trim();
+    if (helperPairedReady && token.length >= 16 && selectedHelperKeyId) {
+      await fetch(`http://127.0.0.1:${helperPort}/keys/delete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Dktx-Pairing-Token': token,
+        },
+        body: JSON.stringify({ id: selectedHelperKeyId }),
+      }).catch(() => {});
+      setHelperKeys((prev) => prev.filter((k) => k.id !== selectedHelperKeyId));
+      setSelectedHelperKeyId('');
+    }
+    await deleteImportedSshKey();
+    setImportedMeta(null);
+    setShowImportForm(false);
+    setNotice(bi('Đã xóa khóa SSH đã nhập khỏi thiết bị này.', 'Removed imported SSH key from this device.'));
   };
 
   const verifyHostKeyWithTofu = (info: SshHostKeyInfo): Promise<boolean> => {
@@ -318,12 +546,12 @@ export function SimpleRemoteConnect({
     if (seq === 'PASTE') {
       try {
         const clip = await navigator.clipboard.readText();
-        if (clip) sessionRef.current?.sendInput(clip);
+        if (clip) sendActiveTerminalInput(clip);
       } catch {
         setNotice(
           bi(
             'Trình duyệt không cho đọc bộ nhớ tạm — hãy chạm giữ vào màn hình lệnh rồi chọn Dán.',
-            'Clipboard paste blocked — long-press inside the terminal to paste.',
+            'Clipboard paste blocked — long-press inside terminal to paste.',
           ),
         );
       }
@@ -332,13 +560,27 @@ export function SimpleRemoteConnect({
     }
     if (ctrlArmedRef.current && seq.length === 1) {
       const upper = seq.toUpperCase().charCodeAt(0);
-      sessionRef.current?.sendInput(String.fromCharCode(upper - 64));
+      sendActiveTerminalInput(String.fromCharCode(upper - 64));
       ctrlArmedRef.current = false;
       setCtrlArmed(false);
     } else {
-      sessionRef.current?.sendInput(seq);
+      sendActiveTerminalInput(seq);
     }
     termRef.current?.focus();
+  };
+
+  const handleConfirmAppendDeviceKey = () => {
+    if (!deviceIdentity) return;
+    const cmd = buildAppendNewKeyCommand(deviceIdentity.publicKeyOpenSsh);
+    sendActiveTerminalInput(`${cmd}\r`);
+    setConfirmAppendOpen(false);
+    setKeySourceMode('device');
+    setNotice(
+      bi(
+        'Đã gửi lệnh thêm Khoá SSH mới của thiết bị này vào ~/.ssh/authorized_keys! Từ lần sau bạn có thể vào bằng khoá thiết bị, không cần file cũ.',
+        'Appended this device SSH key to ~/.ssh/authorized_keys! You can use this device key next time without the old key file.',
+      ),
+    );
   };
 
   const handleConfirmStepUp = async (proof: StepUpProof) => {
@@ -351,6 +593,7 @@ export function SimpleRemoteConnect({
       if (isWindows) {
         const data = await api.rdpLaunchIntent(instance.id, { fullScreen: fullScreenRdp }, proof);
         setRdpResult(data);
+        markGuideUsed('rdp-phone-guide');
         setHelperMsg(null);
         setStepUpOpen(false);
 
@@ -376,34 +619,97 @@ export function SimpleRemoteConnect({
               );
             }
           } catch {
-            // Optional on phone or when desktop helper is closed; mobile rdp:// + .rdp cards remain active.
+            // Optional desktop helper; phone links stay visible.
           }
-        } else if (helperBridge) {
-          // Do not fail mobile RDP flow if helper is absent.
-          setHelperMsg(null);
         }
         return;
       }
 
-      // Linux Phone Browser SSH2 over 2FA-gated /ws/ssh-tunnel
-      const identity = deviceIdentity ?? (await getOrCreateDeviceSshIdentity());
-      setDeviceIdentity(identity);
+      // Linux Path A: If user chose existing key AND stored in Windows Helper DPAPI vault
+      const token = helperPairingToken.trim();
+      if (keySourceMode === 'existing' && helperPairedReady && token.length >= 16 && selectedHelperKeyId) {
+        const helperWsUrl = await buildSignedHelperWsUrl(helperPort, token);
+        setStepUpOpen(false);
+        sessionRef.current?.close();
+        helperWsRef.current?.close();
+        setConnectedUsingExisting(true);
+        setSshState('connecting');
+        setSshStatusMsg(bi('Đang kết nối qua khoá DPAPI trên HVR.exe…', 'Connecting via HVR DPAPI key…'));
+
+        window.setTimeout(() => {
+          try {
+            fitAddonRef.current?.fit();
+          } catch {
+            // ignore
+          }
+          const cols = termRef.current?.cols ?? 80;
+          const rows = termRef.current?.rows ?? 24;
+          termRef.current?.reset();
+          termRef.current?.writeln(`\x1b[36m[HVR DPAPI]\x1b[0m Connecting to ${sshUser}@${privateHost}…`);
+
+          const ws = new WebSocket(helperWsUrl);
+          ws.binaryType = 'arraybuffer';
+          helperWsRef.current = ws;
+          ws.onopen = () => {
+            ws.send(
+              JSON.stringify({
+                instanceId: instance.id,
+                displayName: instance.displayName,
+                host: privateHost,
+                port: sshPort,
+                username: sshUser,
+                keyId: selectedHelperKeyId,
+                cols,
+                rows,
+              }),
+            );
+            setSshState('connected');
+            setSshStatusMsg(bi('Đã kết nối SSH qua khoá DPAPI an toàn.', 'Connected via local DPAPI SSH key.'));
+            termRef.current?.focus();
+          };
+          ws.onmessage = (ev) => {
+            if (typeof ev.data === 'string') termRef.current?.write(ev.data);
+            else if (ev.data instanceof ArrayBuffer) {
+              termRef.current?.write(new TextDecoder().decode(new Uint8Array(ev.data)));
+            }
+          };
+          ws.onerror = () => {
+            setSshState('error');
+            setErr(new Error('Không kết nối được với HVR Helper trên máy Windows.'));
+          };
+          ws.onclose = (ev) => {
+            helperWsRef.current = null;
+            setSshState((p) => (p === 'error' ? p : 'closed'));
+            setSshStatusMsg(ev.reason || 'Phiên SSH đã đóng.');
+          };
+        }, 30);
+        return;
+      }
+
+      // Linux Path B: Browser SSH2 over 2FA-gated /ws/ssh-tunnel (works on both Phone and PC!)
+      const activeIdentity =
+        keySourceMode === 'existing'
+          ? await unlockImportedSshIdentityAfter2Fa()
+          : (deviceIdentity ?? (await getOrCreateDeviceSshIdentity()));
+      if (keySourceMode === 'device') setDeviceIdentity(activeIdentity);
+
       const issued = await api.createSshTicket(instance.id, proof);
       const wsUrl = api.getSshWebSocketUrl(instance.id, issued.ticket, issued.wsPath);
 
       setStepUpOpen(false);
       sessionRef.current?.close();
+      helperWsRef.current?.close();
+      setConnectedUsingExisting(keySourceMode === 'existing');
       setSshState('connecting');
       setSshStatusMsg(
         bi('Đang mở đường truyền SSH2 qua mạng riêng…', 'Opening SSH2 tunnel over private mesh…'),
       );
 
-      // Wait one paint frame so terminal container mounts when sshState transitions from idle.
       window.setTimeout(() => {
         try {
           fitAddonRef.current?.fit();
         } catch {
-          // Ignore fit before layout.
+          // ignore
         }
         const cols = termRef.current?.cols ?? 80;
         const rows = termRef.current?.rows ?? 24;
@@ -417,12 +723,10 @@ export function SimpleRemoteConnect({
           username: sshUser,
           cols,
           rows,
-          deviceIdentity: identity,
+          deviceIdentity: activeIdentity,
           onVerifyHostKey: verifyHostKeyWithTofu,
           onPublicKeyRejected: promptOneTimePassword,
-          onBannerDetected: (banner) => {
-            setSshStatusMsg(`${bi('Phản hồi máy chủ', 'SSH banner')}: ${banner}`);
-          },
+          onBannerDetected: (banner) => setSshStatusMsg(`${bi('Phản hồi máy chủ', 'SSH banner')}: ${banner}`),
           onStatus: (msg) => setSshStatusMsg(msg),
           onConnected: () => {
             setSshState('connected');
@@ -434,9 +738,7 @@ export function SimpleRemoteConnect({
             );
             termRef.current?.focus();
           },
-          onData: (chunk) => {
-            termRef.current?.write(chunk);
-          },
+          onData: (chunk) => termRef.current?.write(chunk),
           onError: (e) => {
             setSshState('error');
             setSshStatusMsg(null);
@@ -477,15 +779,35 @@ export function SimpleRemoteConnect({
     );
   };
 
+  const activeExistingKeyMeta =
+    helperPairedReady && selectedHelperKeyId
+      ? helperKeys.find((k) => k.id === selectedHelperKeyId) ?? null
+      : importedMeta;
+
+  const canLaunchSshNow =
+    meshReady &&
+    canSsh &&
+    sshState !== 'connecting' &&
+    (keySourceMode === 'device' || Boolean(activeExistingKeyMeta));
+
+  const rdpGuideFirstTime = !hasGuideBeenUsed('rdp-phone-guide');
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      {/* Item 4: Choose OS first, auto-selected with 1-tap "Đổi" link */}
+      <OsFirstPicker
+        value={selectedOs}
+        onChange={handleOsKindChanged}
+        autoDetected={true}
+      />
+
       <section className="sm-card">
         <div className="sm-page-head">
-          <div>
+          <div style={{ minWidth: 0 }}>
             <strong style={{ fontSize: 16 }}>
               {isWindows
                 ? bi('Mở màn hình Windows (RDP)', 'Open Windows Screen (RDP)')
-                : bi('Kết nối cửa sổ lệnh Linux (SSH2)', 'Connect Linux Shell (SSH2)')}
+                : bi('Vào máy Linux (SSH2)', 'Enter Linux Shell (SSH2)')}
             </strong>
             <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
               <span className={meshReady ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-warn'}>
@@ -493,8 +815,9 @@ export function SimpleRemoteConnect({
                   ? bi('● Sẵn sàng qua mạng riêng', '● Ready over Tailscale')
                   : bi('● Chưa bật / chưa gắn Tailscale', '● Tailscale address missing')}
               </span>
-              {privateHost && (
-                <span className="dktx-badge dktx-badge-neutral">{privateHost}</span>
+              {privateHost && <span className="dktx-badge dktx-badge-neutral">{privateHost}</span>}
+              {!isWindows && (
+                <span className="dktx-badge dktx-badge-info">User: {sshUser}</span>
               )}
             </div>
           </div>
@@ -505,13 +828,13 @@ export function SimpleRemoteConnect({
           open={helpOpen}
           viText={
             isWindows
-              ? 'Sau khi xác nhận mã 2FA, bạn có thể bấm Mở thẳng app Windows App trên điện thoại hoặc tải file .rdp sạch (không bao giờ lưu mật khẩu).'
-              : 'Khóa SSH được tạo và giữ cứng trong thiết bị này, không bao giờ gửi lên máy chủ. Lần đầu mở lệnh, bạn xác nhận dấu vân tay máy chủ để chống giả mạo.'
+              ? 'Sau khi xác nhận mã 2FA, bạn mở thẳng app Windows App trên điện thoại hoặc tải file .rdp sạch (không bao giờ lưu mật khẩu).'
+              : 'Trên Linux, bạn dùng Khoá SSH (khác Khoá API Oracle). Bạn có thể tạo khoá mới ngay trên thiết bị hoặc nhập file .key cũ mà Oracle đã cho tải lúc tạo máy.'
           }
           enText={
             isWindows
               ? 'After 2FA step-up, launch Microsoft Windows App directly via rdp:// or download a credential-less .rdp file over Tailscale.'
-              : 'Your SSH private key is non-extractable and stays strictly on this device. Host fingerprints are pinned with strict TOFU verification.'
+              : 'Linux uses an SSH key (different from the Oracle API key). Generate a device-bound key or import your existing Oracle .key file encrypted on this device.'
           }
         />
 
@@ -522,12 +845,13 @@ export function SimpleRemoteConnect({
           <div className="sm-impact-box">
             ⚠{' '}
             {bi(
-              'Máy này chưa có địa chỉ Tailscale hoặc IP mạng riêng. Hãy vào Thiết lập -> Tự tìm máy qua Tailscale trước khi kết nối.',
+              'Máy này chưa có địa chỉ Tailscale hoặc IP mạng riêng. Hãy vào Thiết lập -> Quét máy qua Tailscale trước khi kết nối.',
               'No Tailscale or private-mesh address is recorded for this machine yet. Run Discovery in Setup first.',
             )}
           </div>
         )}
 
+        {/* Strictly either Windows OR Linux steps — never side by side */}
         {isWindows ? (
           <>
             <label className="dktx-checkbox">
@@ -551,31 +875,12 @@ export function SimpleRemoteConnect({
               🪟 {bi('Mở màn hình Windows', 'Open Windows Screen')}
             </button>
 
-            {!canRdp && (
-              <p className="sm-page-desc" style={{ marginTop: 0 }}>
-                {bi(
-                  'Tài khoản Xem (Viewer) không được phép mở màn hình Windows.',
-                  'Viewer accounts cannot open Windows RDP sessions.',
-                )}
-              </p>
-            )}
-
             {helperMsg && <div className="sm-safe-note">💻 {helperMsg}</div>}
 
             {rdpResult && (
-              <div
-                style={{
-                  border: '1px solid var(--border-strong)',
-                  borderRadius: 12,
-                  padding: 12,
-                  background: 'rgba(15, 23, 42, 0.72)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 10,
-                }}
-              >
+              <div className="sm-power-box">
                 <strong style={{ fontSize: 14 }}>
-                  📱 {bi('Mở trên điện thoại (Microsoft Windows App)', 'Open on Phone (Windows App)')}
+                  📱 {bi('Mở trên điện thoại (Windows App)', 'Open on Phone (Windows App)')}
                 </strong>
                 <div className="sm-btn-grid-2">
                   <a href={rdpResult.rdpUri} className="sm-btn sm-btn-primary">
@@ -585,35 +890,80 @@ export function SimpleRemoteConnect({
                     ⬇ {bi('Tải file .rdp', 'Download .rdp')}
                   </button>
                 </div>
-                <ol className="sm-checklist">
-                  <li>
-                    {bi(
-                      'Cài ứng dụng "Windows App" (Microsoft) từ App Store hoặc CH Play.',
-                      'Install Microsoft "Windows App" from App Store or Google Play.',
-                    )}
-                  </li>
-                  <li>
-                    {bi(
-                      'Bật công tắc Tailscale sang màu xanh trên điện thoại.',
-                      'Turn on Tailscale (green switch) on this device.',
-                    )}
-                  </li>
-                  <li>
-                    {bi(
-                      `Bấm "Mở Windows App" hoặc chạm file .rdp vừa tải, rồi gõ mật khẩu user "${rdpResult.intent.username}" trong app (dktx không lưu mật khẩu).`,
-                      `Tap "Launch App" or open the .rdp file, then enter Windows credentials for "${rdpResult.intent.username}" inside Windows App.`,
-                    )}
-                  </li>
-                </ol>
+                <CollapsibleBlock
+                  storageKey={`rdp-phone-guide-${instance.id}`}
+                  summary={bi('Hướng dẫn 3 bước mở Windows App', '3-step Windows App guide')}
+                  defaultExpanded={rdpGuideFirstTime}
+                >
+                  <ol className="sm-checklist">
+                    <li>
+                      {bi(
+                        'Cài ứng dụng "Windows App" (Microsoft) từ App Store / CH Play.',
+                        'Install Microsoft "Windows App" from App Store / Play Store.',
+                      )}
+                    </li>
+                    <li>
+                      {bi(
+                        'Bật công tắc Tailscale sang màu xanh trên điện thoại.',
+                        'Turn on Tailscale (green switch).',
+                      )}
+                    </li>
+                    <li>
+                      {bi(
+                        `Bấm "Mở Windows App" hoặc mở file .rdp rồi nhập mật khẩu user "${rdpResult.intent.username}" trong app (dktx không lưu mật khẩu).`,
+                        `Tap "Launch App" or open the .rdp file, then enter Windows credentials for "${rdpResult.intent.username}" inside Windows App.`,
+                      )}
+                    </li>
+                  </ol>
+                </CollapsibleBlock>
               </div>
             )}
           </>
         ) : (
           <>
+            {/* Linux user override (for Ubuntu / Linux khác / custom user) */}
+            <CollapsibleBlock
+              storageKey={`ssh-user-${instance.id}`}
+              summary={bi(`Tài khoản Linux đang dùng: ${sshUser}`, `Linux username: ${sshUser}`)}
+              defaultExpanded={false}
+            >
+              <div className="dktx-field">
+                <label className="dktx-label" htmlFor="sm-ssh-user">
+                  {bi(
+                    'Tên đăng nhập Linux (Ubuntu mặc định là ubuntu, Oracle Linux là opc):',
+                    'Linux SSH username (ubuntu for Ubuntu, opc for Oracle Linux):',
+                  )}
+                </label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    id="sm-ssh-user"
+                    className="dktx-input dktx-mono"
+                    value={sshUser}
+                    onChange={(e) => setCustomSshUser(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="sm-chip-btn"
+                    onClick={() => setCustomSshUser('ubuntu')}
+                  >
+                    ubuntu
+                  </button>
+                  <button
+                    type="button"
+                    className="sm-chip-btn"
+                    onClick={() => setCustomSshUser('opc')}
+                  >
+                    opc
+                  </button>
+                </div>
+              </div>
+            </CollapsibleBlock>
+
+            {/* Primary Connect CTA */}
             <button
               type="button"
               className="sm-btn sm-btn-primary"
-              disabled={!meshReady || !canSsh || sshState === 'connecting'}
+              disabled={!canLaunchSshNow}
               onClick={() => {
                 setStepUpError(null);
                 setStepUpOpen(true);
@@ -622,10 +972,22 @@ export function SimpleRemoteConnect({
               💻{' '}
               {sshState === 'connecting'
                 ? bi('Đang kết nối SSH2…', 'Connecting SSH2…')
-                : sshState === 'connected'
-                  ? bi('Mở phiên lệnh mới (SSH2)', 'Reconnect SSH2')
-                  : bi('Mở cửa sổ lệnh (SSH2 qua mạng riêng)', 'Open SSH2 Shell (Private Mesh)')}
+                : keySourceMode === 'existing'
+                  ? bi('Mở cửa sổ lệnh bằng khóa có sẵn (2FA)', 'Open Shell with Imported Key (2FA)')
+                  : sshState === 'connected'
+                    ? bi('Mở phiên lệnh mới (SSH2)', 'Reconnect SSH2')
+                    : bi('Mở cửa sổ lệnh (SSH2 qua mạng riêng)', 'Open SSH2 Shell (Private Mesh)')}
             </button>
+
+            {keySourceMode === 'existing' && !activeExistingKeyMeta && (
+              <div className="sm-impact-box">
+                🗝{' '}
+                {bi(
+                  'Hãy chọn hoặc dán file Khoá SSH cũ bên dưới trước khi mở cửa sổ lệnh.',
+                  'Import or paste your existing SSH key file below before opening the shell.',
+                )}
+              </div>
+            )}
 
             {sshStatusMsg && (
               <div className="sm-page-desc" style={{ marginTop: 0 }}>
@@ -639,12 +1001,6 @@ export function SimpleRemoteConnect({
                 <strong style={{ fontSize: 15 }}>
                   🔐 {bi('Xác nhận dấu vân tay máy chủ (lần đầu)', 'Verify Host Fingerprint (First Use)')}
                 </strong>
-                <p className="sm-page-desc" style={{ marginTop: 0 }}>
-                  {bi(
-                    `Máy chủ ${privateHost}:${sshPort} gửi dấu vân tay (${hostPrompt.info.algorithm}):`,
-                    `Host ${privateHost}:${sshPort} presented (${hostPrompt.info.algorithm}):`,
-                  )}
-                </p>
                 <pre className="sm-code-box">{hostPrompt.info.fingerprintSha256}</pre>
                 <div className="sm-btn-grid-2">
                   <button
@@ -653,17 +1009,11 @@ export function SimpleRemoteConnect({
                     onClick={() => {
                       const prompt = hostPrompt;
                       setHostPrompt(null);
-                      writePinnedSshHostKey(
-                        getSafeStorage(),
-                        instance.id,
-                        privateHost,
-                        sshPort,
-                        prompt.info,
-                      );
+                      writePinnedSshHostKey(getSafeStorage(), instance.id, privateHost, sshPort, prompt.info);
                       prompt.resolve(true);
                     }}
                   >
-                    ✓ {bi('Tin cậy & lưu lại', 'Trust & Pin Host')}
+                    ✓ {bi('Tin cậy & lưu lại', 'Trust & Pin')}
                   </button>
                   <button
                     type="button"
@@ -687,18 +1037,13 @@ export function SimpleRemoteConnect({
                 </h3>
                 <p className="sm-plain-alert-desc">
                   {bi(
-                    'Có thể có máy giả mạo trên đường truyền, hoặc bạn vừa cài lại mới hệ điều hành VPS. Nếu không chắc, hãy ngắt kết nối ngay.',
-                    'Another host may be impersonating your server, or the VPS was reinstalled. Disconnect unless you expected this change.',
+                    'Có thể có máy giả mạo, hoặc bạn vừa cài lại mới hệ điều hành VPS. Nếu không chắc, hãy ngắt kết nối ngay.',
+                    'Another host may be impersonating your server, or the VPS was reinstalled. Disconnect unless expected.',
                   )}
                 </p>
-                <div style={{ fontSize: 12, color: '#cbd5e1' }}>
-                  {bi('Đã lưu trước đó', 'Pinned before')}:
-                </div>
-                <pre className="sm-code-box">{hostPrompt.pinned.fingerprintSha256}</pre>
-                <div style={{ fontSize: 12, color: '#fecaca' }}>
-                  {bi('Vừa nhận được', 'Received now')}:
-                </div>
-                <pre className="sm-code-box">{hostPrompt.received.fingerprintSha256}</pre>
+                <pre className="sm-code-box">
+                  {`${bi('Đã lưu', 'Pinned')}: ${hostPrompt.pinned.fingerprintSha256}\n${bi('Vừa nhận', 'Received')}: ${hostPrompt.received.fingerprintSha256}`}
+                </pre>
                 <label className="dktx-checkbox">
                   <input
                     type="checkbox"
@@ -731,13 +1076,7 @@ export function SimpleRemoteConnect({
                     onClick={() => {
                       const prompt = hostPrompt;
                       setHostPrompt(null);
-                      writePinnedSshHostKey(
-                        getSafeStorage(),
-                        instance.id,
-                        privateHost,
-                        sshPort,
-                        prompt.received,
-                      );
+                      writePinnedSshHostKey(getSafeStorage(), instance.id, privateHost, sshPort, prompt.received);
                       prompt.resolve(true);
                     }}
                   >
@@ -747,20 +1086,14 @@ export function SimpleRemoteConnect({
               </div>
             )}
 
-            {/* Transient one-shot password prompt ONLY if VPS rejected device publickey */}
+            {/* One-shot password prompt ONLY if publickey rejected */}
             {passwordPrompt && (
               <div className="sm-card" style={{ borderColor: '#f59e0b' }}>
                 <strong style={{ fontSize: 14.5 }}>
-                  🔑 {bi('VPS chưa có khóa thiết bị này', 'VPS does not recognize device key yet')}
+                  🔑 {bi('VPS chưa nhận khóa vừa dùng', 'VPS did not accept this SSH key yet')}
                 </strong>
-                <p className="sm-page-desc" style={{ marginTop: 0 }}>
-                  {bi(
-                    'Bạn có thể nhập mật khẩu dùng 1 lần (không lưu lại) để vào và dán lệnh thêm khóa, hoặc Hủy rồi chép lệnh bên dưới.',
-                    'Optionally enter a one-time password (held only in memory, never saved) or Cancel and install your public key.',
-                  )}
-                </p>
                 <SafeSecretInput
-                  label={bi('Mật khẩu SSH tạm (1 lần)', 'One-time SSH password')}
+                  label={bi('Mật khẩu SSH tạm (1 lần, không lưu)', 'One-time SSH password (RAM only)')}
                   value={oneTimePassword}
                   onChange={setOneTimePassword}
                   placeholder={bi('Nhập mật khẩu VPS…', 'Enter VPS password…')}
@@ -796,7 +1129,7 @@ export function SimpleRemoteConnect({
               </div>
             )}
 
-            {/* Interactive xterm + Phone Touch Keybar when active or previously started */}
+            {/* Interactive xterm + Phone Touch Keybar + "Thêm khoá mới vào máy" once connected with existing key */}
             {sshState !== 'idle' && (
               <div
                 style={{
@@ -848,12 +1181,61 @@ export function SimpleRemoteConnect({
                     Esc
                   </button>
                 </div>
+
+                {/* Item 3 Migration CTA: once connected via old/existing key, append this device key */}
+                {sshState === 'connected' && connectedUsingExisting && deviceIdentity && (
+                  <div className="sm-safe-note" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {!confirmAppendOpen ? (
+                      <>
+                        <div>
+                          <strong>🔑 {bi('Đã vào bằng khóa cũ!', 'Connected with existing key!')}</strong>{' '}
+                          {bi(
+                            'Bạn có thể thêm luôn khóa mới của thiết bị này vào VPS để lần sau không cần file khóa cũ.',
+                            'Append this device key now so next logins work without carrying the old key file.',
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="sm-btn sm-btn-primary"
+                          onClick={() => setConfirmAppendOpen(true)}
+                        >
+                          🔑 {bi('Thêm khoá mới vào máy', 'Add new device key to VPS')}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <strong>{bi('Xác nhận gắn khoá mới của thiết bị này?', 'Confirm appending new device key?')}</strong>
+                        <div style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+                          {deviceIdentity.algorithm} · {deviceIdentity.fingerprintSha256}
+                        </div>
+                        <div className="sm-btn-grid-2">
+                          <button
+                            type="button"
+                            className="sm-btn sm-btn-primary"
+                            onClick={handleConfirmAppendDeviceKey}
+                          >
+                            ✓ {bi('Xác nhận thêm khoá', 'Confirm Add')}
+                          </button>
+                          <button
+                            type="button"
+                            className="sm-btn"
+                            onClick={() => setConfirmAppendOpen(false)}
+                          >
+                            {bi('Để sau', 'Not now')}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {sshState === 'connected' && (
                   <button
                     type="button"
                     className="sm-btn sm-btn-danger"
                     onClick={() => {
                       sessionRef.current?.close();
+                      helperWsRef.current?.close();
                       setSshState('closed');
                     }}
                   >
@@ -863,7 +1245,6 @@ export function SimpleRemoteConnect({
               </div>
             )}
 
-            {/* 1-tap external SSH app fallback link */}
             {meshReady && (
               <a href={sshAppUri} className="sm-btn">
                 📱 {bi('Mở bằng ứng dụng SSH', 'Open in external SSH App')}
@@ -873,65 +1254,229 @@ export function SimpleRemoteConnect({
         )}
       </section>
 
-      {/* Linux On-Device Non-Extractable SSH Key Card */}
+      {/* Item 2 & 3: Distinct Emerald/Cyan SSH Key card ("Khoá SSH (để vào máy Linux)") */}
       {!isWindows && (
-        <section className="sm-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <strong style={{ fontSize: 14.5 }}>
-              🔐 {bi('Khóa SSH riêng của thiết bị này', 'This Device SSH Key')}
-            </strong>
-            <span className="dktx-badge dktx-badge-ok" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
-              {deviceIdentity?.nonExtractable
-                ? bi('Khóa cứng thiết bị', 'Non-extractable')
-                : bi('Chỉ trên thiết bị', 'Device-only')}
-            </span>
+        <section className="sm-card" style={{ borderColor: 'rgba(16, 185, 129, 0.42)' }}>
+          <div className="sm-key-ssh-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong style={{ fontSize: 14.5, color: '#a7f3d0' }}>
+                🔐 {bi('Khoá SSH (để vào máy Linux)', '🔐 SSH Key (to log into Linux)')}
+              </strong>
+              <span className="dktx-badge dktx-badge-ok" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+                {bi('Chỉ trên thiết bị', 'Device-only')}
+              </span>
+            </div>
+            <div className="dktx-hint" style={{ color: '#cbd5e1' }}>
+              {bi(
+                'Dùng để đăng nhập vào cửa sổ lệnh Linux (khác với Khoá API Oracle lúc thêm tài khoản).',
+                'Used only to enter your Linux shell (separate from the Oracle API key).',
+              )}
+            </div>
           </div>
-          <p
-            className="sm-page-desc"
-            style={{ marginTop: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
-          >
-            {deviceIdentity
-              ? `${deviceIdentity.algorithm} · ${deviceIdentity.fingerprintSha256}`
-              : bi('Đang tạo khóa thiết bị…', 'Initializing device key…')}
-          </p>
-          {deviceIdentity && (
+
+          <div className="sm-btn-grid-2">
+            <button
+              type="button"
+              className={`sm-chip-btn${keySourceMode === 'device' ? ' active' : ''}`}
+              style={{ width: '100%' }}
+              onClick={() => setKeySourceMode('device')}
+            >
+              ✨ {bi('Tạo khoá mới trên thiết bị này', 'New key on this device')}
+            </button>
+            <button
+              type="button"
+              className={`sm-chip-btn${keySourceMode === 'existing' ? ' active' : ''}`}
+              style={{ width: '100%' }}
+              onClick={() => setKeySourceMode('existing')}
+            >
+              🗝 {bi('Dùng khoá SSH có sẵn', 'Use existing SSH key')}
+            </button>
+          </div>
+
+          {keySourceMode === 'device' ? (
+            deviceIdentity && (
+              <>
+                <div className="sm-btn-grid-2">
+                  <button
+                    type="button"
+                    className="sm-btn"
+                    onClick={() =>
+                      void handleCopyText(
+                        authInstallCommand,
+                        bi(
+                          'Đã chép lệnh thêm Khoá SSH — dán vào VPS một lần.',
+                          'Copied SSH key command — run once on VPS.',
+                        ),
+                      )
+                    }
+                  >
+                    📋 {bi('Chép lệnh thêm khóa vào VPS', 'Copy VPS key command')}
+                  </button>
+                  <button
+                    type="button"
+                    className="sm-btn"
+                    disabled={keyBusy}
+                    onClick={() => void handleRotateDeviceKey()}
+                  >
+                    🔄 {bi('Đổi khóa thiết bị', 'Rotate Key')}
+                  </button>
+                </div>
+
+                {/* Item 1: Fingerprint & full key/command collapsed by default */}
+                <CollapsibleBlock
+                  storageKey={`ssh-device-key-${instance.id}`}
+                  summary={bi('Chi tiết dấu vân tay & lệnh cài khóa', 'Fingerprint & key install command')}
+                  badgeText={deviceIdentity.algorithm}
+                  defaultExpanded={false}
+                >
+                  <div style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                    <strong>Fingerprint:</strong> {deviceIdentity.fingerprintSha256}
+                  </div>
+                  <pre className="sm-code-box">{authInstallCommand}</pre>
+                </CollapsibleBlock>
+              </>
+            )
+          ) : (
             <>
-              <div className="sm-btn-grid-2">
-                <button
-                  type="button"
-                  className="sm-btn"
-                  onClick={() =>
-                    void handleCopyText(
-                      authInstallCommand,
-                      bi(
-                        'Đã chép lệnh thêm khóa công khai — hãy dán vào VPS một lần.',
-                        'Copied install command — run it once on your VPS.',
-                      ),
-                    )
-                  }
-                >
-                  📋 {bi('Chép lệnh thêm khóa vào VPS', 'Copy VPS key command')}
-                </button>
-                <button
-                  type="button"
-                  className="sm-btn"
-                  disabled={keyBusy}
-                  onClick={() => void handleRotateDeviceKey()}
-                >
-                  🔄 {bi('Đổi khóa thiết bị', 'Rotate Key')}
-                </button>
+              <div className="sm-help-box" style={{ padding: '9px 11px' }}>
+                💡{' '}
+                {bi(
+                  'Khóa có sẵn là file .key / .pem mà Oracle cho bạn tải về lúc mới tạo máy trên Oracle Cloud.',
+                  'This is the private .key / .pem file Oracle had you download when creating the VM.',
+                )}
               </div>
-              <button
-                type="button"
-                className="sm-chip-btn"
-                style={{ alignSelf: 'flex-start' }}
-                onClick={() => setShowPublicKeyCmd((v) => !v)}
-              >
-                {showPublicKeyCmd
-                  ? bi('Ẩn lệnh cài khóa', 'Hide key command')
-                  : bi('Hiện lệnh cài khóa công khai', 'Show public key command')}
-              </button>
-              {showPublicKeyCmd && <pre className="sm-code-box">{authInstallCommand}</pre>}
+
+              {activeExistingKeyMeta && !showImportForm ? (
+                <div className="sm-power-box">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 13.5 }}>✓ {activeExistingKeyMeta.label}</strong>
+                    <span className="dktx-badge dktx-badge-ok" style={{ whiteSpace: 'nowrap' }}>
+                      {helperPairedReady && selectedHelperKeyId
+                        ? 'HVR DPAPI Vault'
+                        : bi('WebCrypto · Mở bằng 2FA', 'WebCrypto · 2FA')}
+                    </span>
+                  </div>
+                  <div className="dktx-hint" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                    {activeExistingKeyMeta.algorithm} · {activeExistingKeyMeta.fingerprintSha256}
+                  </div>
+                  <div className="sm-btn-grid-2">
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      onClick={() => setShowImportForm(true)}
+                    >
+                      {bi('Đổi sang khóa khác', 'Replace key')}
+                    </button>
+                    <button
+                      type="button"
+                      className="sm-btn sm-btn-danger"
+                      onClick={() => void handleDeleteImportedKey()}
+                    >
+                      🗑 {bi('Xóa khóa đã nhập', 'Delete key')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {importErr && (
+                    <div className="sm-plain-alert">
+                      <p className="sm-plain-alert-desc">{importErr}</p>
+                    </div>
+                  )}
+
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".key,.pem,.txt,*"
+                    style={{ display: 'none' }}
+                    onChange={(e) => void handleFilePick(e.target.files?.[0])}
+                  />
+
+                  <div className="sm-btn-grid-2">
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      📂 {bi('Chọn file .key / .pem', 'Pick .key / .pem file')}
+                    </button>
+                    {activeExistingKeyMeta && (
+                      <button
+                        type="button"
+                        className="sm-btn"
+                        onClick={() => {
+                          setShowImportForm(false);
+                          setImportKeyText('');
+                          setImportPassphrase('');
+                          setImportErr(null);
+                        }}
+                      >
+                        {bi('Hủy', 'Cancel')}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="dktx-field">
+                    <label className="dktx-label" htmlFor="sm-import-key-label">
+                      {bi('Tên gợi nhớ cho khóa:', 'Key label:')}
+                    </label>
+                    <input
+                      id="sm-import-key-label"
+                      className="dktx-input"
+                      value={importLabel}
+                      onChange={(e) => setImportLabel(e.target.value)}
+                      placeholder="Oracle SSH Key"
+                    />
+                  </div>
+
+                  <div className="dktx-field">
+                    <label className="dktx-label" htmlFor="sm-import-key-text">
+                      {bi('Hoặc dán nội dung khóa SSH vào đây (chỉ lưu mã hóa trên máy này):', 'Or paste private SSH key (stored encrypted on this device only):')}
+                    </label>
+                    <textarea
+                      id="sm-import-key-text"
+                      className="dktx-input dktx-mono"
+                      rows={4}
+                      value={importKeyText}
+                      onChange={(e) => setImportKeyText(e.target.value)}
+                      placeholder={bi('Dán nội dung tệp khóa .key / .pem tại đây…', 'Paste your .key / .pem content here…')}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </div>
+
+                  <SafeSecretInput
+                    label={bi('Mật khẩu của khóa (bỏ trống nếu file .key không đặt mật khẩu)', 'Key passphrase (leave empty if unencrypted)')}
+                    value={importPassphrase}
+                    onChange={setImportPassphrase}
+                    placeholder={bi('Nhập passphrase nếu có…', 'Enter passphrase if set…')}
+                  />
+
+                  <button
+                    type="button"
+                    className="sm-btn sm-btn-primary"
+                    disabled={importBusy || !importKeyText.trim()}
+                    onClick={() => void handleSaveImportedKey()}
+                  >
+                    🔒{' '}
+                    {importBusy
+                      ? bi('Đang mã hóa khóa…', 'Encrypting…')
+                      : helperPairedReady
+                        ? bi('Lưu vào HVR DPAPI Vault', 'Save to HVR DPAPI Vault')
+                        : bi('Mã hóa & Lưu trên thiết bị (2FA)', 'Encrypt & Lock on Device (2FA)')}
+                  </button>
+
+                  <CollapsibleBlock
+                    storageKey="ssh-supported-formats"
+                    summary={bi('Các loại khóa SSH hỗ trợ & bảo mật', 'Supported SSH key formats')}
+                    defaultExpanded={false}
+                  >
+                    <p className="sm-page-desc" style={{ margin: 0 }}>
+                      {bi(SUPPORTED_SSH_KEY_TYPES_SUMMARY_VI, SUPPORTED_SSH_KEY_TYPES_SUMMARY_EN)}
+                    </p>
+                  </CollapsibleBlock>
+                </div>
+              )}
             </>
           )}
         </section>
@@ -942,18 +1487,23 @@ export function SimpleRemoteConnect({
         title={
           isWindows
             ? bi(`Mở màn hình Windows: ${instance.displayName}`, `Open Windows RDP: ${instance.displayName}`)
-            : bi(`Mở lệnh SSH2: ${instance.displayName}`, `Open SSH2 Shell: ${instance.displayName}`)
+            : bi(`Vào máy Linux: ${instance.displayName}`, `Open SSH2 Shell: ${instance.displayName}`)
         }
         description={
           isWindows
             ? bi(
-                'Nhập mã bảo mật 2 lớp để tạo liên kết mở màn hình qua mạng riêng (không lưu mật khẩu Windows).',
+                'Nhập mã 2FA để tạo liên kết mở màn hình qua mạng riêng (không lưu mật khẩu Windows).',
                 'Verify 2FA to generate a private-mesh RDP launch link (never stores passwords).',
               )
-            : bi(
-                'Nhập mã 2FA để cấp vé kết nối 1 lần (hết hạn sau 60 giây, tự ngắt nếu rỗi 15 phút).',
-                'Verify 2FA to issue a single-use SSH tunnel ticket (expires in 60s, 15m idle disconnect).',
-              )
+            : keySourceMode === 'existing'
+              ? bi(
+                  'Nhập mã 2FA để mở khóa SSH đã mã hóa trên thiết bị và cấp vé kết nối 1 lần (60 giây).',
+                  'Verify 2FA to unlock your on-device encrypted SSH key and issue a single-use 60s ticket.',
+                )
+              : bi(
+                  'Nhập mã 2FA để cấp vé kết nối 1 lần (hết hạn sau 60 giây, tự ngắt nếu rỗi 15 phút).',
+                  'Verify 2FA to issue a single-use SSH tunnel ticket (expires in 60s, 15m idle disconnect).',
+                )
         }
         confirmLabel={
           isWindows

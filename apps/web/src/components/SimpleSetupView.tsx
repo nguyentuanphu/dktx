@@ -8,7 +8,10 @@ import {
 } from '@dktx/shared';
 import type { AppTab, HelperBridgeStatus } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
+import { detectOsKindFromInstance, type SimpleOsKind } from '../utils/osSelection';
+import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
+import { OsFirstPicker } from './OsFirstPicker';
 
 export interface SimpleSetupViewProps {
   user: UserProfile;
@@ -54,6 +57,7 @@ export function SimpleSetupView({
 }: SimpleSetupViewProps) {
   const { lang, bi } = useSimpleMode();
   const [helpOpen, setHelpOpen] = useState(false);
+  const [setupOs, setSetupOs] = useState<SimpleOsKind>(() => detectOsKindFromInstance(instances[0] ?? null));
 
   const completedCount = [step1Done, step2Done, step3Done].filter(Boolean).length;
   const pct = Math.round((completedCount / 3) * 100);
@@ -118,12 +122,18 @@ export function SimpleSetupView({
             {step1Done ? bi('✓ Đã bật', '✓ Ready') : bi('Cần làm', 'To do')}
           </span>
         </div>
-        <p className="sm-page-desc" style={{ marginTop: 0 }}>
-          {bi(
-            'Quét mã QR bằng điện thoại trong 30 giây để chặn người lạ bấm nhầm nút tắt máy hoặc vào cửa sổ lệnh.',
-            'Scan a 30-second QR code on your phone so nobody can enter servers or turn them off.',
-          )}
-        </p>
+        <CollapsibleBlock
+          storageKey="setup-step1-desc"
+          summary={bi('Chi tiết bảo mật 2 lớp (2FA)', 'About 2FA protection')}
+          defaultExpanded={!step1Done}
+        >
+          <p className="sm-page-desc" style={{ margin: 0 }}>
+            {bi(
+              'Quét mã QR bằng điện thoại trong 30 giây để chặn người lạ bấm nhầm nút tắt máy hoặc vào cửa sổ lệnh.',
+              'Scan a 30-second QR code on your phone so nobody can enter servers or turn them off.',
+            )}
+          </p>
+        </CollapsibleBlock>
         <button
           type="button"
           className={`sm-btn ${step1Done ? '' : 'sm-btn-primary'}`}
@@ -147,12 +157,18 @@ export function SimpleSetupView({
               : bi('Chưa thêm', 'Not yet')}
           </span>
         </div>
-        <p className="sm-page-desc" style={{ marginTop: 0 }}>
-          {bi(
-            'Chỉ nhập 4 ô đơn giản — tự quét cả máy ở Singapore, Sydney và kiểm tra Gói Miễn phí.',
-            '4 simple fields — automatically watches your Singapore, Sydney, and subscribed regions.',
-          )}
-        </p>
+        <CollapsibleBlock
+          storageKey="setup-step2-desc"
+          summary={bi('Hướng dẫn 4 ô & Khu vực Oracle', 'About Oracle Cloud fields & regions')}
+          defaultExpanded={!step2Done}
+        >
+          <p className="sm-page-desc" style={{ margin: 0 }}>
+            {bi(
+              'Chỉ nhập 4 ô đơn giản — tự quét cả máy ở Singapore, Sydney và kiểm tra Gói Miễn phí.',
+              '4 simple fields — automatically watches your Singapore, Sydney, and subscribed regions.',
+            )}
+          </p>
+        </CollapsibleBlock>
         <div className="sm-btn-grid-2">
           <button
             type="button"
@@ -176,31 +192,57 @@ export function SimpleSetupView({
         )}
       </section>
 
-      {/* Step 3: Auto-detect HVR, Tailscale & HNMO */}
+      {/* Step 3: Choose OS first, then show ONLY that OS's setup steps */}
       <section className="sm-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <strong style={{ fontSize: 15.5 }}>
-            {bi('Bước 3: Tự kết nối HVR & Mạng riêng', 'Step 3: Auto-link HVR & Private Mesh')}
+            {bi('Bước 3: Thêm máy & Kết nối mạng riêng', 'Step 3: Add Machine & Private Mesh')}
           </strong>
           <span className={`dktx-badge ${step3Done ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
             {helperStatus?.available
               ? bi('✓ HVR sẵn sàng', '✓ HVR Ready')
               : step3Done
                 ? bi('✓ Đã ghép nối', '✓ Paired')
-                : bi('Tùy chọn PC', 'PC Helper')}
+                : bi('Theo loại máy', 'By OS')}
           </span>
         </div>
-        <p className="sm-page-desc" style={{ marginTop: 0 }}>
-          {helperStatus?.available
-            ? bi(
-                'Đã tự nhận thấy HVR.exe đang chạy trên máy tính này — bấm vào màn hình Windows rất nhanh.',
-                'Detected HVR.exe running on this Windows PC — instant desktop RDP launch ready.',
-              )
-            : bi(
-                'Trên điện thoại, bạn vẫn vào SSH và mở Windows App trực tiếp. Trên máy tính Windows, mở HVR.exe để tự nhận ghép nối.',
-                'On phones, browser SSH2 and Windows App work directly. On Windows PC, run HVR.exe to auto-connect.',
-              )}
-        </p>
+
+        <OsFirstPicker
+          value={setupOs}
+          onChange={setSetupOs}
+          autoDetected={instances.length > 0}
+        />
+
+        {setupOs === 'windows' ? (
+          <div className="sm-power-box">
+            <strong style={{ fontSize: 13.5 }}>
+              🪟 {bi('Chỉ hướng dẫn cho máy Windows:', 'Windows setup steps:')}
+            </strong>
+            <ol className="sm-checklist">
+              <li>{bi('Bật Tailscale trên máy chủ Windows và trên thiết bị bạn đang cầm.', 'Turn on Tailscale on the Windows VPS and this device.')}</li>
+              <li>{bi('Trên điện thoại: dùng app "Windows App" của Microsoft; trên PC Windows: mở HVR.exe và bấm "Tạo mã ghép HVR.exe".', 'On phone: use Microsoft Windows App; on Windows PC: open HVR.exe and pair.')}</li>
+            </ol>
+            <button type="button" className="sm-btn" onClick={onPairHelper}>
+              {bi('🖥 Tạo mã ghép HVR.exe (Windows PC)', '🖥 Pair Windows HVR')}
+            </button>
+          </div>
+        ) : (
+          <div className="sm-power-box">
+            <strong style={{ fontSize: 13.5 }}>
+              {setupOs === 'ubuntu'
+                ? bi('🐧 Chỉ hướng dẫn cho máy Ubuntu:', '🐧 Ubuntu setup steps:')
+                : bi('⚙️ Chỉ hướng dẫn cho Linux khác (Oracle Linux / Debian…):', '⚙️ Other Linux setup steps:')}
+            </strong>
+            <ol className="sm-checklist">
+              <li>
+                {setupOs === 'ubuntu'
+                  ? bi('Tên đăng nhập mặc định trên Ubuntu Oracle là ubuntu.', 'Default Oracle Ubuntu username is ubuntu.')
+                  : bi('Tên đăng nhập mặc định trên Oracle Linux là opc (Debian dùng admin).', 'Default Oracle Linux username is opc.')}
+              </li>
+              <li>{bi('Bật Tailscale trên VPS, bấm Quét máy qua Tailscale bên dưới, rồi vào tab Kết nối dùng Khoá SSH mới hoặc file .key cũ từ Oracle.', 'Turn on Tailscale, tap Scan Tailscale below, then use a device SSH key or existing Oracle .key file.')}</li>
+            </ol>
+          </div>
+        )}
 
         {pairingResult?.pairingCode && (
           <div className="sm-safe-note">
@@ -209,30 +251,26 @@ export function SimpleSetupView({
           </div>
         )}
 
-        <div className="sm-btn-grid-2">
-          <button
-            type="button"
-            className="sm-btn"
-            disabled={discovering}
-            onClick={() => void onScanNetwork()}
-          >
-            {discovering
-              ? bi('Đang quét mạng riêng…', 'Scanning mesh…')
-              : bi('🔄 Quét máy qua Tailscale', '🔄 Scan Tailscale')}
-          </button>
-          <button type="button" className="sm-btn" onClick={onPairHelper}>
-            {bi('🖥 Tạo mã ghép HVR.exe', '🖥 Pair Windows HVR')}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="sm-btn"
+          disabled={discovering}
+          onClick={() => void onScanNetwork()}
+        >
+          {discovering
+            ? bi('Đang quét mạng riêng…', 'Scanning mesh…')
+            : bi('🔄 Quét máy qua Tailscale', '🔄 Scan Tailscale')}
+        </button>
 
         {discovery && discovery.suggestedInstanceMatches.length > 0 && (
-          <div className="sm-power-box">
-            <strong style={{ fontSize: 13 }}>
-              {bi(
-                `Tìm thấy ${discovery.suggestedInstanceMatches.length} máy trùng khớp chính xác trên Tailscale:`,
-                `Found ${discovery.suggestedInstanceMatches.length} exact Tailscale match(es):`,
-              )}
-            </strong>
+          <CollapsibleBlock
+            storageKey="setup-discovery-matches"
+            summary={bi(
+              `Tìm thấy ${discovery.suggestedInstanceMatches.length} máy trùng khớp Tailscale`,
+              `Found ${discovery.suggestedInstanceMatches.length} Tailscale match(es)`,
+            )}
+            defaultExpanded={false}
+          >
             <ul className="sm-checklist">
               {discovery.suggestedInstanceMatches.map((m) => (
                 <li key={m.instanceId}>
@@ -247,14 +285,22 @@ export function SimpleSetupView({
             >
               {bi('✓ Lưu địa chỉ mạng riêng cho các máy này', '✓ Save verified Tailscale matches')}
             </button>
-          </div>
+          </CollapsibleBlock>
         )}
 
         {instances.length > 0 && (
-          <div className="dktx-hint">
-            {bi('Các vùng đang có máy:', 'Active machine regions:')}{' '}
-            {Array.from(new Set(instances.map((i) => getOciRegionShortLabel(i.region, lang)))).join(', ')}
-          </div>
+          <CollapsibleBlock
+            storageKey="setup-active-regions"
+            summary={bi(
+              `Các khu vực đang có máy (${Array.from(new Set(instances.map((i) => i.region))).length} vùng)`,
+              `Active regions (${Array.from(new Set(instances.map((i) => i.region))).length})`,
+            )}
+            defaultExpanded={false}
+          >
+            <div className="dktx-hint" style={{ overflowWrap: 'anywhere' }}>
+              {Array.from(new Set(instances.map((i) => getOciRegionShortLabel(i.region, lang)))).join(', ')}
+            </div>
+          </CollapsibleBlock>
         )}
 
         <button

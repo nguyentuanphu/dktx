@@ -6,6 +6,7 @@ import {
   type OciRegionDisplayEntry,
 } from '@dktx/shared';
 import { useSimpleMode } from '../context/SimpleModeContext';
+import { CollapsibleBlock } from './CollapsibleBlock';
 
 export interface OciRegionSelectProps {
   id?: string;
@@ -207,17 +208,16 @@ export function MonitoredRegionsPicker({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {renderGroup(bi('Châu Á - Thái Bình Dương', 'Asia-Pacific'), grouped.asiaPacific)}
-      <details>
-        <summary style={{ cursor: 'pointer', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-          {bi(
-            `Khu vực khác (${grouped.other.length} vùng)`,
-            `Other regions (${grouped.other.length})`,
-          )}
-        </summary>
-        <div style={{ marginTop: 8 }}>
-          {renderGroup(bi('Khu vực khác', 'Other regions'), grouped.other)}
-        </div>
-      </details>
+      <CollapsibleBlock
+        storageKey="monitored-other-regions"
+        summary={bi(
+          `Khu vực khác (${grouped.other.length} vùng)`,
+          `Other regions (${grouped.other.length})`,
+        )}
+        defaultExpanded={false}
+      >
+        {renderGroup(bi('Khu vực khác', 'Other regions'), grouped.other)}
+      </CollapsibleBlock>
     </div>
   );
 }

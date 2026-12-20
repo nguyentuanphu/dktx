@@ -26,6 +26,7 @@ internal static class TrayDialogs
         var actionLabel = request.Kind switch
         {
             HelperConsentKind.Rdp => "Remote Desktop (mstsc.exe)",
+            HelperConsentKind.ImportSshKey => "Import SSH Key into DPAPI Local Vault",
             HelperConsentKind.AdminTunnel => "SSH Tunnel to Remote HNMO Admin Panel",
             HelperConsentKind.SelfUpdate => "Install Verified HVR Update & Restart",
             HelperConsentKind.EraseLocalData =>

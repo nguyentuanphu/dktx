@@ -13,6 +13,7 @@ import {
 import { ApiError, api } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { buildOciIamPolicySnippets } from '../utils/dashboardFilters';
+import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { MonitoredRegionsPicker, OciRegionSelect } from './OciRegionSelect';
 import { StepUpDialog } from './StepUpDialog';
@@ -512,11 +513,20 @@ export function SimpleOracleWizard({
 
                   <div className="dktx-hint">
                     {bi('Gói Miễn phí gắn với Khu vực gốc', 'Always Free applies to Home Region')} ·{' '}
-                    {bi('Đang theo dõi:', 'Watching:')}{' '}
-                    {(acct.regions.length > 0 ? acct.regions : [acct.homeRegion])
-                      .map((r) => getOciRegionShortLabel(r, lang))
-                      .join(', ')}
+                    {bi('Đang theo dõi:', 'Watching:')} {(acct.regions.length > 0 ? acct.regions : [acct.homeRegion]).length}{' '}
+                    {bi('vùng', 'region(s)')}
                   </div>
+                  <CollapsibleBlock
+                    storageKey={`oracle-watched-regions-${acct.id}`}
+                    summary={bi('Xem danh sách khu vực đang theo dõi', 'View watched regions list')}
+                    defaultExpanded={false}
+                  >
+                    <div className="dktx-hint" style={{ overflowWrap: 'anywhere' }}>
+                      {(acct.regions.length > 0 ? acct.regions : [acct.homeRegion])
+                        .map((r) => `${getOciRegionShortLabel(r, lang)} (${r})`)
+                        .join(', ')}
+                    </div>
+                  </CollapsibleBlock>
 
                   <div className="sm-btn-grid-2">
                     {canSync && (
@@ -661,38 +671,41 @@ export function SimpleOracleWizard({
 
           {addStep === 1 && (
             <>
-              <div
-                style={{
-                  background: 'var(--bg-input)',
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 12,
-                  padding: 10,
-                }}
+              <CollapsibleBlock
+                storageKey="oracle-step1-svg"
+                summary={bi('Minh họa vị trí bấm trên Oracle Cloud', 'Visual map: where to click on Oracle Cloud')}
+                defaultExpanded={accounts.length === 0}
               >
-                <div style={{ fontSize: 12, fontWeight: 700, color: '#93c5fd', marginBottom: 6 }}>
-                  {bi('Minh họa trên trang Oracle Cloud — bấm vào đâu:', 'Where to click on Oracle Cloud:')}
+                <div
+                  style={{
+                    background: 'var(--bg-input)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 12,
+                    padding: 10,
+                  }}
+                >
+                  <svg viewBox="0 0 340 124" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+                    <rect x="0" y="0" width="340" height="28" rx="6" fill="#18263d" stroke="#334c75" />
+                    <rect x="10" y="9" width="76" height="10" rx="3" fill="#e11d48" opacity="0.85" />
+                    <text x="14" y="17" fill="#fff" fontSize="7.5" fontFamily="sans-serif" fontWeight="bold">ORACLE Cloud</text>
+                    <rect x="180" y="7" width="82" height="14" rx="4" fill="#1e3a8a" stroke="#60a5fa" />
+                    <text x="186" y="17" fill="#dbeafe" fontSize="7.5" fontFamily="sans-serif">Khu vực (Region)</text>
+                    <circle cx="322" cy="14" r="10" fill="#f59e0b" />
+                    <text x="318" y="17" fill="#0b111b" fontSize="8.5" fontFamily="sans-serif" fontWeight="bold">👤</text>
+                    <rect x="155" y="34" width="177" height="84" rx="8" fill="#131e31" stroke="#f59e0b" strokeWidth="1.4" />
+                    <text x="166" y="51" fill="#fde68a" fontSize="9" fontFamily="sans-serif" fontWeight="bold">Menu Profile (góc phải trên)</text>
+                    <rect x="164" y="59" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#3b82f6" />
+                    <text x="171" y="73" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">1. Tenancy: ... → Lấy Tenancy OCID</text>
+                    <rect x="164" y="87" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#22c55e" />
+                    <text x="171" y="101" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">2. User Settings → Lấy User OCID</text>
+                    <rect x="10" y="38" width="136" height="76" rx="8" fill="#0f172a" stroke="#293852" />
+                    <text x="18" y="57" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Bấm biểu tượng người</text>
+                    <text x="24" y="70" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">ở góc trên bên phải.</text>
+                    <text x="18" y="88" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Vào từng mục 1 và 2</text>
+                    <text x="24" y="101" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">rồi bấm nút Copy OCID.</text>
+                  </svg>
                 </div>
-                <svg viewBox="0 0 340 124" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="0" y="0" width="340" height="28" rx="6" fill="#18263d" stroke="#334c75" />
-                  <rect x="10" y="9" width="76" height="10" rx="3" fill="#e11d48" opacity="0.85" />
-                  <text x="14" y="17" fill="#fff" fontSize="7.5" fontFamily="sans-serif" fontWeight="bold">ORACLE Cloud</text>
-                  <rect x="180" y="7" width="82" height="14" rx="4" fill="#1e3a8a" stroke="#60a5fa" />
-                  <text x="186" y="17" fill="#dbeafe" fontSize="7.5" fontFamily="sans-serif">Khu vực (Region)</text>
-                  <circle cx="322" cy="14" r="10" fill="#f59e0b" />
-                  <text x="318" y="17" fill="#0b111b" fontSize="8.5" fontFamily="sans-serif" fontWeight="bold">👤</text>
-                  <rect x="155" y="34" width="177" height="84" rx="8" fill="#131e31" stroke="#f59e0b" strokeWidth="1.4" />
-                  <text x="166" y="51" fill="#fde68a" fontSize="9" fontFamily="sans-serif" fontWeight="bold">Menu Profile (góc phải trên)</text>
-                  <rect x="164" y="59" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#3b82f6" />
-                  <text x="171" y="73" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">1. Tenancy: ... → Lấy Tenancy OCID</text>
-                  <rect x="164" y="87" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#22c55e" />
-                  <text x="171" y="101" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">2. User Settings → Lấy User OCID</text>
-                  <rect x="10" y="38" width="136" height="76" rx="8" fill="#0f172a" stroke="#293852" />
-                  <text x="18" y="57" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Bấm biểu tượng người</text>
-                  <text x="24" y="70" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">ở góc trên bên phải.</text>
-                  <text x="18" y="88" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Vào từng mục 1 và 2</text>
-                  <text x="24" y="101" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">rồi bấm nút Copy OCID.</text>
-                </svg>
-              </div>
+              </CollapsibleBlock>
 
               <div className="dktx-field">
                 <label className="dktx-label" htmlFor="sm-oci-label">
@@ -767,21 +780,23 @@ export function SimpleOracleWizard({
 
           {addStep === 2 && generatedKey && (
             <>
-              <div className="sm-safe-note">
-                ✓{' '}
-                {bi(
-                  'Không cần tải file khoá nào về máy. HVR đã tự tạo và giữ khoá bí mật an toàn bên trong.',
-                  'No key file download needed. HVR created and locked the private key safely inside.',
-                )}
-              </div>
-
-              <div>
-                <div className="dktx-label" style={{ marginBottom: 6 }}>
-                  {bi('Khóa công khai (chỉ dán mã này lên Oracle):', 'Public key (safe to paste in Oracle):')}
+              {/* Item 2: Unmistakable Oracle API Key label & Amber accent */}
+              <div className="sm-key-oracle-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <strong style={{ fontSize: 14, color: '#fde68a' }}>
+                    ☁{' '}
+                    {bi(
+                      'Khoá API Oracle (để HVR xem/bật/tắt máy qua Oracle). KHÔNG phải khoá SSH để vào máy.',
+                      'Oracle API Key (for HVR to view/power machines via Oracle). NOT the SSH key to log into Linux.',
+                    )}
+                  </strong>
                 </div>
-                <pre className="sm-code-box">{generatedKey.publicKeyPem}</pre>
-                <div className="dktx-hint" style={{ marginTop: 4 }}>
-                  Fingerprint: <span className="dktx-mono">{generatedKey.fingerprint}</span>
+                <div className="dktx-hint" style={{ color: '#fef3c7' }}>
+                  ✓{' '}
+                  {bi(
+                    'Khoá bí mật do HVR tự giữ kín bên trong; bạn chỉ dán mã công khai lên Oracle Cloud.',
+                    'Private half stays safely locked inside HVR; paste only the public half into Oracle.',
+                  )}
                 </div>
               </div>
 
@@ -791,20 +806,34 @@ export function SimpleOracleWizard({
                 onClick={() => void handleCopy(generatedKey.publicKeyPem, 'pub')}
               >
                 {copiedPub
-                  ? bi('✓ Đã sao chép khóa công khai!', '✓ Public key copied!')
-                  : bi('📋 Sao chép khóa công khai', '📋 Copy public key')}
+                  ? bi('✓ Đã sao chép Khoá API Oracle!', '✓ Oracle API public key copied!')
+                  : bi('📋 Sao chép Khoá API Oracle công khai', '📋 Copy Oracle API public key')}
               </button>
 
-              <div className="sm-power-box">
-                <strong style={{ fontSize: 13.5 }}>
-                  {bi('3 bước dán khóa trên Oracle Cloud:', '3 steps to paste in Oracle Cloud:')}
-                </strong>
+              <CollapsibleBlock
+                storageKey="oracle-api-pubkey"
+                summary={bi('Xem mã Khoá API Oracle & Fingerprint', 'View Oracle API key & Fingerprint')}
+                badgeText="API Key"
+                badgeClass="dktx-badge dktx-badge-warn"
+                defaultExpanded={false}
+              >
+                <pre className="sm-code-box">{generatedKey.publicKeyPem}</pre>
+                <div className="dktx-hint" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                  Fingerprint: <span className="dktx-mono">{generatedKey.fingerprint}</span>
+                </div>
+              </CollapsibleBlock>
+
+              <CollapsibleBlock
+                storageKey="oracle-step2-guide"
+                summary={bi('3 bước dán Khoá API trên Oracle Cloud', '3 steps to paste API key in Oracle Cloud')}
+                defaultExpanded={accounts.length === 0}
+              >
                 <ol className="sm-checklist">
                   <li>{bi('Mở User Settings → kéo xuống mục API Keys → bấm Add API Key.', 'Open User Settings → API Keys → Add API Key.')}</li>
                   <li>{bi('Chọn dòng "Paste a public key" rồi dán đoạn mã vừa sao chép.', 'Choose "Paste a public key" and paste the copied text.')}</li>
                   <li>{bi('Bấm Add để lưu lại, rồi bấm nút Sang Bước 3 bên dưới.', 'Click Add to save, then continue below.')}</li>
                 </ol>
-              </div>
+              </CollapsibleBlock>
 
               <div className="sm-btn-grid-2">
                 <button type="button" className="sm-btn" onClick={() => setAddStep(1)}>
@@ -955,10 +984,11 @@ export function SimpleOracleWizard({
               )}
             </div>
 
-            <div className="sm-power-box">
-              <strong style={{ fontSize: 13.5 }}>
-                {bi('Bước 0: Tạo nhóm và thêm người dùng (làm 1 lần)', 'Step 0: Create group & add API user (once)')}
-              </strong>
+            <CollapsibleBlock
+              storageKey="oracle-control-step0"
+              summary={bi('Bước 0: Tạo nhóm hvr-control-plane & thêm User API', 'Step 0: Create hvr-control-plane group & add API user')}
+              defaultExpanded={accounts.length === 0}
+            >
               <ol className="sm-checklist">
                 <li>
                   {bi(
@@ -988,37 +1018,23 @@ export function SimpleOracleWizard({
                   onChange={(e) => setGroupName(e.target.value)}
                 />
               </div>
-            </div>
+            </CollapsibleBlock>
 
-            <div>
-              <strong style={{ fontSize: 13.5 }}>
-                {bi('Bước 1: Dán 2 dòng quyền bật/tắt máy vào Policy', 'Step 1: Paste the 2 extra control rules into Policy')}
-              </strong>
-              <ol className="sm-checklist" style={{ marginTop: 6 }}>
+            <CollapsibleBlock
+              storageKey="oracle-control-step1-guide"
+              summary={bi('Bước 1: Hướng dẫn dán quyền điều khiển vào Policy', 'Step 1: Where to paste policy rules')}
+              defaultExpanded={accounts.length === 0}
+            >
+              <ol className="sm-checklist">
                 <li>{bi('Menu trái: Identity & Security → Policies → Create Policy.', 'Left menu: Identity & Security → Policies → Create Policy.')}</li>
                 <li>
                   {bi(
-                    'Đặt tên bất kỳ, bật "Show manual editor", dán 2 dòng bổ sung dưới đây (quyền Chỉ xem đã thiết lập lúc thêm tài khoản vẫn giữ nguyên) rồi bấm Create.',
-                    'Name it, turn on "Show manual editor", paste the 2 extra control rules below (read-only rules from account setup stay active), and click Create.',
+                    'Đặt tên bất kỳ, bật "Show manual editor", dán 2 dòng bổ sung (quyền Chỉ xem đã thiết lập lúc thêm tài khoản vẫn giữ nguyên) rồi bấm Create.',
+                    'Name it, turn on "Show manual editor", paste the 2 extra control rules (read-only rules from account setup stay active), and click Create.',
                   )}
                 </li>
               </ol>
-            </div>
-
-            <pre className="sm-code-box">
-              {showFullPolicy ? policySnippet.full : policySnippet.extraOnly}
-            </pre>
-
-            <button
-              type="button"
-              className="sm-btn"
-              style={{ fontSize: 13 }}
-              onClick={() => setShowFullPolicy((v) => !v)}
-            >
-              {showFullPolicy
-                ? bi(`🔼 Thu gọn (chỉ hiện ${policySnippet.extraCount} dòng điều khiển)`, `🔼 Collapse (${policySnippet.extraCount} extra rules only)`)
-                : bi(`👁️ Xem toàn bộ (gồm ${policySnippet.readCount} dòng Chỉ xem + ${policySnippet.extraCount} dòng Điều khiển)`, `👁️ Show full policy (${policySnippet.readCount} Read + ${policySnippet.extraCount} Control)`)}
-            </button>
+            </CollapsibleBlock>
 
             <button
               type="button"
@@ -1033,6 +1049,30 @@ export function SimpleOracleWizard({
                   ? bi('📋 Sao chép toàn bộ đoạn quyền Oracle', '📋 Copy full Oracle policy')
                   : bi('📋 Sao chép 2 dòng quyền điều khiển', '📋 Copy 2 extra control rules')}
             </button>
+
+            <CollapsibleBlock
+              storageKey="oracle-control-policy-text"
+              summary={
+                showFullPolicy
+                  ? bi(`Nội dung toàn bộ quyền (${policySnippet.readCount} Chỉ xem + ${policySnippet.extraCount} Điều khiển)`, `Full policy (${policySnippet.readCount} Read + ${policySnippet.extraCount} Control)`)
+                  : bi(`Nội dung ${policySnippet.extraCount} dòng quyền điều khiển bổ sung`, `${policySnippet.extraCount} extra control policy lines`)
+              }
+              defaultExpanded={false}
+            >
+              <pre className="sm-code-box">
+                {showFullPolicy ? policySnippet.full : policySnippet.extraOnly}
+              </pre>
+              <button
+                type="button"
+                className="sm-btn"
+                style={{ fontSize: 13 }}
+                onClick={() => setShowFullPolicy((v) => !v)}
+              >
+                {showFullPolicy
+                  ? bi(`🔼 Thu gọn (chỉ hiện ${policySnippet.extraCount} dòng điều khiển)`, `🔼 Show ${policySnippet.extraCount} extra rules only`)
+                  : bi(`👁️ Xem toàn bộ (${policySnippet.readCount} Chỉ xem + ${policySnippet.extraCount} Điều khiển)`, `👁️ Show full policy (${policySnippet.readCount} Read + ${policySnippet.extraCount} Control)`)}
+              </button>
+            </CollapsibleBlock>
 
             {activeControlAccount && isAdmin && (
               <div className="sm-btn-grid-2">

@@ -13,6 +13,7 @@ import {
 import { api, type AppTab } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatPercent, formatShortTimestamp } from '../utils/dashboardFilters';
+import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
 
@@ -332,8 +333,14 @@ export function SimpleInstanceDetailView({
             )}
 
             {backups.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
-                <strong style={{ fontSize: 13 }}>{bi('Bản sao lưu ổ đĩa gần đây:', 'Recent volume backups:')}</strong>
+              <CollapsibleBlock
+                storageKey={`detail-backups-${instance.id}`}
+                summary={bi(
+                  `Bản sao lưu ổ đĩa gần đây (${backups.length})`,
+                  `Recent volume backups (${backups.length})`,
+                )}
+                defaultExpanded={false}
+              >
                 <ul className="sm-checklist">
                   {backups.slice(0, 5).map((b) => (
                     <li key={b.id}>
@@ -341,7 +348,7 @@ export function SimpleInstanceDetailView({
                     </li>
                   ))}
                 </ul>
-              </div>
+              </CollapsibleBlock>
             )}
           </section>
         </>

@@ -4,6 +4,7 @@ import type { AppTab } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
 import { translatePlainAlert } from '../utils/plainErrors';
+import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 
 export interface SimpleAlertsViewProps {
@@ -136,11 +137,20 @@ export function SimpleAlertsView({
                 <h3 className="sm-plain-alert-title">{info.title}</h3>
                 <p className="sm-plain-alert-desc">{info.summary}</p>
                 {info.steps.length > 0 && (
-                  <ul className="sm-checklist">
-                    {info.steps.map((step, i) => (
-                      <li key={i}>{step}</li>
-                    ))}
-                  </ul>
+                  <CollapsibleBlock
+                    storageKey={`alert-steps-${alert.id}`}
+                    summary={bi(
+                      `Cách xử lý (${info.steps.length} bước)`,
+                      `How to fix (${info.steps.length} steps)`,
+                    )}
+                    defaultExpanded={false}
+                  >
+                    <ul className="sm-checklist">
+                      {info.steps.map((step, i) => (
+                        <li key={i}>{step}</li>
+                      ))}
+                    </ul>
+                  </CollapsibleBlock>
                 )}
               </div>
               <div className="dktx-hint">

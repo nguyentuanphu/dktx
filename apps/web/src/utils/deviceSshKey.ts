@@ -1,4 +1,9 @@
-export type DeviceSshAlgorithm = 'ssh-ed25519' | 'ecdsa-sha2-nistp256';
+import {
+  parseAndLockImportedSshKey,
+  type ParsedSshAlgorithm,
+} from './sshKeyParser.js';
+
+export type DeviceSshAlgorithm = ParsedSshAlgorithm;
 
 export interface DeviceSshIdentity {
   algorithm: DeviceSshAlgorithm;
@@ -8,12 +13,26 @@ export interface DeviceSshIdentity {
   nonExtractable: boolean;
   createdAt: string;
   privateKey: CryptoKey;
-  publicKey: CryptoKey;
+  publicKey: CryptoKey | null;
+}
+
+export interface ImportedSshKeyMetadata {
+  id: 'imported';
+  label: string;
+  algorithm: DeviceSshAlgorithm;
+  fingerprintSha256: string;
+  nonExtractable: boolean;
+  createdAt: string;
+}
+
+interface StoredImportedIdentity extends DeviceSshIdentity {
+  label: string;
 }
 
 const DB_NAME = 'dktx_ssh_device_keys_v1';
 const STORE_NAME = 'identities';
 const RECORD_KEY = 'default';
+const IMPORTED_RECORD_KEY = 'imported';
 
 function encodeUint32(val: number): Uint8Array {
   const out = new Uint8Array(4);
@@ -151,28 +170,33 @@ function openKeysDb(): Promise<IDBDatabase> {
 }
 
 let inMemoryFallback: DeviceSshIdentity | null = null;
+let importedMemoryFallback: StoredImportedIdentity | null = null;
 
-async function idbGetIdentity(): Promise<DeviceSshIdentity | null> {
+async function idbGetRecord<T>(key: string): Promise<T | null> {
   try {
     const db = await openKeysDb();
-    return await new Promise<DeviceSshIdentity | null>((resolve, reject) => {
+    return await new Promise<T | null>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(RECORD_KEY);
-      req.onsuccess = () => resolve((req.result as DeviceSshIdentity | undefined) ?? null);
+      const req = tx.objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
       req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
     });
   } catch {
-    return inMemoryFallback;
+    return (key === IMPORTED_RECORD_KEY ? importedMemoryFallback : inMemoryFallback) as T | null;
   }
 }
 
-async function idbPutIdentity(identity: DeviceSshIdentity): Promise<void> {
-  inMemoryFallback = identity;
+async function idbPutRecord<T>(key: string, val: T): Promise<void> {
+  if (key === IMPORTED_RECORD_KEY) {
+    importedMemoryFallback = val as unknown as StoredImportedIdentity;
+  } else {
+    inMemoryFallback = val as unknown as DeviceSshIdentity;
+  }
   try {
     const db = await openKeysDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      const req = tx.objectStore(STORE_NAME).put(identity, RECORD_KEY);
+      const req = tx.objectStore(STORE_NAME).put(val, key);
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error ?? new Error('IndexedDB write failed'));
     });
@@ -181,28 +205,106 @@ async function idbPutIdentity(identity: DeviceSshIdentity): Promise<void> {
   }
 }
 
+async function idbDeleteRecord(key: string): Promise<void> {
+  if (key === IMPORTED_RECORD_KEY) importedMemoryFallback = null;
+  else inMemoryFallback = null;
+  try {
+    const db = await openKeysDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const req = tx.objectStore(STORE_NAME).delete(key);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB delete failed'));
+    });
+  } catch {
+    // Ignore in memory-only environments.
+  }
+}
+
 /**
  * Loads or generates this device's non-extractable WebCrypto SSH keypair (`extractable: false`).
  * Private keys stay strictly in browser WebCrypto + IndexedDB and are never uploaded or logged.
  */
 export async function getOrCreateDeviceSshIdentity(): Promise<DeviceSshIdentity> {
-  const existing = await idbGetIdentity();
+  const existing = await idbGetRecord<DeviceSshIdentity>(RECORD_KEY);
   if (existing?.privateKey && existing?.publicKeyBlob && existing?.publicKeyOpenSsh) {
     return existing;
   }
   const fresh = await generateHardwareNonExtractableIdentity();
-  await idbPutIdentity(fresh);
+  await idbPutRecord(RECORD_KEY, fresh);
   return fresh;
 }
 
 export async function rotateDeviceSshIdentity(): Promise<DeviceSshIdentity> {
   const fresh = await generateHardwareNonExtractableIdentity();
-  await idbPutIdentity(fresh);
+  await idbPutRecord(RECORD_KEY, fresh);
   return fresh;
 }
 
 /**
- * Signs an RFC 4252 userauth challenge using the non-extractable WebCrypto private key,
+ * Imports an existing OpenSSH / Oracle `.key` / PKCS#8 private key on-device,
+ * locks it inside a non-extractable WebCrypto CryptoKey in IndexedDB (never uploaded/logged),
+ * and returns ONLY public metadata + SHA-256 fingerprint.
+ */
+export async function importDeviceSshKey(
+  label: string,
+  rawPrivateKeyText: string,
+  passphrase?: string,
+): Promise<ImportedSshKeyMetadata> {
+  const parsed = await parseAndLockImportedSshKey(rawPrivateKeyText, passphrase);
+  const cleanLabel = label.trim() || parsed.comment || 'Khóa SSH có sẵn';
+  const stored: StoredImportedIdentity = {
+    label: cleanLabel,
+    algorithm: parsed.algorithm,
+    publicKeyOpenSsh: parsed.publicKeyOpenSsh,
+    publicKeyBlob: parsed.publicKeyBlob,
+    fingerprintSha256: parsed.fingerprintSha256,
+    nonExtractable: parsed.nonExtractable,
+    createdAt: new Date().toISOString(),
+    privateKey: parsed.privateKey,
+    publicKey: parsed.publicKey,
+  };
+  await idbPutRecord(IMPORTED_RECORD_KEY, stored);
+  return {
+    id: 'imported',
+    label: stored.label,
+    algorithm: stored.algorithm,
+    fingerprintSha256: stored.fingerprintSha256,
+    nonExtractable: stored.nonExtractable,
+    createdAt: stored.createdAt,
+  };
+}
+
+export async function getImportedSshKeyMetadata(): Promise<ImportedSshKeyMetadata | null> {
+  const stored = await idbGetRecord<StoredImportedIdentity>(IMPORTED_RECORD_KEY);
+  if (!stored?.privateKey || !stored?.fingerprintSha256) return null;
+  return {
+    id: 'imported',
+    label: stored.label || 'Khóa SSH có sẵn',
+    algorithm: stored.algorithm,
+    fingerprintSha256: stored.fingerprintSha256,
+    nonExtractable: stored.nonExtractable,
+    createdAt: stored.createdAt,
+  };
+}
+
+/**
+ * Unlocks the non-extractable imported key handle for use strictly after server-verified 2FA step-up.
+ */
+export async function unlockImportedSshIdentityAfter2Fa(): Promise<DeviceSshIdentity> {
+  const stored = await idbGetRecord<StoredImportedIdentity>(IMPORTED_RECORD_KEY);
+  if (!stored?.privateKey || !stored?.publicKeyBlob) {
+    throw new Error('Chưa tìm thấy khóa SSH đã nhập trên thiết bị này.');
+  }
+  return stored;
+}
+
+export async function deleteImportedSshKey(): Promise<void> {
+  await idbDeleteRecord(IMPORTED_RECORD_KEY);
+}
+
+/**
+ * Signs an RFC 4252 userauth challenge using a non-extractable WebCrypto private key,
  * returning the SSH-encoded signature blob (`string(alg) + string(sigBytes)`).
  */
 export async function signWithDeviceSshIdentity(
@@ -215,6 +317,13 @@ export async function signWithDeviceSshIdentity(
       await crypto.subtle.sign({ name: 'Ed25519' } as AlgorithmIdentifier, identity.privateKey, payload),
     );
     return concatBytes(encodeSshText('ssh-ed25519'), encodeSshStringBytes(rawSig));
+  }
+
+  if (identity.algorithm === 'rsa-sha2-512') {
+    const rawSig = new Uint8Array(
+      await crypto.subtle.sign({ name: 'RSASSA-PKCS1-v1_5' }, identity.privateKey, payload),
+    );
+    return concatBytes(encodeSshText('rsa-sha2-512'), encodeSshStringBytes(rawSig));
   }
 
   const rawIeee1363 = new Uint8Array(

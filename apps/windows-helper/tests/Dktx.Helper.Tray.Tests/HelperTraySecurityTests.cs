@@ -309,6 +309,76 @@ public sealed class HelperTraySecurityTests : IDisposable
         Assert.Contains(handler.RequestedPaths, p => p == "8098:/");
     }
 
+    [Fact]
+    public async Task LoopbackServer_ImportSshKey_ProtectsKeyAtRestAndReturnsOnlyFingerprint()
+    {
+        var dataDir = Path.Combine(_tempRoot, "hvr-import-test");
+        Directory.CreateDirectory(dataDir);
+        var protector = new TestMockProtector();
+        var vaultPath = Path.Combine(dataDir, "keys.vault.json");
+        var vault = new LocalKeyVault(vaultPath, protector);
+        const string pairingToken = "pair-import-test-token-123456";
+
+        using var rsa = System.Security.Cryptography.RSA.Create(2048);
+        var pemKey = rsa.ExportRSAPrivateKeyPem();
+
+        var allowConsent = true;
+        await using var server = new LoopbackServer(
+            port: 0,
+            vault: vault,
+            getPairingToken: () => pairingToken,
+            getOriginPolicy: () => new OriginPolicyOptions
+            {
+                AllowedOrigins = ["http://localhost:3410"],
+                AllowLoopbackOrigins = false,
+                AllowTailscaleHttpsOrigins = false,
+                AllowMissingOrigin = false,
+            },
+            requestConsentAsync: (req, _) => Task.FromResult(allowConsent),
+            launchRdpAsync: (_, _, _) => Task.CompletedTask,
+            hostKeyVerifier: _ => false);
+
+        server.Start();
+        using var http = new HttpClient();
+        var importUrl = $"http://127.0.0.1:{server.ListeningPort}/api/keys/import";
+
+        // 1. Denied consent -> 403 and vault stays empty
+        allowConsent = false;
+        using (var deniedReq = new HttpRequestMessage(HttpMethod.Post, importUrl))
+        {
+            deniedReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            deniedReq.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", pairingToken);
+            deniedReq.Content = new StringContent(
+                System.Text.Json.JsonSerializer.Serialize(new { label = "oracle-key", privateKeyContent = pemKey }),
+                System.Text.Encoding.UTF8,
+                "application/json");
+            using var res = await http.SendAsync(deniedReq);
+            Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
+            Assert.Empty(vault.ListKeys());
+        }
+
+        // 2. Approved consent -> 201 with SHA256 fingerprint only, never returns privateKey
+        allowConsent = true;
+        using (var okReq = new HttpRequestMessage(HttpMethod.Post, importUrl))
+        {
+            okReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            okReq.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", pairingToken);
+            okReq.Content = new StringContent(
+                System.Text.Json.JsonSerializer.Serialize(new { label = "oracle-key", privateKeyContent = pemKey }),
+                System.Text.Encoding.UTF8,
+                "application/json");
+            using var res = await http.SendAsync(okReq);
+            Assert.Equal(HttpStatusCode.Created, res.StatusCode);
+            var body = await res.Content.ReadAsStringAsync();
+            Assert.Contains("SHA256:", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("BEGIN RSA PRIVATE KEY", body, StringComparison.Ordinal);
+        }
+
+        var diskText = await File.ReadAllTextAsync(vaultPath);
+        Assert.DoesNotContain("BEGIN RSA PRIVATE KEY", diskText, StringComparison.Ordinal);
+        Assert.Single(vault.ListKeys());
+    }
+
     private sealed class StubHnmoProbeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
         : HttpMessageHandler
     {

@@ -14,6 +14,7 @@ import {
 import { api, type AppTab, type LocalHnmoDetection } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
+import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
 
@@ -693,14 +694,17 @@ export function SimpleHnmoView({
             </>
           )}
 
-          {/* Pairing with One-Time Code or QR (zero raw host token!) */}
-          <section className="sm-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <strong style={{ fontSize: 15.5 }}>
-                {selectedLink
-                  ? bi('🔑 Ghép nối lại / Đổi thiết bị', '🔑 Re-pair HNMO Device')
-                  : bi('🔑 Ghép nối với HNMO (Mã 1 lần hoặc QR)', '🔑 Pair with HNMO (Code or QR)')}
-              </strong>
+          {/* Pairing with One-Time Code or QR — collapsed by default when already paired */}
+          <CollapsibleBlock
+            storageKey={`hnmo-pair-panel-${selectedInstance.id}`}
+            summary={
+              selectedLink
+                ? bi('🔑 Ghép nối lại / Đổi thiết bị HNMO', '🔑 Re-pair HNMO Device')
+                : bi('🔑 Ghép nối với HNMO (Mã 1 lần hoặc QR)', '🔑 Pair with HNMO (Code or QR)')
+            }
+            defaultExpanded={!selectedLink}
+          >
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button
                 type="button"
                 className="sm-chip-btn"
@@ -784,7 +788,7 @@ export function SimpleHnmoView({
                 ✓ {bi('Kết nối HNMO an toàn', 'Pair securely')}
               </button>
             </div>
-          </section>
+          </CollapsibleBlock>
         </>
       )}
 

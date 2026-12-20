@@ -948,6 +948,15 @@ pre,
   white-space: nowrap;
 }
 
+.sm-btn-grid-2 .sm-chip-btn,
+.sm-btn-grid-3 .sm-chip-btn {
+  white-space: normal;
+  line-height: 1.3;
+  text-align: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .sm-chip-btn.active {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(245, 158, 11, 0.65);
@@ -1264,6 +1273,93 @@ pre,
   gap: 8px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+}
+
+.sm-collapse-box {
+  background: rgba(15, 23, 42, 0.56);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sm-collapse-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sm-collapse-summary-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sm-collapse-summary {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sm-collapse-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+
+.sm-key-oracle-card {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+  border-radius: 12px;
+  border-width: 1px;
+  border-style: solid;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-key-ssh-card {
+  border-color: rgba(16, 185, 129, 0.52);
+  background: rgba(16, 185, 129, 0.08);
+  border-radius: 12px;
+  border-width: 1px;
+  border-style: solid;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-os-picker {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sm-os-picker-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
 @media (max-width: 480px) {
