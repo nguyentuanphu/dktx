@@ -439,3 +439,81 @@ export function buildOciIamPolicySnippets(groupName = 'dktx-control-plane'): {
 
   return { readOnly, operator };
 }
+
+export interface BillableCostSummary {
+  isFree: boolean;
+  label: string;
+  headline: string;
+  reason: string | null;
+}
+
+/**
+ * Labels tracked monthly cost as charges outside Always Free (with a one-line
+ * reason derived from the fleet) and shows "$0 – trong gói miễn phí" when free.
+ */
+export function buildBillableCostSummary(
+  input: {
+    combinedMonthlyCostUsd: number;
+    currency: string;
+    instances: readonly Pick<
+      VpsInstance,
+      'osType' | 'windowsLicenseNotice' | 'isAlwaysFreeCandidate'
+    >[];
+    accountUsages?: readonly AccountUsageReport[];
+  },
+  lang: 'vi' | 'en',
+): BillableCostSummary {
+  const vi = lang === 'vi';
+  const totalCost = Number.isFinite(input.combinedMonthlyCostUsd)
+    ? input.combinedMonthlyCostUsd
+    : 0;
+  const currency = input.currency || 'USD';
+  const label = vi
+    ? 'Chi phí ngoài gói miễn phí tháng này'
+    : 'Cost outside Free Tier (this month)';
+
+  if (totalCost <= 0.01) {
+    return {
+      isFree: true,
+      label,
+      headline: vi ? '$0 – trong gói miễn phí' : '$0 – within Free Tier',
+      reason: null,
+    };
+  }
+
+  const hasWindowsLicense = input.instances.some(
+    (inst) => Boolean(inst.windowsLicenseNotice) || inst.osType === 'windows',
+  );
+  const hasPaidShape = input.instances.some(
+    (inst) => !inst.isAlwaysFreeCandidate && !inst.windowsLicenseNotice && inst.osType !== 'windows',
+  );
+  const quotaExceeded = (input.accountUsages ?? []).some((u) =>
+    buildAccountQuotaMetrics(u).some((m) => m.severity === 'exceeded'),
+  );
+
+  let reason: string;
+  if (hasWindowsLicense && (hasPaidShape || quotaExceeded)) {
+    reason = vi
+      ? 'Bản quyền Windows & tài nguyên ngoài gói miễn phí'
+      : 'Windows license & usage outside Free Tier';
+  } else if (hasWindowsLicense) {
+    reason = vi
+      ? 'Bản quyền Windows không nằm trong gói miễn phí'
+      : 'Windows OS license is outside Always Free';
+  } else if (quotaExceeded) {
+    reason = vi
+      ? 'Vượt hạn mức tài nguyên Gói Miễn phí'
+      : 'Usage exceeded Always Free quota';
+  } else {
+    reason = vi
+      ? 'Máy hoặc tài nguyên ngoài Gói Miễn phí'
+      : 'Paid machine shape or non-free add-ons';
+  }
+
+  return {
+    isFree: false,
+    label,
+    headline: `⚠ ${formatCurrency(totalCost, currency)}`,
+    reason,
+  };
+}

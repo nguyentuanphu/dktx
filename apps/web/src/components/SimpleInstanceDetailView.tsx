@@ -176,6 +176,7 @@ export function SimpleInstanceDetailView({
           <h1 className="sm-page-title">{instance.displayName}</h1>
           <p className="sm-page-desc">
             {instance.osType === 'windows' ? 'Windows' : 'Linux'} ·{' '}
+            {account ? `${bi('Tài khoản:', 'Account:')} ${account.label} · ` : ''}
             {getOciRegionShortLabel(instance.region, lang)} ·{' '}
             {isRunning ? bi('● Đang chạy', '● Running') : instance.lifecycleState}
           </p>

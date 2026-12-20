@@ -13,7 +13,11 @@ import {
 } from '@dktx/shared';
 import { api, type AppTab } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
-import { formatCurrency, formatPercent, formatShortTimestamp } from '../utils/dashboardFilters';
+import {
+  buildBillableCostSummary,
+  formatPercent,
+  formatShortTimestamp,
+} from '../utils/dashboardFilters';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
 
@@ -144,9 +148,19 @@ export function SimpleDashboardView({
     return all.filter((i) => i.oracleAccountId === selectedAcctId);
   }, [dashboard, selectedAcctId]);
 
-  const totalCost = dashboard?.combinedMonthlyCostUsd ?? 0;
-  const currency = dashboard?.currency ?? 'USD';
-  const freeTierSafe = totalCost <= 0.01 && (dashboard?.criticalAlertsCount ?? 0) === 0;
+  const billableSummary = useMemo(
+    () =>
+      buildBillableCostSummary(
+        {
+          combinedMonthlyCostUsd: dashboard?.combinedMonthlyCostUsd ?? 0,
+          currency: dashboard?.currency ?? 'USD',
+          instances: dashboard?.instances ?? [],
+          accountUsages: dashboard?.accountUsages ?? [],
+        },
+        lang,
+      ),
+    [dashboard, lang],
+  );
   const alertsCount = dashboard?.activeAlertsCount ?? 0;
 
   const openPowerPrompt = (inst: VpsInstance, action: 'START' | 'STOP' | 'RESET') => {
@@ -311,17 +325,18 @@ export function SimpleDashboardView({
       {actionMsg && <div className="sm-safe-note">✓ {actionMsg}</div>}
 
       {/* Always-visible safety + alert summary */}
-      <div className="sm-stat-strip">
+      <div className="sm-stat-strip sm-stat-strip-home">
         <div className="sm-stat-box">
-          <div className="sm-stat-label">{bi('Gói Miễn phí Oracle', 'Oracle Free Tier')}</div>
+          <div className="sm-stat-label">{billableSummary.label}</div>
           <div
             className="sm-stat-val"
-            style={{ color: freeTierSafe ? '#6ee7b7' : '#fcd34d' }}
+            style={{ color: billableSummary.isFree ? '#6ee7b7' : '#fcd34d' }}
           >
-            {freeTierSafe
-              ? bi('🟢 Đang an toàn', '🟢 Safe (Free)')
-              : `⚠ ${formatCurrency(totalCost, currency)}`}
+            {billableSummary.headline}
           </div>
+          {billableSummary.reason && (
+            <div className="sm-stat-note">{billableSummary.reason}</div>
+          )}
         </div>
         <button
           type="button"
@@ -409,7 +424,7 @@ export function SimpleDashboardView({
                   <h2 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>{inst.displayName}</h2>
                   <div className="dktx-hint" style={{ marginTop: 3 }}>
                     {inst.osType === 'windows' ? 'Windows' : 'Linux'} ·{' '}
-                    {acct?.label ?? inst.accountLabel}
+                    {bi('Tài khoản:', 'Account:')} {acct?.label ?? inst.accountLabel}
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
                     <span className="dktx-badge dktx-badge-info">

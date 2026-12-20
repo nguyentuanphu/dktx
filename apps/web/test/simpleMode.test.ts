@@ -37,7 +37,10 @@ import {
   getDefaultUsernameForOsKind,
 } from '../src/utils/osSelection.js';
 import { translatePlainAlert, translatePlainError } from '../src/utils/plainErrors.js';
-import { COMMON_OCI_REGIONS } from '../src/utils/dashboardFilters.js';
+import {
+  buildBillableCostSummary,
+  COMMON_OCI_REGIONS,
+} from '../src/utils/dashboardFilters.js';
 
 if (!globalThis.crypto) {
   Object.defineProperty(globalThis, 'crypto', { value: webcrypto });
@@ -259,4 +262,39 @@ test('parseAndLockImportedSshKey decrypts passphrase-protected OpenSSH bcrypt ke
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('buildBillableCostSummary distinguishes $0 Free Tier vs paid Windows license reason', () => {
+  const freeVi = buildBillableCostSummary(
+    {
+      combinedMonthlyCostUsd: 0,
+      currency: 'USD',
+      instances: [{ osType: 'linux', windowsLicenseNotice: null, isAlwaysFreeCandidate: true }],
+    },
+    'vi',
+  );
+  assert.equal(freeVi.isFree, true);
+  assert.equal(freeVi.label, 'Chi phí ngoài gói miễn phí tháng này');
+  assert.equal(freeVi.headline, '$0 – trong gói miễn phí');
+  assert.equal(freeVi.reason, null);
+
+  const winVi = buildBillableCostSummary(
+    {
+      combinedMonthlyCostUsd: 113.56,
+      currency: 'USD',
+      instances: [
+        { osType: 'linux', windowsLicenseNotice: null, isAlwaysFreeCandidate: true },
+        {
+          osType: 'windows',
+          windowsLicenseNotice: 'Windows Server license fees apply even on Always Free shapes.',
+          isAlwaysFreeCandidate: false,
+        },
+      ],
+    },
+    'vi',
+  );
+  assert.equal(winVi.isFree, false);
+  assert.equal(winVi.label, 'Chi phí ngoài gói miễn phí tháng này');
+  assert.equal(winVi.headline, '⚠ $113.56');
+  assert.match(winVi.reason ?? '', /Bản quyền Windows/);
 });
