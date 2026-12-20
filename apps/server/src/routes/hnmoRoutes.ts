@@ -1,3 +1,4 @@
+import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type Response } from 'express';
 import {
   canPerform,
@@ -63,24 +64,100 @@ function resolveConfirmText(
 function handleBridgeError(res: Response, err: unknown): void {
   if (err instanceof HnmoBridgeError) {
     let status = 502;
+    let code: string = err.code;
+    let rePairRequired = false;
+    let messageVi = err.messageVi;
     if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
       status = 400;
-    } else if (err.statusCode === 400 || err.statusCode === 404 || err.statusCode === 409 || err.statusCode === 413 || err.statusCode === 429) {
+    } else if (
+      err.statusCode === 400 ||
+      err.statusCode === 404 ||
+      err.statusCode === 409 ||
+      err.statusCode === 413 ||
+      err.statusCode === 429 ||
+      err.statusCode === 504
+    ) {
       status = err.statusCode;
     } else if (err.statusCode === 401 || err.statusCode === 403) {
       status = 403;
+      code = 'REPAIR_REQUIRED';
+      rePairRequired = true;
+      messageVi =
+        messageVi ??
+        'Thiết bị HVR bị từ chối hoặc đã bị thu hồi trên HNMO Bridge — vui lòng ghép nối lại bằng mã 1 lần mới.';
     }
     res.status(status).json({
       error: err.message,
-      code: err.code,
+      code,
+      ...(rePairRequired ? { rePairRequired: true } : {}),
       ...(err.bridgeErrorCode ? { bridgeErrorCode: err.bridgeErrorCode } : {}),
-      ...(err.messageVi ? { messageVi: err.messageVi } : {}),
+      ...(messageVi ? { messageVi } : {}),
       ...(err.errorDetails ? { details: err.errorDetails } : {}),
     });
     return;
   }
   const msg = err instanceof Error ? err.message : 'HNMO Bridge request failed.';
   res.status(502).json({ error: msg });
+}
+
+function resolveReadyBridgeTarget(
+  services: AppServices,
+  instanceId: string,
+  res: Response,
+  opts: { allowDisabled?: boolean } = {},
+) {
+  const instance = services.repos.instances.getInstanceById(instanceId);
+  if (!instance) {
+    res.status(404).json({ error: 'Instance not found.' });
+    return null;
+  }
+
+  const link = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+  if (!link) {
+    res.status(404).json({ error: 'No HNMO Bridge link configured for this instance.' });
+    return null;
+  }
+
+  if (link.rePairRequired || !link.hasPairedDevice) {
+    const reason =
+      link.rePairReason ??
+      'HNMO link requires re-pairing before polling or control can continue.';
+    res.status(409).json({
+      error: reason,
+      code: 'REPAIR_REQUIRED',
+      rePairRequired: true,
+      rePairReason: reason,
+      messageVi:
+        'Liên kết HNMO cũ hoặc vừa đổi URL Bridge — cần ghép nối lại bằng mã 1 lần mới.',
+    });
+    return null;
+  }
+
+  if (!opts.allowDisabled && !link.enabled) {
+    res.status(404).json({ error: 'Enabled HNMO Bridge link not found for instance.' });
+    return null;
+  }
+
+  const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
+  if (!creds) {
+    res.status(409).json({
+      error: 'Stored device token is missing or invalid — re-pair with a one-time pairing code.',
+      code: 'REPAIR_REQUIRED',
+      rePairRequired: true,
+      messageVi: 'Thiếu token thiết bị hợp lệ — vui lòng ghép nối lại bằng mã 1 lần mới.',
+    });
+    return null;
+  }
+
+  return {
+    instance,
+    link,
+    target: {
+      bridgeBaseUrl: creds.bridgeBaseUrl,
+      bearerToken: creds.bearerToken,
+      mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
+    },
+  };
 }
 
 /**
@@ -336,6 +413,7 @@ export function createHnmoRouter(services: AppServices): Router {
         enabled,
         allowedTailnetSuffix: services.config.tailnetSuffix,
       });
+      const urlChanged = Boolean(link.rePairRequired) && !link.hasHostToken;
 
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -349,10 +427,15 @@ export function createHnmoRouter(services: AppServices): Router {
         details: {
           bridgeBaseUrl: link.bridgeBaseUrl,
           enabled: link.enabled,
+          urlChanged,
+          rePairRequired: Boolean(link.rePairRequired),
         },
       });
 
-      res.json({ link });
+      res.json({
+        link,
+        rePairRequired: Boolean(link.rePairRequired),
+      });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to update HNMO link.',
@@ -427,32 +510,27 @@ export function createHnmoRouter(services: AppServices): Router {
     requireRole(services, 'hnmo:control_safe'),
     asyncRoute(async (req, res) => {
       const instanceId = getParam(req, 'instanceId');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res, {
+        allowDisabled: true,
+      });
+      if (!resolved) return;
 
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds) {
-        res.status(404).json({ error: 'No HNMO Bridge link configured for this instance.' });
-        return;
-      }
-
-      const mockMode = isMockBridgeAccount(services, instance.oracleAccountId);
       try {
-        const status = await services.hnmoBridge.getStatus({
-          bridgeBaseUrl: creds.bridgeBaseUrl,
-          bearerToken: creds.bearerToken,
-          mockMode,
-        });
+        const status = await services.hnmoBridge.getStatus(resolved.target);
         services.repos.hnmoLinks.updatePollResult(instanceId, status, null);
-        await services.alertEngine.evaluateHnmoAlerts(instance, status);
+        await services.alertEngine.evaluateHnmoAlerts(resolved.instance, status);
         res.json({
           link: services.repos.hnmoLinks.getLinkByInstanceId(instanceId),
         });
       } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
+        const isAuthRevoked =
+          err instanceof HnmoBridgeError &&
+          (err.statusCode === 401 || err.statusCode === 403);
+        const errMsg = isAuthRevoked
+          ? 'Re-pair required: paired device token was rejected by HNMO Bridge.'
+          : err instanceof Error
+            ? err.message
+            : String(err);
         services.repos.hnmoLinks.updatePollResult(instanceId, null, errMsg);
         handleBridgeError(res, err);
       }
@@ -465,28 +543,12 @@ export function createHnmoRouter(services: AppServices): Router {
     requireRole(services, 'fleet:read'),
     asyncRoute(async (req, res) => {
       const instanceId = getParam(req, 'instanceId');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
-
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds || !creds.enabled) {
-        res.status(404).json({ error: 'Enabled HNMO Bridge link not found for instance.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
 
       const realm = typeof req.query.realm === 'string' ? req.query.realm.trim() : undefined;
       try {
-        const result = await services.hnmoBridge.getPlayers(
-          {
-            bridgeBaseUrl: creds.bridgeBaseUrl,
-            bearerToken: creds.bearerToken,
-            mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
-          },
-          realm,
-        );
+        const result = await services.hnmoBridge.getPlayers(resolved.target, realm);
         res.json(result);
       } catch (err) {
         handleBridgeError(res, err);
@@ -500,24 +562,11 @@ export function createHnmoRouter(services: AppServices): Router {
     requireRole(services, 'fleet:read'),
     asyncRoute(async (req, res) => {
       const instanceId = getParam(req, 'instanceId');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
-
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds || !creds.enabled) {
-        res.status(404).json({ error: 'Enabled HNMO Bridge link not found for instance.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
 
       try {
-        const result = await services.hnmoBridge.getBackups({
-          bridgeBaseUrl: creds.bridgeBaseUrl,
-          bearerToken: creds.bearerToken,
-          mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
-        });
+        const result = await services.hnmoBridge.getBackups(resolved.target);
         res.json(result);
       } catch (err) {
         handleBridgeError(res, err);
@@ -533,35 +582,51 @@ export function createHnmoRouter(services: AppServices): Router {
       const auth = (req as RequestWithAuth).auth!;
       const instanceId = getParam(req, 'instanceId');
       const fileName = getParam(req, 'fileName');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
-
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds || !creds.enabled) {
-        res.status(404).json({ error: 'Enabled HNMO Bridge link not found for instance.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
 
       const ok = await verifyStepUp(services, req, res, {
         action: 'hnmo:control_destructive',
         targetType: 'hnmo_link',
         targetId: instanceId,
-        targetName: instance.displayName,
+        targetName: resolved.instance.displayName,
       });
       if (!ok) return;
 
+      const abortController = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onResClose);
+
       try {
-        const archive = await services.hnmoBridge.downloadBackup(
-          {
-            bridgeBaseUrl: creds.bridgeBaseUrl,
-            bearerToken: creds.bearerToken,
-            mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
-          },
+        const archive = await services.hnmoBridge.openBackupDownloadStream(
+          resolved.target,
           fileName,
+          abortController.signal,
         );
+
+        let streamedBytes = 0;
+        archive.stream.on('data', (chunk: Buffer | Uint8Array) => {
+          streamedBytes += chunk.byteLength;
+        });
+
+        const safeAttachmentName =
+          archive.fileName.replace(/["\\\r\n\x00-\x1f\x7f]/g, '') || 'hnmo-backup.zip';
+
+        res.setHeader('Content-Type', archive.contentType);
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeAttachmentName}"`,
+        );
+        if (archive.contentLength !== null) {
+          res.setHeader('Content-Length', String(archive.contentLength));
+        }
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+
+        await pipeline(archive.stream, res);
 
         services.repos.audit.log({
           actorUserId: auth.user.id,
@@ -572,18 +637,30 @@ export function createHnmoRouter(services: AppServices): Router {
           targetType: 'hnmo_link',
           targetId: instanceId,
           outcome: 'success',
-          details: { fileName: archive.fileName, bytes: archive.data.byteLength },
+          details: { fileName: safeAttachmentName, bytes: streamedBytes },
         });
-
-        res.setHeader('Content-Type', archive.contentType);
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="${archive.fileName.replace(/["\\r\\n]/g, '')}"`,
-        );
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.send(archive.data);
       } catch (err) {
-        handleBridgeError(res, err);
+        services.repos.audit.log({
+          actorUserId: auth.user.id,
+          actorLoginName: auth.user.loginName,
+          actorRole: auth.user.role,
+          sourceIp: auth.sourceIp,
+          operation: 'hnmo:backup_download',
+          targetType: 'hnmo_link',
+          targetId: instanceId,
+          outcome: 'failed',
+          details: {
+            fileName,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        });
+        if (!res.headersSent) {
+          handleBridgeError(res, err);
+        } else if (!res.destroyed) {
+          res.destroy(err instanceof Error ? err : undefined);
+        }
+      } finally {
+        res.off('close', onResClose);
       }
     }),
   );
@@ -595,25 +672,12 @@ export function createHnmoRouter(services: AppServices): Router {
     asyncRoute(async (req, res) => {
       const instanceId = getParam(req, 'instanceId');
       const operationId = getParam(req, 'operationId');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
-
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds || !creds.enabled) {
-        res.status(404).json({ error: 'Enabled HNMO Bridge link not found for instance.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
 
       try {
         const result = await services.hnmoBridge.getOperationStatus(
-          {
-            bridgeBaseUrl: creds.bridgeBaseUrl,
-            bearerToken: creds.bearerToken,
-            mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
-          },
+          resolved.target,
           operationId,
         );
         res.json(result);
@@ -630,17 +694,9 @@ export function createHnmoRouter(services: AppServices): Router {
     asyncRoute(async (req, res) => {
       const auth = (req as RequestWithAuth).auth!;
       const instanceId = getParam(req, 'instanceId');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
-
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds || !creds.enabled) {
-        res.status(404).json({ error: 'Enabled HNMO Bridge link not found for instance.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+      const instance = resolved.instance;
 
       const body = (req.body ?? {}) as {
         action?: unknown;
@@ -691,11 +747,7 @@ export function createHnmoRouter(services: AppServices): Router {
         if (!ok) return;
       }
 
-      const target = {
-        bridgeBaseUrl: creds.bridgeBaseUrl,
-        bearerToken: creds.bearerToken,
-        mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
-      };
+      const target = resolved.target;
 
       const confirmText = resolveConfirmText(payload, req.body);
 
@@ -841,27 +893,13 @@ export function createHnmoRouter(services: AppServices): Router {
     asyncRoute(async (req, res) => {
       const auth = (req as RequestWithAuth).auth!;
       const instanceId = getParam(req, 'instanceId');
-      const instance = services.repos.instances.getInstanceById(instanceId);
-      if (!instance) {
-        res.status(404).json({ error: 'Instance not found.' });
-        return;
-      }
-
-      const creds = services.repos.hnmoLinks.getDecryptedCredentials(instanceId);
-      if (!creds || !creds.enabled) {
-        res.status(404).json({ error: 'Enabled HNMO Bridge link not found.' });
-        return;
-      }
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
 
       try {
-        const result = await services.hnmoBridge.triggerBackup(
-          {
-            bridgeBaseUrl: creds.bridgeBaseUrl,
-            bearerToken: creds.bearerToken,
-            mockMode: isMockBridgeAccount(services, instance.oracleAccountId),
-          },
-          { includeDatabase: true },
-        );
+        const result = await services.hnmoBridge.triggerBackup(resolved.target, {
+          includeDatabase: true,
+        });
 
         const fileName = result.backup?.fileName;
 

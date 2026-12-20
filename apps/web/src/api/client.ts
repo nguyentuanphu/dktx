@@ -1101,9 +1101,25 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return unwrapList<HnmoLinkSummary>(data, 'links', 'hnmoLinks');
     },
 
+    async pairHnmo(
+      instanceId: string,
+      input: { bridgeBaseUrl: string; pairingCode: string; deviceName?: string; enabled?: boolean },
+      stepUp: StepUpProof,
+    ): Promise<{ link: HnmoLinkSummary; device?: unknown }> {
+      const { data } = await request<unknown>(`/api/hnmo/${encodeURIComponent(instanceId)}/pair`, {
+        method: 'POST',
+        body: { ...input, stepUp },
+      });
+      const rec = asRecord(data);
+      return {
+        link: (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary),
+        device: rec?.device,
+      };
+    },
+
     async linkHnmo(
       instanceId: string,
-      input: { bridgeBaseUrl: string; hostToken?: string; enabled?: boolean },
+      input: { bridgeBaseUrl: string; pairingCode?: string; deviceName?: string; enabled?: boolean },
       stepUp?: StepUpProof,
     ): Promise<HnmoLinkSummary> {
       const { data } = await request<unknown>(`/api/hnmo/${encodeURIComponent(instanceId)}/link`, {

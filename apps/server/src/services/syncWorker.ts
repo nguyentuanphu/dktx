@@ -39,7 +39,8 @@ export interface SyncWorkerRepositories {
   hnmoLinks: Pick<
     DktxRepositories['hnmoLinks'],
     'getDecryptedCredentials' | 'getDecryptedHostToken' | 'updatePollResult'
-  >;
+  > &
+    Partial<Pick<DktxRepositories['hnmoLinks'], 'getLinkByInstanceId'>>;
 }
 
 export interface SyncWorkerAuditLogger {
@@ -266,6 +267,22 @@ export class SyncWorker {
 
       for (const instance of savedInstances) {
         let evaluatedInstance = instance;
+        const hnmoLink = this.repos.hnmoLinks.getLinkByInstanceId?.(instance.id) ?? null;
+        if (hnmoLink && hnmoLink.enabled && (hnmoLink.rePairRequired || !hnmoLink.hasPairedDevice)) {
+          this.repos.hnmoLinks.updatePollResult(
+            instance.id,
+            hnmoLink.lastStatus,
+            hnmoLink.rePairReason ??
+              'Re-pair required: legacy HNMO link has no paired device.',
+            nowIso,
+          );
+          const instAlerts = await this.alertEngine.evaluateInstanceAlerts(
+            evaluatedInstance,
+            rules,
+          );
+          alertsTriggered += instAlerts.length;
+          continue;
+        }
         const hnmoCreds = this.repos.hnmoLinks.getDecryptedCredentials(instance.id);
         if (hnmoCreds && hnmoCreds.enabled) {
           hnmoPolledCount += 1;

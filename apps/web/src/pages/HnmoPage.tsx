@@ -37,7 +37,7 @@ type PendingHnmoDialog =
       kind: 'link';
       instanceId: string;
       bridgeBaseUrl: string;
-      hostToken?: string;
+      pairingCode?: string;
       enabled: boolean;
       title: string;
       description: string;
@@ -173,9 +173,9 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'success' | 'info' | 'warning' | 'error'; text: string } | null>(null);
 
-  // Bridge Link form
+  // Bridge Link / Pairing form
   const [bridgeBaseUrl, setBridgeBaseUrl] = useState('');
-  const [hostToken, setHostToken] = useState('');
+  const [pairingCode, setPairingCode] = useState('');
   const [bridgeEnabled, setBridgeEnabled] = useState(true);
   const [urlValidationError, setUrlValidationError] = useState<string | null>(null);
 
@@ -262,11 +262,11 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
     if (selectedLink) {
       setBridgeBaseUrl(selectedLink.bridgeBaseUrl);
       setBridgeEnabled(selectedLink.enabled);
-      setHostToken('');
+      setPairingCode('');
     } else if (prefilledBridgeUrl) {
       setBridgeBaseUrl(prefilledBridgeUrl);
       setBridgeEnabled(true);
-      setHostToken('');
+      setPairingCode('');
       setPrefilledBridgeUrl(null);
     } else if (selectedInstance) {
       const candidateHost =
@@ -276,10 +276,10 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
         '';
       setBridgeBaseUrl(candidateHost ? `http://${candidateHost}:8080` : '');
       setBridgeEnabled(true);
-      setHostToken('');
+      setPairingCode('');
     } else {
       setBridgeBaseUrl('');
-      setHostToken('');
+      setPairingCode('');
     }
     setUrlValidationError(null);
     setRestoreTarget(null);
@@ -330,6 +330,15 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
     }
   }, []);
 
+  const selectedRePairNeeded = Boolean(
+    selectedLink && (selectedLink.rePairRequired || !selectedLink.hasPairedDevice),
+  );
+  const bridgeUrlModified = Boolean(
+    selectedLink &&
+      bridgeBaseUrl.trim().replace(/\/+$/, '').toLowerCase() !==
+        selectedLink.bridgeBaseUrl.trim().replace(/\/+$/, '').toLowerCase(),
+  );
+
   const handleLinkSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!selectedInstance || !isAdmin) return;
@@ -347,8 +356,11 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
       return;
     }
 
-    if (!selectedLink?.hasHostToken && !hostToken.trim()) {
-      setUrlValidationError('HNMO Bridge Host Token is required when linking a host.');
+    const cleanCode = pairingCode.trim();
+    if ((!selectedLink || selectedRePairNeeded) && !cleanCode) {
+      setUrlValidationError(
+        'A one-time HNMO pairing code (or hnmo-pair:// QR payload) is required to pair this host.',
+      );
       return;
     }
 
@@ -357,11 +369,19 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
       kind: 'link',
       instanceId: selectedInstance.id,
       bridgeBaseUrl: trimmedUrl,
-      hostToken: hostToken.trim() || undefined,
+      pairingCode: cleanCode || undefined,
       enabled: bridgeEnabled,
-      title: `Link HNMO Bridge to "${selectedInstance.displayName}"`,
-      description: `Store encrypted host token and private Bridge URL (${trimmedUrl}) for "${selectedInstance.displayName}".`,
-      confirmLabel: 'Save HNMO Link',
+      title: cleanCode
+        ? `Pair HNMO Device to "${selectedInstance.displayName}"`
+        : bridgeUrlModified
+          ? `Change Bridge URL & Clear Token for "${selectedInstance.displayName}"`
+          : `Update HNMO Link on "${selectedInstance.displayName}"`,
+      description: cleanCode
+        ? `Redeem one-time pairing code against ${trimmedUrl} and store an encrypted per-device bearer token for "${selectedInstance.displayName}".`
+        : bridgeUrlModified
+          ? `Changing Bridge URL to ${trimmedUrl} will clear the existing paired token and require re-pairing.`
+          : `Update Bridge settings for "${selectedInstance.displayName}".`,
+      confirmLabel: cleanCode ? 'Pair HNMO Device' : 'Save HNMO Link',
       requiredTargetName: selectedInstance.displayName,
     });
   };
@@ -596,24 +616,37 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
 
     try {
       if (pendingDialog.kind === 'link') {
-        const saved = await api.linkHnmo(
-          pendingDialog.instanceId,
-          {
-            bridgeBaseUrl: pendingDialog.bridgeBaseUrl,
-            hostToken: pendingDialog.hostToken,
-            enabled: pendingDialog.enabled,
-          },
-          proof,
-        );
+        const saved = pendingDialog.pairingCode
+          ? (
+              await api.pairHnmo(
+                pendingDialog.instanceId,
+                {
+                  bridgeBaseUrl: pendingDialog.bridgeBaseUrl,
+                  pairingCode: pendingDialog.pairingCode,
+                  enabled: pendingDialog.enabled,
+                },
+                proof,
+              )
+            ).link
+          : await api.linkHnmo(
+              pendingDialog.instanceId,
+              {
+                bridgeBaseUrl: pendingDialog.bridgeBaseUrl,
+                enabled: pendingDialog.enabled,
+              },
+              proof,
+            );
         setLinks((prev) =>
           prev.some((l) => l.instanceId === saved.instanceId)
             ? prev.map((l) => (l.instanceId === saved.instanceId ? saved : l))
             : [...prev, saved],
         );
-        setHostToken('');
+        setPairingCode('');
         setBanner({
-          kind: 'success',
-          text: `Saved HNMO Bridge link (${saved.bridgeBaseUrl}). Click "Poll Status Now" to fetch live status.`,
+          kind: saved.rePairRequired ? 'warning' : 'success',
+          text: saved.rePairRequired
+            ? `Updated Bridge URL (${saved.bridgeBaseUrl}) and cleared previous token — re-pair with a one-time pairing code to resume control.`
+            : `Paired HNMO Bridge (${saved.bridgeBaseUrl}). Click "Poll Status Now" to fetch live status.`,
         });
       } else if (pendingDialog.kind === 'unlink') {
         const res = await fetch(`/api/hnmo/${encodeURIComponent(pendingDialog.instanceId)}/link`, {
@@ -734,10 +767,11 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
             <button
               type="button"
               className="dktx-btn dktx-btn-primary"
-              disabled={polling}
+              disabled={polling || selectedRePairNeeded}
+              title={selectedRePairNeeded ? 'Re-pair required before polling' : undefined}
               onClick={() => void handlePollNow()}
             >
-              {polling ? 'Polling Bridge…' : '⟳ Poll Status Now'}
+              {polling ? 'Polling Bridge…' : selectedRePairNeeded ? '⚠ Re-pair Needed' : '⟳ Poll Status Now'}
             </button>
           )}
         </div>
@@ -866,16 +900,28 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
       <section className="dktx-card" aria-label="HNMO Host Selection and Bridge Link">
         <div className="dktx-card-header">
           <div>
-            <h2 className="dktx-card-title">Select VPS Instance &amp; Link HNMO Bridge</h2>
+            <h2 className="dktx-card-title">Select VPS Instance &amp; Pair HNMO Bridge</h2>
             <div className="dktx-hint">
               Bridge URL must satisfy <code className="dktx-code">validatePrivateBridgeUrl</code>{' '}
               (Tailscale <code className="dktx-code">100.64.0.0/10</code>,{' '}
-              <code className="dktx-code">*.ts.net</code>, RFC1918, or loopback). Host token is encrypted at rest.
+              configured <code className="dktx-code">*.ts.net</code>, RFC1918, or loopback). Per-device bearer tokens are encrypted at rest and cleared automatically if Bridge URL changes.
             </div>
           </div>
           {selectedLink && (
-            <span className={selectedLink.enabled ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-muted'}>
-              {selectedLink.enabled ? 'Bridge Linked & Enabled' : 'Bridge Linked (Disabled)'}
+            <span
+              className={
+                selectedRePairNeeded
+                  ? 'dktx-badge dktx-badge-warn'
+                  : selectedLink.enabled
+                    ? 'dktx-badge dktx-badge-ok'
+                    : 'dktx-badge dktx-badge-muted'
+              }
+            >
+              {selectedRePairNeeded
+                ? '⚠ Re-pair Needed'
+                : selectedLink.enabled
+                  ? 'Device Paired & Enabled'
+                  : 'Device Paired (Disabled)'}
             </span>
           )}
         </div>
@@ -957,15 +1003,33 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
             </div>
 
             <SafeSecretInput
-              id="hnmo-host-token"
-              label="HNMO Bridge Host Token (X-HNMO-Host-Token)"
-              value={hostToken}
-              onChange={setHostToken}
-              hasExistingSecret={Boolean(selectedLink?.hasHostToken)}
-              required={!selectedLink?.hasHostToken}
+              id="hnmo-pairing-code"
+              label="HNMO One-Time Pairing Code (or hnmo-pair:// QR payload)"
+              value={pairingCode}
+              onChange={setPairingCode}
+              hasExistingSecret={Boolean(selectedLink?.hasPairedDevice) && !bridgeUrlModified}
+              required={!selectedLink || selectedRePairNeeded}
               disabled={!isAdmin}
-              placeholder="Paste HNMO Bridge Host Token locally"
+              placeholder="Paste one-time pairing code from HNMO AdminPanel -> Remote Management"
             />
+
+            {selectedRePairNeeded && (
+              <div className="dktx-alert-banner dktx-alert-warning" style={{ marginBottom: 0 }} role="alert">
+                <span>
+                  <strong>Re-pair needed:</strong>{' '}
+                  {selectedLink?.rePairReason ??
+                    'Legacy link without a paired device (or Bridge URL changed). Generate a one-time pairing code in HNMO AdminPanel and re-pair below.'}
+                </span>
+              </div>
+            )}
+
+            {bridgeUrlModified && !pairingCode.trim() && (
+              <div className="dktx-alert-banner dktx-alert-warning" style={{ marginBottom: 0 }}>
+                <span>
+                  Changing the Bridge URL clears the stored device token automatically and requires re-pairing.
+                </span>
+              </div>
+            )}
 
             {urlValidationError && (
               <div className="dktx-alert-banner dktx-alert-error" style={{ marginBottom: 0 }} role="alert">
@@ -1007,7 +1071,13 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
                 )}
                 {isAdmin ? (
                   <button type="submit" className="dktx-btn dktx-btn-primary">
-                    {selectedLink ? 'Update HNMO Bridge (2FA)' : 'Link HNMO Bridge (2FA)'}
+                    {selectedRePairNeeded || pairingCode.trim() || !selectedLink
+                      ? selectedRePairNeeded
+                        ? 'Re-pair HNMO Device (2FA)'
+                        : 'Pair HNMO Device (2FA)'
+                      : bridgeUrlModified
+                        ? 'Change URL & Require Re-pair (2FA)'
+                        : 'Update HNMO Link (2FA)'}
                   </button>
                 ) : (
                   <span className="dktx-hint">Administrator role required to modify Bridge links.</span>

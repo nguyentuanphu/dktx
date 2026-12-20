@@ -891,6 +891,32 @@ describe('db/repositories.ts', () => {
       assert.ok(decryptCallCount > 0);
       assert.equal(decryptedLink?.bearerToken, secretBearerToken);
       assert.equal(decryptedLink?.authMode, 'bearer');
+      assert.equal(fetchedLink?.rePairRequired, false);
+
+      // URL change clears paired device token & forces re-pair so old token is never sent to a new host
+      const urlChangedLink = repos.hnmoLinks.upsertLink({
+        instanceId: instance.id,
+        bridgeBaseUrl: 'http://100.64.0.99:8080',
+        enabled: true,
+      });
+      assert.equal(urlChangedLink.hasHostToken, false);
+      assert.equal(urlChangedLink.hasPairedDevice, false);
+      assert.equal(urlChangedLink.pairedDeviceId, null);
+      assert.equal(urlChangedLink.rePairRequired, true);
+      assert.equal(repos.hnmoLinks.getDecryptedCredentials(instance.id), null);
+
+      // Legacy unpaired link (non-empty host_token_enc, null paired_device_id) surfaces rePairRequired and never decrypts legacy token
+      const rawVault = new CryptoVault(randomBytes(32));
+      const legacyEnc = rawVault.encrypt('legacy-shared-host-token');
+      db.prepare(
+        `UPDATE hnmo_links SET host_token_enc = ?, paired_device_id = NULL, paired_device_name = NULL, paired_role = NULL, last_error = NULL WHERE instance_id = ?`,
+      ).run(legacyEnc, instance.id);
+      const legacySummary = repos.hnmoLinks.getLinkByInstanceId(instance.id);
+      assert.equal(legacySummary?.hasHostToken, true);
+      assert.equal(legacySummary?.hasPairedDevice, false);
+      assert.equal(legacySummary?.rePairRequired, true);
+      assert.match(legacySummary?.rePairReason ?? '', /re-pair/i);
+      assert.equal(repos.hnmoLinks.getDecryptedCredentials(instance.id), null);
 
       // 6. KV config
       repos.kvConfig.set('vapid_private', 'secret-vapid-value', true);

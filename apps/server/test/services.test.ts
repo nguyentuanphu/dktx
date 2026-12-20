@@ -942,6 +942,86 @@ test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces p
       err.code === 'BRIDGE_UNREACHABLE' &&
       !err.message.includes('super-secret-bearer-token'),
   );
+
+  // Backup download streaming enforces Content-Length cap, chunked stream cap, and body timeout
+  const cappedContentLenClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    maxBackupDownloadBytes: 64,
+    fetchFn: async () =>
+      new Response(new Uint8Array(32), {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'content-length': '4096',
+        },
+      }),
+  });
+  await assert.rejects(
+    () => cappedContentLenClient.openBackupDownloadStream(tailTarget, 'snap.zip'),
+    (err: unknown) => err instanceof HnmoBridgeError && err.statusCode === 413,
+  );
+
+  const cappedChunkedClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    maxBackupDownloadBytes: 50,
+    fetchFn: async () => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(30).fill(0x41));
+          ctrl.enqueue(new Uint8Array(30).fill(0x42));
+          ctrl.close();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+  const chunkedOpened = await cappedChunkedClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of chunkedOpened.stream) {
+        // consume stream until cap triggers
+      }
+    },
+    (err: unknown) => err instanceof HnmoBridgeError && err.statusCode === 413,
+  );
+
+  const stalledBodyClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 40,
+    fetchFn: async (_url, init) => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(8).fill(0x50));
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              ctrl.error(new Error('aborted'));
+            } catch {
+              // ignore already closed
+            }
+          });
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+  const stalledOpened = await stalledBodyClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of stalledOpened.stream) {
+        // wait for body timeout
+      }
+    },
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504,
+  );
 });
 
 test('SshTicketService enforces single-use consumption, TTL expiration, and private-mesh policy', () => {

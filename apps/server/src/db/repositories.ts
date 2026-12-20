@@ -2348,6 +2348,17 @@ export class SafetyLocksRepository {
   }
 }
 
+export function normalizeBridgeUrlForCompare(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${cleanPath}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
 export class HnmoLinksRepository {
   constructor(
     private readonly db: DatabaseSync,
@@ -2357,6 +2368,13 @@ export class HnmoLinksRepository {
   private mapSummary(row: Row): HnmoLinkSummary {
     const hasToken = Number(row.has_host_token) === 1;
     const pairedDeviceId = asNullableString(row.paired_device_id);
+    const hasPairedDevice = hasToken && Boolean(pairedDeviceId);
+    const rePairRequired = !hasPairedDevice;
+    const rePairReason = rePairRequired
+      ? !hasToken
+        ? 'Bridge URL changed or paired device token was cleared — re-pair with a one-time pairing code.'
+        : 'Legacy link without a paired device — Control API v2 requires re-pairing with a one-time pairing code.'
+      : null;
     const pairedRoleRaw = asNullableString(row.paired_role);
     const pairedRole =
       pairedRoleRaw === 'Viewer' ||
@@ -2368,7 +2386,9 @@ export class HnmoLinksRepository {
       instanceId: String(row.instance_id),
       bridgeBaseUrl: String(row.bridge_base_url),
       hasHostToken: hasToken,
-      hasPairedDevice: hasToken && Boolean(pairedDeviceId),
+      hasPairedDevice,
+      rePairRequired,
+      rePairReason,
       pairedDeviceId,
       pairedDeviceName: asNullableString(row.paired_device_name),
       pairedRole,
@@ -2379,7 +2399,7 @@ export class HnmoLinksRepository {
         row.last_status_json,
         null,
       ),
-      lastError: asNullableString(row.last_error),
+      lastError: asNullableString(row.last_error) ?? rePairReason,
     };
   }
 
@@ -2435,8 +2455,10 @@ export class HnmoLinksRepository {
           ? input.hostToken.trim()
           : null;
     const existing = this.db
-      .prepare('SELECT instance_id, enabled FROM hnmo_links WHERE instance_id = ?')
-      .get(input.instanceId) as { instance_id: string; enabled: number } | undefined;
+      .prepare('SELECT instance_id, bridge_base_url, enabled FROM hnmo_links WHERE instance_id = ?')
+      .get(input.instanceId) as
+      | { instance_id: string; bridge_base_url: string; enabled: number }
+      | undefined;
 
     if (!existing) {
       if (!rawToken) {
@@ -2480,6 +2502,7 @@ export class HnmoLinksRepository {
                  paired_device_name = COALESCE(?, paired_device_name),
                  paired_role = COALESCE(?, paired_role),
                  auth_mode = 'bearer',
+                 last_error = NULL,
                  enabled = ?, updated_at = ?
              WHERE instance_id = ?`,
           )
@@ -2494,13 +2517,36 @@ export class HnmoLinksRepository {
             input.instanceId,
           );
       } else {
-        this.db
-          .prepare(
-            `UPDATE hnmo_links
-             SET bridge_base_url = ?, enabled = ?, updated_at = ?
-             WHERE instance_id = ?`,
-          )
-          .run(normalizedUrl, enabled, now, input.instanceId);
+        const urlChanged =
+          normalizeBridgeUrlForCompare(existing.bridge_base_url) !==
+          normalizeBridgeUrlForCompare(normalizedUrl);
+        if (urlChanged) {
+          this.db
+            .prepare(
+              `UPDATE hnmo_links
+               SET bridge_base_url = ?, host_token_enc = '',
+                   paired_device_id = NULL, paired_device_name = NULL, paired_role = NULL,
+                   last_status_json = NULL,
+                   last_error = ?,
+                   enabled = ?, updated_at = ?
+               WHERE instance_id = ?`,
+            )
+            .run(
+              normalizedUrl,
+              'Bridge URL changed — stored device token was cleared. Re-pair with a one-time pairing code.',
+              enabled,
+              now,
+              input.instanceId,
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE hnmo_links
+               SET bridge_base_url = ?, enabled = ?, updated_at = ?
+               WHERE instance_id = ?`,
+            )
+            .run(normalizedUrl, enabled, now, input.instanceId);
+        }
       }
     }
 
@@ -2554,8 +2600,13 @@ export class HnmoLinksRepository {
       )
       .get(instanceId) as Row | undefined;
     if (!row) return null;
+    const rawEnc = String(row.host_token_enc ?? '').trim();
+    const pairedDeviceId = asNullableString(row.paired_device_id);
+    if (!rawEnc || !pairedDeviceId) {
+      return null;
+    }
 
-    const decryptedToken = this.vault.decrypt(String(row.host_token_enc));
+    const decryptedToken = this.vault.decrypt(rawEnc);
     const pairedRoleRaw = asNullableString(row.paired_role);
     const pairedRole =
       pairedRoleRaw === 'Viewer' ||
@@ -2569,7 +2620,7 @@ export class HnmoLinksRepository {
       bridgeBaseUrl: String(row.bridge_base_url),
       bearerToken: decryptedToken,
       hostToken: decryptedToken,
-      pairedDeviceId: asNullableString(row.paired_device_id),
+      pairedDeviceId,
       pairedDeviceName: asNullableString(row.paired_device_name),
       pairedRole,
       authMode: 'bearer',

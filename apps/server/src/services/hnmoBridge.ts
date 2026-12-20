@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import {
   extractHnmoPairingCode,
   validatePrivateBridgeUrl,
@@ -38,6 +39,18 @@ export interface HnmoBridgeClientOptions {
   mockMode?: boolean;
   /** Optional configured tailnet suffix (`<tailnet>.ts.net`) required for `.ts.net` Bridge URLs. */
   allowedTailnetSuffix?: string | null;
+  /** Maximum byte size permitted when streaming a backup archive from HNMO Bridge (default: 512 MiB). */
+  maxBackupDownloadBytes?: number;
+  /** Maximum total/idle duration in ms permitted for streaming a backup archive body (default: 120s). */
+  backupBodyTimeoutMs?: number;
+}
+
+export interface HnmoBackupDownloadStream {
+  fileName: string;
+  contentType: string;
+  contentLength: number | null;
+  stream: Readable;
+  abort: () => void;
 }
 
 export type HnmoBridgeErrorCode =
@@ -86,6 +99,9 @@ const VALID_REALMS = new Set<ControlV2RealmKey>(['s6', 's9', 'arena', 'classic']
 const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}\.zip$/;
 const SAFE_OPERATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_TIMEOUT_MS = 8_000;
+export const DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_BACKUP_BODY_TIMEOUT_MS = 120_000;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 interface MockBridgeState {
   v2Status: ControlV2StatusResponse;
@@ -397,6 +413,8 @@ export class HnmoBridgeClient {
   private readonly timeoutMs: number;
   private readonly defaultMockMode: boolean;
   private readonly allowedTailnetSuffix: string | null;
+  private readonly maxBackupDownloadBytes: number;
+  private readonly backupBodyTimeoutMs: number;
   private readonly mockStates = new Map<string, MockBridgeState>();
 
   constructor(options: HnmoBridgeClientOptions = {}) {
@@ -404,6 +422,8 @@ export class HnmoBridgeClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.defaultMockMode = options.mockMode ?? false;
     this.allowedTailnetSuffix = options.allowedTailnetSuffix ?? null;
+    this.maxBackupDownloadBytes = options.maxBackupDownloadBytes ?? DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES;
+    this.backupBodyTimeoutMs = options.backupBodyTimeoutMs ?? DEFAULT_BACKUP_BODY_TIMEOUT_MS;
   }
 
   private validateAndNormalizeBaseUrl(rawUrl: string, endpoint: string): string {
@@ -1039,10 +1059,11 @@ export class HnmoBridgeClient {
     );
   }
 
-  async downloadBackup(
+  async openBackupDownloadStream(
     target: HnmoBridgeTarget,
     fileName: string,
-  ): Promise<{ fileName: string; contentType: string; data: Buffer }> {
+    externalSignal?: AbortSignal,
+  ): Promise<HnmoBackupDownloadStream> {
     const cleanFile = fileName.trim();
     const path = `/api/control/v2/backups/${encodeURIComponent(cleanFile)}`;
     const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
@@ -1058,32 +1079,319 @@ export class HnmoBridgeClient {
 
     const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
     if (useMock) {
+      const buf = Buffer.from(`PK\x05\x06mock-backup:${cleanFile}`, 'utf8');
+      if (buf.byteLength > this.maxBackupDownloadBytes) {
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          `Backup archive exceeds maximum allowed size (${this.maxBackupDownloadBytes} bytes).`,
+          path,
+          413,
+        );
+      }
       return {
         fileName: cleanFile,
         contentType: 'application/zip',
-        data: Buffer.from(`PK\x05\x06mock-backup:${cleanFile}`, 'utf8'),
+        contentLength: buf.byteLength,
+        stream: Readable.from([buf]),
+        abort: () => {},
       };
     }
 
-    const response = await this.requestRaw(baseUrl, 'GET', path, bearerToken);
-    if (!response.ok) {
-      const rawText = await response.text().catch(() => '');
-      let parsed: unknown = null;
-      if (rawText.trim()) {
-        try {
-          parsed = JSON.parse(rawText) as unknown;
-        } catch {
-          parsed = null;
-        }
+    const fetchFn = this.customFetch ?? globalThis.fetch;
+    const url = `${baseUrl}${path}`;
+    const controller = new AbortController();
+    let headerTimedOut = false;
+    let bodyTimedOut = false;
+    let clientAborted = false;
+
+    const onExternalAbort = () => {
+      clientAborted = true;
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
-      throw this.buildHttpError(path, response.status, parsed, rawText);
     }
 
-    const arrayBuf = await response.arrayBuffer();
+    const headerTimer = setTimeout(() => {
+      headerTimedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    headerTimer.unref?.();
+
+    let response: Response;
+    try {
+      response = await fetchFn(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/zip, application/octet-stream, application/json',
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        redirect: 'error',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(headerTimer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      const reason = headerTimedOut
+        ? `request headers timed out after ${this.timeoutMs}ms`
+        : clientAborted
+          ? 'download aborted by client'
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      throw new HnmoBridgeError(
+        'BRIDGE_UNREACHABLE',
+        `HNMO Bridge unreachable at ${baseUrl}${path}: ${reason}`,
+        path,
+        headerTimedOut ? 504 : null,
+      );
+    } finally {
+      clearTimeout(headerTimer);
+    }
+
+    const cleanupSignals = () => {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    if (!response.ok) {
+      try {
+        let rawText = '';
+        if (response.body) {
+          const reader = response.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          try {
+            while (total < MAX_ERROR_BODY_BYTES) {
+              const { value, done } = await reader.read();
+              if (done || !value) break;
+              const slice =
+                total + value.byteLength > MAX_ERROR_BODY_BYTES
+                  ? value.subarray(0, MAX_ERROR_BODY_BYTES - total)
+                  : value;
+              chunks.push(slice);
+              total += slice.byteLength;
+              if (total >= MAX_ERROR_BODY_BYTES) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          rawText = Buffer.concat(chunks).toString('utf8');
+        } else {
+          rawText = (await response.text().catch(() => '')).slice(0, MAX_ERROR_BODY_BYTES);
+        }
+        let parsed: unknown = null;
+        if (rawText.trim()) {
+          try {
+            parsed = JSON.parse(rawText) as unknown;
+          } catch {
+            parsed = null;
+          }
+        }
+        throw this.buildHttpError(path, response.status, parsed, rawText);
+      } finally {
+        cleanupSignals();
+      }
+    }
+
+    const rawLength = response.headers.get('content-length');
+    let parsedContentLength: number | null = null;
+    if (rawLength !== null && rawLength.trim().length > 0) {
+      const n = Number(rawLength.trim());
+      if (Number.isInteger(n) && n >= 0) {
+        parsedContentLength = n;
+        if (n > this.maxBackupDownloadBytes) {
+          controller.abort();
+          void response.body?.cancel().catch(() => {});
+          cleanupSignals();
+          throw new HnmoBridgeError(
+            'INVALID_RESPONSE',
+            `Backup archive size (${n} bytes) exceeds maximum allowed limit (${this.maxBackupDownloadBytes} bytes).`,
+            path,
+            413,
+          );
+        }
+      }
+    }
+
+    const contentType = response.headers.get('content-type') || 'application/zip';
+    const maxBytes = this.maxBackupDownloadBytes;
+    const bodyTimeoutMs = this.backupBodyTimeoutMs;
+
+    if (!response.body) {
+      cleanupSignals();
+      return {
+        fileName: cleanFile,
+        contentType,
+        contentLength: parsedContentLength ?? 0,
+        stream: Readable.from([]),
+        abort: () => {},
+      };
+    }
+
+    const reader = response.body.getReader();
+    let settled = false;
+    let totalBytes = 0;
+
+    const bodyTimer = setTimeout(() => {
+      bodyTimedOut = true;
+      controller.abort();
+      void reader.cancel(new Error(`Backup body timed out after ${bodyTimeoutMs}ms`)).catch(() => {});
+    }, bodyTimeoutMs);
+    bodyTimer.unref?.();
+
+    const finishTimers = () => {
+      clearTimeout(bodyTimer);
+      cleanupSignals();
+    };
+
+    const nodeStream = new Readable({
+      read() {},
+      destroy(err, cb) {
+        if (!settled) {
+          settled = true;
+          controller.abort();
+          void reader.cancel(err ?? undefined).catch(() => {});
+          finishTimers();
+        }
+        cb(err);
+      },
+    });
+
+    const raceWithBodyTimeout = async <R>(promise: Promise<R>): Promise<R> => {
+      return await new Promise<R>((resolve, reject) => {
+        if (bodyTimedOut) {
+          reject(new Error(`Backup download body timed out after ${bodyTimeoutMs}ms.`));
+          return;
+        }
+        const onAbort = () => {
+          reject(
+            new Error(
+              bodyTimedOut
+                ? `Backup download body timed out after ${bodyTimeoutMs}ms.`
+                : 'Backup download aborted.',
+            ),
+          );
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+          (val) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+    };
+
+    void (async () => {
+      try {
+        while (!settled) {
+          const { value, done } = await raceWithBodyTimeout(reader.read());
+          if (done) {
+            settled = true;
+            finishTimers();
+            nodeStream.push(null);
+            return;
+          }
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            settled = true;
+            controller.abort();
+            void reader.cancel().catch(() => {});
+            finishTimers();
+            nodeStream.destroy(
+              new HnmoBridgeError(
+                'INVALID_RESPONSE',
+                `Backup archive stream exceeded maximum allowed size (${maxBytes} bytes).`,
+                path,
+                413,
+              ),
+            );
+            return;
+          }
+          const ok = nodeStream.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          if (!ok && !settled) {
+            await new Promise<void>((resolve) => {
+              const onDrain = () => {
+                nodeStream.off('close', onClose);
+                resolve();
+              };
+              const onClose = () => {
+                nodeStream.off('drain', onDrain);
+                resolve();
+              };
+              nodeStream.once('drain', onDrain);
+              nodeStream.once('close', onClose);
+            });
+          }
+        }
+      } catch (err) {
+        if (settled) return;
+        settled = true;
+        finishTimers();
+        const streamErr = bodyTimedOut
+          ? new HnmoBridgeError(
+              'BRIDGE_UNREACHABLE',
+              `Backup download body timed out after ${bodyTimeoutMs}ms.`,
+              path,
+              504,
+            )
+          : err instanceof HnmoBridgeError
+            ? err
+            : new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                err instanceof Error ? err.message : 'Backup download stream failed.',
+                path,
+                502,
+              );
+        nodeStream.destroy(streamErr);
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Reader already released.
+        }
+      }
+    })();
+
     return {
       fileName: cleanFile,
-      contentType: response.headers.get('content-type') || 'application/zip',
-      data: Buffer.from(arrayBuf),
+      contentType,
+      contentLength: parsedContentLength,
+      stream: nodeStream,
+      abort: () => {
+        if (!settled) {
+          controller.abort();
+          nodeStream.destroy();
+        }
+      },
+    };
+  }
+
+  async downloadBackup(
+    target: HnmoBridgeTarget,
+    fileName: string,
+  ): Promise<{ fileName: string; contentType: string; data: Buffer }> {
+    const opened = await this.openBackupDownloadStream(target, fileName);
+    const chunks: Buffer[] = [];
+    for await (const chunk of opened.stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return {
+      fileName: opened.fileName,
+      contentType: opened.contentType,
+      data: Buffer.concat(chunks),
     };
   }
 

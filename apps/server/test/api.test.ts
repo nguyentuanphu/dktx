@@ -1304,7 +1304,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     );
 
     const dlRes = await fetch(
-      `${baseUrl}/api/hnmo/${opsWin.id}/backups/${encodeURIComponent(backupsRes.data.backups[0]!.fileName)}/download`,
+      `${baseUrl}/api/hnmo/${opsWin.id}/backups/${encodeURIComponent('hnmo-backup-run.zip')}/download`,
       {
         method: 'POST',
         headers: {
@@ -1321,6 +1321,11 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
       },
     );
     assert.equal(dlRes.status, 200);
+    // Regression check: letters 'r' and 'n' must NEVER be stripped from Content-Disposition filename
+    assert.equal(
+      dlRes.headers.get('content-disposition'),
+      'attachment; filename="hnmo-backup-run.zip"',
+    );
     assert.ok((await dlRes.arrayBuffer()).byteLength > 0);
 
     const safeAction = await apiRequest<{ ok: boolean }>(
@@ -1380,6 +1385,76 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     assert.equal(emergencyLockAction.status, 200, emergencyLockAction.rawText);
     assert.equal(emergencyLockAction.data.locked, true);
 
+    const hnmoUrlChangeAdmin = await enrollUserWithTotp(
+      superAdmin2.jar,
+      superAdmin2.wallet,
+      'hnmourladmin',
+      'TestHnmoUrlAdmin!2026',
+      'Administrator',
+    );
+
+    // Changing Bridge URL must clear the paired token & require re-pairing (never send old token to new URL)
+    const changeUrlRes = await apiRequest<{ link: HnmoLinkSummary; rePairRequired?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/link`,
+      {
+        method: 'POST',
+        jar: hnmoUrlChangeAdmin.jar,
+        body: {
+          bridgeBaseUrl: 'http://100.64.10.99:8080',
+          enabled: true,
+          stepUp: {
+            totpCode: hnmoUrlChangeAdmin.wallet.nextCode(),
+            typedConfirmation: opsWin.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(changeUrlRes.status, 200, changeUrlRes.rawText);
+    assert.equal(changeUrlRes.data.rePairRequired, true);
+    assert.equal(changeUrlRes.data.link.hasHostToken, false);
+    assert.equal(changeUrlRes.data.link.hasPairedDevice, false);
+    assert.equal(changeUrlRes.data.link.rePairRequired, true);
+    assert.equal(ctx.repos.hnmoLinks.getDecryptedCredentials(opsWin.id), null);
+
+    const pollAfterUrlChange = await apiRequest<{ code?: string; rePairRequired?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/poll`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(pollAfterUrlChange.status, 409, pollAfterUrlChange.rawText);
+    assert.equal(pollAfterUrlChange.data.code, 'REPAIR_REQUIRED');
+    assert.equal(pollAfterUrlChange.data.rePairRequired, true);
+
+    // Legacy link without a paired device shows clear re-pair needed state instead of silent 403
+    ctx.repos.hnmoLinks.upsertLink({
+      instanceId: opsLinux.id,
+      bridgeBaseUrl: 'http://100.64.10.11:8080',
+      hostToken: 'legacy-shared-host-token',
+      enabled: true,
+    });
+
+    const legacyListRes = await apiRequest<{ links: HnmoLinkSummary[] }>(
+      baseUrl,
+      '/api/hnmo',
+      { jar: viewerJar },
+    );
+    assert.equal(legacyListRes.status, 200);
+    const legacyRow = legacyListRes.data.links.find((l) => l.instanceId === opsLinux.id);
+    assert.ok(legacyRow);
+    assert.equal(legacyRow.hasPairedDevice, false);
+    assert.equal(legacyRow.rePairRequired, true);
+    assert.match(legacyRow.rePairReason ?? '', /re-pair/i);
+
+    const legacyPollRes = await apiRequest<{ code?: string; rePairRequired?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsLinux.id}/poll`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(legacyPollRes.status, 409, legacyPollRes.rawText);
+    assert.equal(legacyPollRes.data.code, 'REPAIR_REQUIRED');
+    assert.equal(legacyPollRes.data.rePairRequired, true);
+
     // 4. Alerts RBAC + Ack
     const createdAlert = ctx.repos.alerts.createAlert({
       category: 'high_cpu',
@@ -1412,8 +1487,8 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
 
     // 5. Disabling Viewer user invalidates existing session via securityStamp
     const userAdmin = await enrollUserWithTotp(
-      superAdmin2.jar,
-      superAdmin2.wallet,
+      hnmoUrlChangeAdmin.jar,
+      hnmoUrlChangeAdmin.wallet,
       'useradmin',
       'TestUserAdmin!2026',
       'Administrator',
