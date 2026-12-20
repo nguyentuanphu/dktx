@@ -1,0 +1,17 @@
+{
+  "apiVersion": "v2",
+  "operationId": "op-20261220-0001",
+  "action": "restart",
+  "season": "s6",
+  "state": "accepted",
+  "status": "accepted",
+  "accepted": true,
+  "ok": true,
+  "error": null,
+  "message": null,
+  "startedUtc": "2026-12-20T00:00:00Z",
+  "completedUtc": null,
+  "messageKey": null,
+  "messageEn": null,
+  "messageVi": null
+}

@@ -1,0 +1,16 @@
+{
+  "apiVersion": "v2",
+  "realm": "all",
+  "files": [
+    { "fileName": "server.log", "sizeBytes": 1024, "modifiedSydney": "2026-12-20 10:00", "compressed": false },
+    { "fileName": "server-s9.log", "sizeBytes": 512, "modifiedSydney": "2026-12-20 10:00", "compressed": false },
+    { "fileName": "server-arena.log", "sizeBytes": 256, "modifiedSydney": "2026-12-20 10:00", "compressed": false },
+    { "fileName": "server-classic.log", "sizeBytes": 384, "modifiedSydney": "2026-12-20 10:00", "compressed": false }
+  ],
+  "lines": [
+    "[s6] GameServer ready",
+    "[s9] GameServer ready",
+    "[arena] GameServer ready",
+    "[classic] GameServer ready"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "apiVersion": "v2",
+  "ok": true,
+  "backup": {
+    "fileName": "hnmo-backup-20261220-110000.zip",
+    "sizeBytes": 4096,
+    "createdSydney": "2026-12-20 11:00:00",
+    "hasDatabaseDump": true,
+    "databases": ["hnmo", "hnmo_s9", "hnmo_arena", "hnmo_classic"]
+  },
+  "summary": {
+    "totalKept": 1,
+    "totalBytes": 4096,
+    "removedCount": 0
+  },
+  "databaseDump": true
+}

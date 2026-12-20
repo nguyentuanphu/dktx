@@ -345,7 +345,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _uiContext.Post(_ =>
         {
             var answer = MessageBox.Show(
-                "No local HNMO Admin Panel was detected on ports 8095-8097.\r\n\r\n" +
+                "No local HNMO Admin Panel was detected on ports 8095-8098.\r\n\r\n" +
                 "If HNMO runs on a remote VPS over Tailscale, use the Built-In Setup & Auto-Discovery page in HVR to scan your tailnet and connect automatically (via Tailscale or HVR SSH Tunnel).\r\n\r\n" +
                 "Open Built-In Setup & Auto-Discovery now?",
                 "HNMO VPS Remote (HVR)",

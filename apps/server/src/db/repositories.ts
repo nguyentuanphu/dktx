@@ -9,6 +9,7 @@ import {
   type AlertItem,
   type AlertRuleConfig,
   type AlertSeverity,
+  type ControlV2DeviceRole,
   type GeneratedOciKeySummary,
   type HnmoControlStatus,
   type HnmoLinkSummary,
@@ -206,7 +207,12 @@ export interface CreateSafetyLockInput {
 export interface DecryptedHnmoCredentials {
   instanceId: string;
   bridgeBaseUrl: string;
+  bearerToken: string;
   hostToken: string;
+  pairedDeviceId: string | null;
+  pairedDeviceName: string | null;
+  pairedRole: ControlV2DeviceRole | null;
+  authMode: 'bearer';
   enabled: boolean;
 }
 
@@ -2342,6 +2348,17 @@ export class SafetyLocksRepository {
   }
 }
 
+export function normalizeBridgeUrlForCompare(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${cleanPath}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
 export class HnmoLinksRepository {
   constructor(
     private readonly db: DatabaseSync,
@@ -2349,24 +2366,73 @@ export class HnmoLinksRepository {
   ) {}
 
   private mapSummary(row: Row): HnmoLinkSummary {
+    const hasToken = Number(row.has_host_token) === 1;
+    const pairedDeviceId = asNullableString(row.paired_device_id);
+    const hasPairedDevice = hasToken && Boolean(pairedDeviceId);
+    const rePairRequired = !hasPairedDevice;
+    const rePairReason = rePairRequired
+      ? !hasToken
+        ? 'Bridge URL changed or paired device token was cleared — re-pair with a one-time pairing code.'
+        : 'Legacy link without a paired device — Control API v2 requires re-pairing with a one-time pairing code.'
+      : null;
+    const pairedRoleRaw = asNullableString(row.paired_role);
+    const pairedRole =
+      pairedRoleRaw === 'Viewer' ||
+      pairedRoleRaw === 'Operator' ||
+      pairedRoleRaw === 'Administrator'
+        ? pairedRoleRaw
+        : null;
     return {
       instanceId: String(row.instance_id),
       bridgeBaseUrl: String(row.bridge_base_url),
-      hasHostToken: Number(row.has_host_token) === 1,
+      hasHostToken: hasToken,
+      hasPairedDevice,
+      rePairRequired,
+      rePairReason,
+      pairedDeviceId,
+      pairedDeviceName: asNullableString(row.paired_device_name),
+      pairedRole,
+      authMode: 'bearer',
       enabled: Number(row.enabled) === 1,
       lastPolledAt: asNullableString(row.last_polled_at),
       lastStatus: safeJsonParse<HnmoControlStatus | null>(
         row.last_status_json,
         null,
       ),
-      lastError: asNullableString(row.last_error),
+      lastError: asNullableString(row.last_error) ?? rePairReason,
     };
+  }
+
+  upsertPairedLink(input: {
+    instanceId: string;
+    bridgeBaseUrl: string;
+    bearerToken: string;
+    pairedDeviceId: string;
+    pairedDeviceName: string;
+    pairedRole: ControlV2DeviceRole;
+    enabled?: boolean;
+    allowedTailnetSuffix?: string | null;
+  }): HnmoLinkSummary {
+    return this.upsertLink({
+      instanceId: input.instanceId,
+      bridgeBaseUrl: input.bridgeBaseUrl,
+      bearerToken: input.bearerToken,
+      pairedDeviceId: input.pairedDeviceId,
+      pairedDeviceName: input.pairedDeviceName,
+      pairedRole: input.pairedRole,
+      enabled: input.enabled,
+      allowedTailnetSuffix: input.allowedTailnetSuffix,
+    });
   }
 
   upsertLink(input: {
     instanceId: string;
     bridgeBaseUrl: string;
+    bearerToken?: string;
     hostToken?: string;
+    pairedDeviceId?: string | null;
+    pairedDeviceName?: string | null;
+    pairedRole?: ControlV2DeviceRole | null;
     enabled?: boolean;
     allowedTailnetSuffix?: string | null;
   }): HnmoLinkSummary {
@@ -2382,25 +2448,38 @@ export class HnmoLinksRepository {
 
     const normalizedUrl = input.bridgeBaseUrl.replace(/\/+$/, '');
     const now = new Date().toISOString();
+    const rawToken =
+      typeof input.bearerToken === 'string' && input.bearerToken.trim().length > 0
+        ? input.bearerToken.trim()
+        : typeof input.hostToken === 'string' && input.hostToken.trim().length > 0
+          ? input.hostToken.trim()
+          : null;
     const existing = this.db
-      .prepare('SELECT instance_id, enabled FROM hnmo_links WHERE instance_id = ?')
-      .get(input.instanceId) as { instance_id: string; enabled: number } | undefined;
+      .prepare('SELECT instance_id, bridge_base_url, enabled FROM hnmo_links WHERE instance_id = ?')
+      .get(input.instanceId) as
+      | { instance_id: string; bridge_base_url: string; enabled: number }
+      | undefined;
 
     if (!existing) {
-      if (!input.hostToken || input.hostToken.trim().length === 0) {
-        throw new Error('hostToken is required when creating a new HNMO link.');
+      if (!rawToken) {
+        throw new Error('Paired device bearerToken is required when creating a new HNMO link.');
       }
-      const encToken = this.vault.encrypt(input.hostToken.trim());
+      const encToken = this.vault.encrypt(rawToken);
       this.db
         .prepare(
           `INSERT INTO hnmo_links (
-            instance_id, bridge_base_url, host_token_enc, enabled, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?)`,
+            instance_id, bridge_base_url, host_token_enc,
+            paired_device_id, paired_device_name, paired_role, auth_mode,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'bearer', ?, ?, ?)`,
         )
         .run(
           input.instanceId,
           normalizedUrl,
           encToken,
+          input.pairedDeviceId ?? null,
+          input.pairedDeviceName ?? null,
+          input.pairedRole ?? null,
           input.enabled === false ? 0 : 1,
           now,
           now,
@@ -2413,23 +2492,61 @@ export class HnmoLinksRepository {
             : 0
           : existing.enabled;
 
-      if (input.hostToken && input.hostToken.trim().length > 0) {
-        const encToken = this.vault.encrypt(input.hostToken.trim());
+      if (rawToken) {
+        const encToken = this.vault.encrypt(rawToken);
         this.db
           .prepare(
             `UPDATE hnmo_links
-             SET bridge_base_url = ?, host_token_enc = ?, enabled = ?, updated_at = ?
+             SET bridge_base_url = ?, host_token_enc = ?,
+                 paired_device_id = COALESCE(?, paired_device_id),
+                 paired_device_name = COALESCE(?, paired_device_name),
+                 paired_role = COALESCE(?, paired_role),
+                 auth_mode = 'bearer',
+                 last_error = NULL,
+                 enabled = ?, updated_at = ?
              WHERE instance_id = ?`,
           )
-          .run(normalizedUrl, encToken, enabled, now, input.instanceId);
+          .run(
+            normalizedUrl,
+            encToken,
+            input.pairedDeviceId ?? null,
+            input.pairedDeviceName ?? null,
+            input.pairedRole ?? null,
+            enabled,
+            now,
+            input.instanceId,
+          );
       } else {
-        this.db
-          .prepare(
-            `UPDATE hnmo_links
-             SET bridge_base_url = ?, enabled = ?, updated_at = ?
-             WHERE instance_id = ?`,
-          )
-          .run(normalizedUrl, enabled, now, input.instanceId);
+        const urlChanged =
+          normalizeBridgeUrlForCompare(existing.bridge_base_url) !==
+          normalizeBridgeUrlForCompare(normalizedUrl);
+        if (urlChanged) {
+          this.db
+            .prepare(
+              `UPDATE hnmo_links
+               SET bridge_base_url = ?, host_token_enc = '',
+                   paired_device_id = NULL, paired_device_name = NULL, paired_role = NULL,
+                   last_status_json = NULL,
+                   last_error = ?,
+                   enabled = ?, updated_at = ?
+               WHERE instance_id = ?`,
+            )
+            .run(
+              normalizedUrl,
+              'Bridge URL changed — stored device token was cleared. Re-pair with a one-time pairing code.',
+              enabled,
+              now,
+              input.instanceId,
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE hnmo_links
+               SET bridge_base_url = ?, enabled = ?, updated_at = ?
+               WHERE instance_id = ?`,
+            )
+            .run(normalizedUrl, enabled, now, input.instanceId);
+        }
       }
     }
 
@@ -2437,13 +2554,14 @@ export class HnmoLinksRepository {
   }
 
   /**
-   * Returns an HNMO link summary without decrypting or exposing `hostToken`.
+   * Returns an HNMO link summary without decrypting or exposing bearer tokens.
    */
   getLinkByInstanceId(instanceId: string): HnmoLinkSummary | null {
     const row = this.db
       .prepare(
         `SELECT instance_id, bridge_base_url,
                 (length(host_token_enc) > 0) AS has_host_token,
+                paired_device_id, paired_device_name, paired_role, auth_mode,
                 enabled, last_polled_at, last_status_json, last_error
          FROM hnmo_links
          WHERE instance_id = ?`,
@@ -2453,13 +2571,14 @@ export class HnmoLinksRepository {
   }
 
   /**
-   * Lists HNMO link summaries without decrypting or exposing `hostToken`.
+   * Lists HNMO link summaries without decrypting or exposing bearer tokens.
    */
   listLinks(): HnmoLinkSummary[] {
     const rows = this.db
       .prepare(
         `SELECT instance_id, bridge_base_url,
                 (length(host_token_enc) > 0) AS has_host_token,
+                paired_device_id, paired_device_name, paired_role, auth_mode,
                 enabled, last_polled_at, last_status_json, last_error
          FROM hnmo_links
          ORDER BY created_at ASC`,
@@ -2469,22 +2588,51 @@ export class HnmoLinksRepository {
   }
 
   /**
-   * Only method permitted to decrypt the HNMO Bridge host token.
+   * Only method permitted to decrypt the HNMO Bridge paired bearer token.
    */
-  getDecryptedHostToken(instanceId: string): DecryptedHnmoCredentials | null {
+  getDecryptedCredentials(instanceId: string): DecryptedHnmoCredentials | null {
     const row = this.db
       .prepare(
-        'SELECT instance_id, bridge_base_url, host_token_enc, enabled FROM hnmo_links WHERE instance_id = ?',
+        `SELECT instance_id, bridge_base_url, host_token_enc,
+                paired_device_id, paired_device_name, paired_role, auth_mode, enabled
+         FROM hnmo_links
+         WHERE instance_id = ?`,
       )
       .get(instanceId) as Row | undefined;
     if (!row) return null;
+    const rawEnc = String(row.host_token_enc ?? '').trim();
+    const pairedDeviceId = asNullableString(row.paired_device_id);
+    if (!rawEnc || !pairedDeviceId) {
+      return null;
+    }
+
+    const decryptedToken = this.vault.decrypt(rawEnc);
+    const pairedRoleRaw = asNullableString(row.paired_role);
+    const pairedRole =
+      pairedRoleRaw === 'Viewer' ||
+      pairedRoleRaw === 'Operator' ||
+      pairedRoleRaw === 'Administrator'
+        ? pairedRoleRaw
+        : null;
 
     return {
       instanceId: String(row.instance_id),
       bridgeBaseUrl: String(row.bridge_base_url),
-      hostToken: this.vault.decrypt(String(row.host_token_enc)),
+      bearerToken: decryptedToken,
+      hostToken: decryptedToken,
+      pairedDeviceId,
+      pairedDeviceName: asNullableString(row.paired_device_name),
+      pairedRole,
+      authMode: 'bearer',
       enabled: Number(row.enabled) === 1,
     };
+  }
+
+  /**
+   * Backwards-compatible alias for `getDecryptedCredentials`.
+   */
+  getDecryptedHostToken(instanceId: string): DecryptedHnmoCredentials | null {
+    return this.getDecryptedCredentials(instanceId);
   }
 
   updatePollResult(

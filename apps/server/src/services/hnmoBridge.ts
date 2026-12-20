@@ -1,13 +1,35 @@
+import { Readable } from 'node:stream';
 import {
+  extractHnmoPairingCode,
   validatePrivateBridgeUrl,
+  type ControlV2BackupCreateResponse,
+  type ControlV2BackupsResponse,
+  type ControlV2EmergencyLockResponse,
+  type ControlV2ErrorResponse,
+  type ControlV2HostWindowResponse,
+  type ControlV2LogsResponse,
+  type ControlV2OperationResponse,
+  type ControlV2PlayersResponse,
+  type ControlV2RealmKey,
+  type ControlV2RealmStatus,
+  type ControlV2RestoreResponse,
+  type ControlV2ScheduledRestartState,
+  type ControlV2StatusResponse,
+  type ControlV2UpdateResponse,
+  type ControlV2UpdateTriggerResponse,
   type HnmoControlStatus,
+  type HnmoPairingRedeemResult,
+  type HnmoRealmStatus,
 } from '@dktx/shared';
 
 export type HnmoRealmAction = 'start' | 'stop' | 'restart';
 
 export interface HnmoBridgeTarget {
   bridgeBaseUrl: string;
-  hostToken: string;
+  /** Paired per-device bearer token sent via `Authorization: Bearer`. */
+  bearerToken?: string;
+  /** Legacy internal property alias; always sent via `Authorization: Bearer`. */
+  hostToken?: string;
   mockMode?: boolean;
 }
 
@@ -17,6 +39,22 @@ export interface HnmoBridgeClientOptions {
   mockMode?: boolean;
   /** Optional configured tailnet suffix (`<tailnet>.ts.net`) required for `.ts.net` Bridge URLs. */
   allowedTailnetSuffix?: string | null;
+  /** Maximum byte size permitted when streaming a backup archive from HNMO Bridge (default: 512 MiB). */
+  maxBackupDownloadBytes?: number;
+  /** Maximum idle duration in ms between chunks when streaming a backup archive body (default: 120s). */
+  backupBodyTimeoutMs?: number;
+  /** Maximum overall wall-clock duration in ms permitted for streaming a backup archive body (default: 30m). */
+  backupTotalTimeoutMs?: number;
+  /** Maximum total duration in ms permitted for reading a backup HTTP error body (default: 5s). */
+  backupErrorBodyTimeoutMs?: number;
+}
+
+export interface HnmoBackupDownloadStream {
+  fileName: string;
+  contentType: string;
+  contentLength: number | null;
+  stream: Readable;
+  abort: () => void;
 }
 
 export type HnmoBridgeErrorCode =
@@ -26,125 +64,365 @@ export type HnmoBridgeErrorCode =
   | 'BRIDGE_HTTP_ERROR'
   | 'INVALID_RESPONSE';
 
+export interface HnmoBridgeErrorMetadata {
+  bridgeErrorCode?: string | null;
+  messageVi?: string | null;
+  errorDetails?: Record<string, unknown> | null;
+}
+
 /**
- * Structured error thrown by `HnmoBridgeClient` without exposing host tokens.
+ * Structured error thrown by `HnmoBridgeClient` without exposing bearer tokens.
  */
 export class HnmoBridgeError extends Error {
   public readonly code: HnmoBridgeErrorCode;
   public readonly statusCode: number | null;
   public readonly endpoint: string;
+  public readonly bridgeErrorCode: string | null;
+  public readonly messageVi: string | null;
+  public readonly errorDetails: Record<string, unknown> | null;
 
   constructor(
     code: HnmoBridgeErrorCode,
     message: string,
     endpoint: string,
     statusCode: number | null = null,
+    meta: HnmoBridgeErrorMetadata = {},
   ) {
     super(message);
     this.name = 'HnmoBridgeError';
     this.code = code;
     this.endpoint = endpoint;
     this.statusCode = statusCode;
+    this.bridgeErrorCode = meta.bridgeErrorCode ?? null;
+    this.messageVi = meta.messageVi ?? null;
+    this.errorDetails = meta.errorDetails ?? null;
   }
 }
 
-const SEASON_SLUG_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+const VALID_REALMS = new Set<ControlV2RealmKey>(['s6', 's9', 'arena', 'classic']);
+const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}\.zip$/;
+const SAFE_OPERATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_TIMEOUT_MS = 8_000;
+export const DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_BACKUP_BODY_TIMEOUT_MS = 120_000;
+export const DEFAULT_BACKUP_TOTAL_TIMEOUT_MS = 30 * 60 * 1_000;
+export const DEFAULT_BACKUP_ERROR_BODY_TIMEOUT_MS = 5_000;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 interface MockBridgeState {
-  status: HnmoControlStatus;
-  maintenance: { enabled: boolean; message: string | null };
-  weekendBoost: { enabled: boolean; multiplier: number };
+  v2Status: ControlV2StatusResponse;
+  backups: ControlV2BackupsResponse;
+  operations: Map<string, ControlV2OperationResponse>;
+  maintenance: boolean;
+  weekendBoost: boolean;
+  scheduledRestart: ControlV2ScheduledRestartState;
+  updateState: ControlV2UpdateResponse;
+}
+
+function normalizeRealmKey(raw: string): ControlV2RealmKey | null {
+  const clean = raw.trim().toLowerCase();
+  return VALID_REALMS.has(clean as ControlV2RealmKey)
+    ? (clean as ControlV2RealmKey)
+    : null;
+}
+
+function resolveBearerToken(target: HnmoBridgeTarget, path: string): string {
+  const token =
+    typeof target.bearerToken === 'string' && target.bearerToken.trim().length > 0
+      ? target.bearerToken.trim()
+      : typeof target.hostToken === 'string' && target.hostToken.trim().length > 0
+        ? target.hostToken.trim()
+        : '';
+  if (!token) {
+    throw new HnmoBridgeError(
+      'INVALID_ARGUMENT',
+      'HNMO Bridge paired device bearer token is required.',
+      path,
+    );
+  }
+  return token;
+}
+
+function mapV2RealmState(rawState: string, running: boolean, enabled: boolean): HnmoRealmStatus['state'] {
+  if (!enabled) return 'off';
+  const lower = rawState.trim().toLowerCase();
+  if (lower === 'ready' || lower === 'running') return 'ready';
+  if (lower === 'starting') return 'starting';
+  if (lower === 'restarting') return 'restarting';
+  if (lower === 'off') return 'off';
+  return running ? 'ready' : 'stopped';
+}
+
+/**
+ * Normalizes canonical `/api/control/v2/status` (+ optional `v2/backups`) payloads into
+ * `HnmoControlStatus` while retaining exact byte-level and 4-realm `v2` contract fields.
+ */
+export function normalizeV2ToHnmoControlStatus(
+  v2: ControlV2StatusResponse,
+  backupsResponse?: ControlV2BackupsResponse | null,
+  extras?: {
+    emergencyLocked?: boolean;
+    scheduledRestart?: ControlV2HostWindowResponse['scheduledRestart'];
+  },
+): HnmoControlStatus {
+  const realms = Array.isArray(v2.realms) ? v2.realms : [];
+  const realmStatuses: HnmoRealmStatus[] = realms.map((r) => ({
+    season: r.realm,
+    name: r.displayName,
+    enabled: r.enabled,
+    running: r.running,
+    webReady: r.webReady,
+    desktopReady: r.desktopReady,
+    state: mapV2RealmState(r.state, r.running, r.enabled),
+    downReason: r.enabled && !r.running ? `state: ${r.state}` : null,
+    onlinePlayers: r.onlineCount,
+    connectServerPort: r.connectServerPort,
+    adminPort: r.adminPort,
+  }));
+
+  const enabledRealms = realms.filter((r) => r.enabled);
+  const totalBytes = Math.max(0, Number(v2.disk?.totalBytes ?? 0));
+  const freeBytes = Math.max(0, Number(v2.disk?.freeBytes ?? 0));
+  const saveBytes = Math.max(0, Number(v2.disk?.saveBytes ?? 0));
+  const usedBytes = Math.max(0, totalBytes - freeBytes);
+  const usedPercent =
+    totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0;
+
+  const v2Backups = backupsResponse?.backups ?? [];
+  const primaryRealm = realms.find((r) => r.enabled) ?? realms[0];
+  const effectiveScheduledRestart = extras?.scheduledRestart ?? v2.hostWindow?.scheduledRestart;
+  const effectiveMaintenance = extras?.emergencyLocked ?? v2.hostWindow?.maintenance ?? false;
+  const effectiveWeekendBoost = v2.hostWindow?.weekendBoost ?? false;
+
+  return {
+    apiVersion: 'v2',
+    healthy: v2.healthy,
+    uptimeSeconds: v2.uptimeSeconds,
+    lastBackupUtc: v2.lastBackupUtc,
+    webGame:
+      enabledRealms.length > 0
+        ? enabledRealms.some((r) => r.webReady)
+        : v2.healthy,
+    webGameState: v2.healthy ? 'running' : 'degraded',
+    webGameReason: v2.healthy ? null : 'one or more enabled services unhealthy',
+    desktopReady:
+      enabledRealms.length > 0
+        ? enabledRealms.some((r) => r.desktopReady)
+        : v2.healthy,
+    database: v2.healthy,
+    gameServer:
+      enabledRealms.length > 0
+        ? enabledRealms.some((r) => r.running)
+        : v2.healthy,
+    gameServerDownReason:
+      enabledRealms.some((r) => !r.running)
+        ? `Stopped: ${enabledRealms
+            .filter((r) => !r.running)
+            .map((r) => r.displayName)
+            .join(', ')}`
+        : null,
+    adminPanel: true,
+    realms,
+    realmStatuses,
+    backups: v2Backups.map((b) => ({
+      fileName: b.fileName,
+      sizeBytes: b.sizeBytes,
+      createdAtUtc: b.createdUtc,
+      hasDatabaseDump: b.hasDatabaseDump,
+      databases: b.databases,
+      realms: b.realms,
+    })),
+    backupTotalBytes: backupsResponse?.totalBytes ?? 0,
+    disk: v2.disk
+      ? {
+          freeBytes,
+          totalBytes,
+          saveBytes,
+          freeMb: Math.round(freeBytes / (1024 * 1024)),
+          totalMb: Math.round(totalBytes / (1024 * 1024)),
+          usedPercent,
+          lowDiskWarning: v2.disk.lowDiskWarning,
+        }
+      : null,
+    crashWatch: v2.crashWatch
+      ? {
+          autoRestartOnCrash: v2.crashWatch.autoRestartOnCrash,
+          maxRestartsPerHour: 4,
+          delaySeconds: 10,
+          unacknowledgedCount: v2.crashWatch.unacknowledgedCount,
+          totalIncidents: v2.crashWatch.totalIncidents,
+          incidents: [],
+        }
+      : null,
+    scheduledRestart: effectiveScheduledRestart
+      ? {
+          active: effectiveScheduledRestart.active,
+          minutes: effectiveScheduledRestart.minutes ?? null,
+          targetUtc: effectiveScheduledRestart.targetUtc ?? null,
+          remainingSeconds: effectiveScheduledRestart.remainingSeconds ?? null,
+        }
+      : { active: false, targetUtc: null, remainingSeconds: null },
+    version: v2.version,
+    adminUrl: v2.adminUrl,
+    websiteAdminPath: v2.websiteAdminPath,
+    maintenance: effectiveMaintenance,
+    weekendBoost: effectiveWeekendBoost,
+    emergencyLocked: effectiveMaintenance,
+    updateAvailableBool: v2.updateAvailable,
+    updateAvailable: v2.updateAvailable ? { version: 'available' } : null,
+    ports: primaryRealm
+      ? {
+          web: 8080,
+          admin: primaryRealm.adminPort,
+          connectServer: primaryRealm.connectServerPort,
+          database: 5432,
+        }
+      : undefined,
+    totalOnlinePlayers: realms.reduce(
+      (sum, r) => sum + (Number.isFinite(r.onlineCount) ? r.onlineCount : 0),
+      0,
+    ),
+  };
 }
 
 function createInitialMockState(): MockBridgeState {
   const nowIso = new Date().toISOString();
-  return {
-    status: {
-      webGame: true,
-      webGameState: 'running',
-      webGameReason: null,
+  const realms: ControlV2RealmStatus[] = [
+    {
+      realm: 's6',
+      displayName: 'Season 6.3',
+      enabled: true,
+      running: true,
+      webReady: true,
       desktopReady: true,
-      database: true,
-      gameServer: true,
-      gameServerDownReason: null,
-      adminPanel: true,
-      realmStatuses: [
-        {
-          season: 's6',
-          name: 'Season 6 Classic',
-          enabled: true,
-          running: true,
-          webReady: true,
-          state: 'ready',
-          downReason: null,
-          onlinePlayers: 42,
+      state: 'ready',
+      onlineCount: 12,
+      connectServerPort: 44406,
+      adminPort: 8095,
+    },
+    {
+      realm: 's9',
+      displayName: 'Season 9',
+      enabled: true,
+      running: true,
+      webReady: true,
+      desktopReady: true,
+      state: 'ready',
+      onlineCount: 8,
+      connectServerPort: 44506,
+      adminPort: 8096,
+    },
+    {
+      realm: 'arena',
+      displayName: 'Arena',
+      enabled: true,
+      running: true,
+      webReady: true,
+      desktopReady: true,
+      state: 'ready',
+      onlineCount: 4,
+      connectServerPort: 44606,
+      adminPort: 8097,
+    },
+    {
+      realm: 'classic',
+      displayName: 'Classic 0.97d',
+      enabled: true,
+      running: true,
+      webReady: true,
+      desktopReady: true,
+      state: 'ready',
+      onlineCount: 5,
+      connectServerPort: 44706,
+      adminPort: 8098,
+    },
+  ];
+
+  return {
+    v2Status: {
+      apiVersion: 'v2',
+      version: '1.0.9-mock',
+      adminUrl: 'http://100.64.0.10:8080/adminpanel/',
+      websiteAdminPath: 'adminpanel',
+      healthy: true,
+      uptimeSeconds: 3600,
+      disk: {
+        freeBytes: 50_000_000_000,
+        totalBytes: 100_000_000_000,
+        saveBytes: 250_000_000,
+        lowDiskWarning: false,
+      },
+      lastBackupUtc: nowIso,
+      crashWatch: {
+        autoRestartOnCrash: true,
+        unacknowledgedCount: 0,
+        totalIncidents: 0,
+      },
+      updateAvailable: false,
+      hostWindow: {
+        maintenance: false,
+        weekendBoost: false,
+        scheduledRestart: {
+          active: false,
+          minutes: null,
+          targetUtc: null,
+          remainingSeconds: null,
         },
-        {
-          season: 's19',
-          name: 'Season 19 Renewal',
-          enabled: true,
-          running: true,
-          webReady: true,
-          state: 'ready',
-          downReason: null,
-          onlinePlayers: 18,
-        },
-      ],
+      },
+      realms,
+    },
+    backups: {
+      apiVersion: 'v2',
+      totalBytes: 128_000_000,
       backups: [
         {
           fileName: 'hnmo-backup-latest.zip',
           sizeBytes: 128_000_000,
-          createdAtUtc: nowIso,
+          createdUtc: nowIso,
           hasDatabaseDump: true,
+          databases: ['hnmo', 'hnmo_s6'],
+          realms: ['s6', 's9', 'arena', 'classic'],
         },
       ],
-      backupTotalBytes: 128_000_000,
-      disk: {
-        freeMb: 38_400,
-        totalMb: 61_440,
-        usedPercent: 37.5,
-        lowDiskWarning: false,
-      },
-      crashWatch: {
-        autoRestartOnCrash: true,
-        maxRestartsPerHour: 4,
-        delaySeconds: 10,
-        unacknowledgedCount: 0,
-        incidents: [],
-      },
-      scheduledRestart: {
-        active: false,
-        targetUtc: null,
-        remainingSeconds: null,
-      },
-      version: 'sandbox-mock',
-      os: 'Windows Server 2022',
-      adminUrl: 'http://100.64.0.10:8095/',
-      emergencyLocked: false,
-      updateAvailable: null,
-      ports: {
-        web: 8080,
-        admin: 8095,
-        connectServer: 44406,
-        database: 55432,
-      },
-      totalOnlinePlayers: 60,
     },
-    maintenance: { enabled: false, message: null },
-    weekendBoost: { enabled: false, multiplier: 1.5 },
+    operations: new Map(),
+    maintenance: false,
+    weekendBoost: false,
+    scheduledRestart: {
+      active: false,
+      minutes: null,
+      targetUtc: null,
+      remainingSeconds: null,
+    },
+    updateState: {
+      apiVersion: 'v2',
+      available: false,
+      currentVersion: '1.0.9-mock',
+      targetVersion: null,
+      notesEn: null,
+      notesVi: null,
+      state: 'idle',
+      percent: 0,
+      message: 'Up to date.',
+      offerSigned: true,
+    },
   };
 }
 
 /**
- * Private-mesh HTTP adapter for HNMO Bridge `/api/control/*` endpoints.
- * Validates every target URL against Tailscale / RFC1918 / loopback rules before dialing.
+ * Private-mesh HTTP adapter for HNMO Bridge `/api/control/v2/*` and `/api/control/pairing/redeem` endpoints.
+ * Validates every target URL against Tailscale / RFC1918 / loopback rules before dialing,
+ * authenticates via per-device `Authorization: Bearer` tokens, and sets `redirect: 'error'`.
  */
 export class HnmoBridgeClient {
   private readonly customFetch: typeof fetch | undefined;
   private readonly timeoutMs: number;
   private readonly defaultMockMode: boolean;
   private readonly allowedTailnetSuffix: string | null;
+  private readonly maxBackupDownloadBytes: number;
+  private readonly backupBodyTimeoutMs: number;
+  private readonly backupTotalTimeoutMs: number;
+  private readonly backupErrorBodyTimeoutMs: number;
   private readonly mockStates = new Map<string, MockBridgeState>();
 
   constructor(options: HnmoBridgeClientOptions = {}) {
@@ -152,6 +430,12 @@ export class HnmoBridgeClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.defaultMockMode = options.mockMode ?? false;
     this.allowedTailnetSuffix = options.allowedTailnetSuffix ?? null;
+    this.maxBackupDownloadBytes = options.maxBackupDownloadBytes ?? DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES;
+    this.backupBodyTimeoutMs = options.backupBodyTimeoutMs ?? DEFAULT_BACKUP_BODY_TIMEOUT_MS;
+    this.backupTotalTimeoutMs = options.backupTotalTimeoutMs ?? DEFAULT_BACKUP_TOTAL_TIMEOUT_MS;
+    this.backupErrorBodyTimeoutMs =
+      options.backupErrorBodyTimeoutMs ??
+      Math.min(this.timeoutMs, DEFAULT_BACKUP_ERROR_BODY_TIMEOUT_MS);
   }
 
   private validateAndNormalizeBaseUrl(rawUrl: string, endpoint: string): string {
@@ -179,26 +463,56 @@ export class HnmoBridgeClient {
     return state;
   }
 
-  private async requestJson<T>(
-    target: HnmoBridgeTarget,
-    method: 'GET' | 'POST',
+  private buildHttpError(
     path: string,
-    body?: unknown,
-  ): Promise<T> {
-    const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
-    if (!target.hostToken || !target.hostToken.trim()) {
-      throw new HnmoBridgeError(
-        'INVALID_ARGUMENT',
-        'HNMO Bridge host token is required.',
+    status: number,
+    parsed: unknown,
+    fallbackText?: string,
+  ): HnmoBridgeError {
+    if (parsed && typeof parsed === 'object') {
+      const rec = parsed as Partial<ControlV2ErrorResponse> & {
+        error?: unknown;
+        message?: unknown;
+        messageVi?: unknown;
+        details?: unknown;
+      };
+      const errCode = typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : null;
+      const errMsg = typeof rec.message === 'string' && rec.message.trim() ? rec.message.trim() : null;
+      const errMsgVi = typeof rec.messageVi === 'string' && rec.messageVi.trim() ? rec.messageVi.trim() : null;
+      const details =
+        rec.details && typeof rec.details === 'object' && !Array.isArray(rec.details)
+          ? (rec.details as Record<string, unknown>)
+          : null;
+      const detailText = errMsg ?? errCode ?? '';
+      return new HnmoBridgeError(
+        'BRIDGE_HTTP_ERROR',
+        `HNMO Bridge HTTP ${status} on ${path}${detailText ? `: ${detailText}` : ''}`,
         path,
+        status,
+        {
+          bridgeErrorCode: errCode,
+          messageVi: errMsgVi,
+          errorDetails: details,
+        },
       );
     }
 
-    const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
-    if (useMock) {
-      return this.handleMockRequest<T>(baseUrl, method, path, body);
-    }
+    const snippet = fallbackText ? fallbackText.slice(0, 200) : '';
+    return new HnmoBridgeError(
+      'BRIDGE_HTTP_ERROR',
+      `HNMO Bridge returned HTTP ${status} on ${path}${snippet ? `: ${snippet}` : ''}`,
+      path,
+      status,
+    );
+  }
 
+  private async requestRaw(
+    baseUrl: string,
+    method: 'GET' | 'POST',
+    path: string,
+    bearerToken: string | null,
+    body?: unknown,
+  ): Promise<Response> {
     const fetchFn = this.customFetch ?? globalThis.fetch;
     const url = `${baseUrl}${path}`;
     const controller = new AbortController();
@@ -207,17 +521,19 @@ export class HnmoBridgeClient {
 
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'X-HNMO-Host-Token': target.hostToken,
     };
+    if (bearerToken) {
+      headers.Authorization = `Bearer ${bearerToken}`;
+    }
+
     let serializedBody: string | undefined;
     if (method === 'POST') {
       headers['Content-Type'] = 'application/json';
       serializedBody = JSON.stringify(body ?? {});
     }
 
-    let response: Response;
     try {
-      response = await fetchFn(url, {
+      return await fetchFn(url, {
         method,
         headers,
         body: serializedBody,
@@ -239,7 +555,23 @@ export class HnmoBridgeClient {
     } finally {
       clearTimeout(timer);
     }
+  }
 
+  private async requestJson<T>(
+    target: HnmoBridgeTarget,
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
+    const bearerToken = resolveBearerToken(target, path);
+
+    const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
+    if (useMock) {
+      return this.handleMockRequest<T>(baseUrl, method, path, body);
+    }
+
+    const response = await this.requestRaw(baseUrl, method, path, bearerToken, body);
     const rawText = await response.text();
     let parsed: unknown = null;
     if (rawText.trim().length > 0) {
@@ -247,12 +579,7 @@ export class HnmoBridgeClient {
         parsed = JSON.parse(rawText) as unknown;
       } catch {
         if (!response.ok) {
-          throw new HnmoBridgeError(
-            'BRIDGE_HTTP_ERROR',
-            `HNMO Bridge returned HTTP ${response.status} on ${path}: ${rawText.slice(0, 200)}`,
-            path,
-            response.status,
-          );
+          throw this.buildHttpError(path, response.status, null, rawText);
         }
         throw new HnmoBridgeError(
           'INVALID_RESPONSE',
@@ -264,17 +591,7 @@ export class HnmoBridgeClient {
     }
 
     if (!response.ok) {
-      const detail =
-        parsed && typeof parsed === 'object'
-          ? ((parsed as { error?: unknown; message?: unknown }).error ??
-              (parsed as { message?: unknown }).message)
-          : null;
-      throw new HnmoBridgeError(
-        'BRIDGE_HTTP_ERROR',
-        `HNMO Bridge HTTP ${response.status} on ${path}${typeof detail === 'string' && detail ? `: ${detail}` : ''}`,
-        path,
-        response.status,
-      );
+      throw this.buildHttpError(path, response.status, parsed);
     }
 
     return (parsed ?? {}) as T;
@@ -289,330 +606,1200 @@ export class HnmoBridgeClient {
     const state = this.getMockState(baseUrl);
     const payload =
       body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const nowIso = new Date().toISOString();
 
-    if (method === 'GET' && path === '/api/control/status') {
-      return structuredClone(state.status) as T;
+    if (method === 'GET' && path === '/api/control/v2/status') {
+      return structuredClone(state.v2Status) as T;
     }
 
-    if (method === 'GET' && path === '/api/control/host-window/summary') {
+    if (method === 'GET' && path === '/api/control/v2/backups') {
+      return structuredClone(state.backups) as T;
+    }
+
+    if (method === 'GET' && path.startsWith('/api/control/v2/players')) {
+      const urlObj = new URL(`http://mock${path}`);
+      const realmFilter = normalizeRealmKey(urlObj.searchParams.get('realm') ?? '');
+      const matchingRealms = realmFilter
+        ? state.v2Status.realms.filter((r) => r.realm === realmFilter)
+        : state.v2Status.realms.filter((r) => r.enabled);
+      const samplePlayers: ControlV2PlayersResponse['players'] = [
+        { realm: 's6', name: 'DarkKnight', account: 'demo_s6', map: 'Lorencia', serverId: 0 },
+        { realm: 's9', name: 'ElfArcher', account: 'demo_s9', map: 'Noria', serverId: 1 },
+        { realm: 'arena', name: 'ArenaLead', account: 'demo_arena', map: 'Arena', serverId: 2 },
+        { realm: 'classic', name: 'ClassicMG', account: 'demo_classic', map: 'Davias', serverId: 3 },
+      ];
       return {
-        ok: true,
-        status: structuredClone(state.status),
-        maintenance: { ...state.maintenance },
-        weekendBoost: { ...state.weekendBoost },
+        apiVersion: 'v2',
+        realms: matchingRealms.map((r) => r.realm),
+        players: realmFilter
+          ? samplePlayers.filter((p) => p.realm === realmFilter)
+          : samplePlayers,
       } as T;
     }
 
-    if (method === 'GET' && path.startsWith('/api/control/logs')) {
-      return {
-        ok: true,
-        lines: [
-          `[${new Date().toISOString()}] [INFO] HNMO mock bridge heartbeat ok`,
-          `[${new Date().toISOString()}] [INFO] Active realms: ${state.status.realmStatuses.filter((r) => r.running).map((r) => r.season).join(', ') || 'none'}`,
+    if (method === 'GET' && path.startsWith('/api/control/v2/logs')) {
+      const urlObj = new URL(`http://mock${path}`);
+      const rawRealm = (urlObj.searchParams.get('realm') ?? 'all').toLowerCase();
+      const realm =
+        rawRealm === 'all' ? 'all' : (normalizeRealmKey(rawRealm) ?? 'all');
+      const activeRealms = state.v2Status.realms
+        .filter((r) => r.running)
+        .map((r) => r.realm);
+      const res: ControlV2LogsResponse = {
+        apiVersion: 'v2',
+        realm,
+        files: [
+          {
+            fileName: realm === 'all' ? 'host-all.log' : `${realm}-gameserver.log`,
+            sizeBytes: 4096,
+            modifiedSydney: nowIso,
+            compressed: false,
+          },
         ],
+        lines: [
+          `[${nowIso}] [INFO] HNMO v2 mock bridge heartbeat ok`,
+          `[${nowIso}] [INFO] Active realms: ${activeRealms.join(', ') || 'none'}`,
+        ],
+      };
+      return res as T;
+    }
+
+    const opGetMatch = /^\/api\/control\/v2\/operations\/([^/]+)$/.exec(path);
+    if (method === 'GET' && opGetMatch) {
+      const opId = decodeURIComponent(opGetMatch[1]);
+      const found = state.operations.get(opId);
+      if (found) {
+        return structuredClone(found) as T;
+      }
+      return {
+        apiVersion: 'v2',
+        operationId: opId,
+        action: 'restart',
+        season: null,
+        state: 'completed',
+        status: 'completed',
+        accepted: true,
+        ok: true,
+        error: null,
+        message: 'Completed',
+        startedUtc: nowIso,
+        completedUtc: nowIso,
+        messageKey: null,
+        messageEn: null,
+        messageVi: null,
       } as T;
     }
 
-    const realmMatch = /^\/api\/control\/realms\/([^/]+)\/(start|stop|restart)$/.exec(
+    const realmMatch = /^\/api\/control\/v2\/realms\/([^/]+)\/(start|stop|restart)$/.exec(
       path,
     );
     if (method === 'POST' && realmMatch) {
-      const season = decodeURIComponent(realmMatch[1]);
+      const realmKey = normalizeRealmKey(decodeURIComponent(realmMatch[1])) ?? 's6';
       const action = realmMatch[2] as HnmoRealmAction;
-      const realm = state.status.realmStatuses.find((r) => r.season === season);
+      const realm = state.v2Status.realms.find((r) => r.realm === realmKey);
       if (realm) {
         if (action === 'stop') {
           realm.running = false;
           realm.webReady = false;
+          realm.desktopReady = false;
           realm.state = 'stopped';
+          realm.onlineCount = 0;
         } else {
           realm.running = true;
           realm.webReady = true;
+          realm.desktopReady = true;
           realm.state = 'ready';
-          realm.downReason = null;
         }
       }
-      state.status.gameServer = state.status.realmStatuses.some((r) => r.running);
-      return { ok: true, season, action, state: realm?.state ?? 'ready' } as T;
-    }
-
-    if (method === 'POST' && path === '/api/control/backup') {
-      const entry = {
-        fileName: `hnmo-backup-${Date.now()}.zip`,
-        sizeBytes: 132_000_000,
-        createdAtUtc: new Date().toISOString(),
-        hasDatabaseDump: true,
-      };
-      state.status.backups.unshift(entry);
-      state.status.backupTotalBytes += entry.sizeBytes;
-      return { ok: true, backup: entry } as T;
-    }
-
-    if (method === 'POST' && path === '/api/control/restore') {
-      return {
+      state.v2Status.healthy = state.v2Status.realms.some((r) => r.running);
+      const op: ControlV2OperationResponse = {
+        apiVersion: 'v2',
+        operationId: `op-mock-${Date.now()}`,
+        action,
+        season: realmKey,
+        state: 'accepted',
+        status: 'accepted',
+        accepted: true,
         ok: true,
-        restoredFile: payload.fileName ?? state.status.backups[0]?.fileName ?? null,
-      } as T;
-    }
-
-    if (method === 'POST' && path === '/api/control/host-window/maintenance') {
-      state.maintenance = {
-        enabled: Boolean(payload.enabled),
-        message: typeof payload.message === 'string' ? payload.message : null,
+        error: null,
+        message: null,
+        startedUtc: nowIso,
+        completedUtc: null,
+        messageKey: null,
+        messageEn: null,
+        messageVi: null,
       };
-      return { ok: true, ...state.maintenance } as T;
+      state.operations.set(op.operationId, op);
+      return op as T;
     }
 
-    if (method === 'POST' && path === '/api/control/host-window/weekend-boost') {
-      state.weekendBoost = {
-        enabled: Boolean(payload.enabled),
-        multiplier:
-          typeof payload.multiplier === 'number' ? payload.multiplier : 1.5,
+    if (method === 'POST' && path === '/api/control/v2/restart') {
+      for (const r of state.v2Status.realms) {
+        if (r.enabled) {
+          r.running = true;
+          r.webReady = true;
+          r.desktopReady = true;
+          r.state = 'ready';
+        }
+      }
+      state.v2Status.healthy = true;
+      const op: ControlV2OperationResponse = {
+        apiVersion: 'v2',
+        operationId: `op-host-restart-${Date.now()}`,
+        action: 'restart',
+        season: null,
+        state: 'accepted',
+        status: 'accepted',
+        accepted: true,
+        ok: true,
+        error: null,
+        message: null,
+        startedUtc: nowIso,
+        completedUtc: null,
+        messageKey: null,
+        messageEn: 'Whole HNMO host restart accepted.',
+        messageVi: 'Đã tiếp nhận lệnh khởi động lại toàn bộ HNMO.',
       };
-      return { ok: true, ...state.weekendBoost } as T;
+      state.operations.set(op.operationId, op);
+      return op as T;
     }
 
-    if (
-      method === 'POST' &&
-      path === '/api/control/host-window/restart-countdown'
-    ) {
-      const delay =
-        typeof payload.delaySeconds === 'number' && payload.delaySeconds > 0
-          ? payload.delaySeconds
-          : 60;
-      const targetUtc = new Date(Date.now() + delay * 1000).toISOString();
-      state.status.scheduledRestart = {
+    if (method === 'POST' && path === '/api/control/v2/backups') {
+      const fileName = `hnmo-backup-${Date.now()}.zip`;
+      const sizeBytes = 132_000_000;
+      state.backups.backups.unshift({
+        fileName,
+        sizeBytes,
+        createdUtc: nowIso,
+        hasDatabaseDump: true,
+        databases: ['hnmo', 'hnmo_s6'],
+        realms: ['s6', 's9', 'arena', 'classic'],
+      });
+      state.backups.totalBytes += sizeBytes;
+      state.v2Status.lastBackupUtc = nowIso;
+      const res: ControlV2BackupCreateResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        backup: {
+          fileName,
+          sizeBytes,
+          createdSydney: nowIso,
+          hasDatabaseDump: true,
+          databases: ['hnmo', 'hnmo_s6'],
+        },
+        summary: {
+          totalKept: state.backups.backups.length,
+          totalBytes: state.backups.totalBytes,
+          removedCount: 0,
+        },
+        databaseDump: true,
+      };
+      return res as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/restore') {
+      const fileName =
+        typeof payload.fileName === 'string' && payload.fileName.trim()
+          ? payload.fileName.trim()
+          : (state.backups.backups[0]?.fileName ?? 'hnmo-backup-latest.zip');
+      const res: ControlV2RestoreResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        fileName,
+        dbRestored: Boolean(payload.restoreDatabase),
+      };
+      return res as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/host-window/maintenance') {
+      state.maintenance = Boolean(payload.enabled);
+      state.v2Status.hostWindow.maintenance = state.maintenance;
+      const res: ControlV2HostWindowResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        enabled: state.maintenance,
+        realms: ['s6', 's9', 'arena', 'classic'],
+        errors: [],
+      };
+      return res as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/host-window/weekend-boost') {
+      state.weekendBoost = Boolean(payload.enabled);
+      state.v2Status.hostWindow.weekendBoost = state.weekendBoost;
+      const res: ControlV2HostWindowResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        enabled: state.weekendBoost,
+        realms: ['s6', 's9', 'arena', 'classic'],
+        errors: [],
+      };
+      return res as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/host-window/restart-countdown') {
+      const minutes =
+        payload.minutes === 5 || payload.minutes === 10 || payload.minutes === 30
+          ? payload.minutes
+          : 5;
+      const targetUtc = new Date(Date.now() + minutes * 60 * 1000).toISOString();
+      state.scheduledRestart = {
         active: true,
+        minutes,
         targetUtc,
-        remainingSeconds: delay,
+        remainingSeconds: minutes * 60,
       };
-      return { ok: true, scheduledRestart: state.status.scheduledRestart } as T;
+      state.v2Status.hostWindow.scheduledRestart = { ...state.scheduledRestart };
+      const res: ControlV2HostWindowResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        minutes,
+        scheduledRestart: { ...state.scheduledRestart },
+      };
+      return res as T;
     }
 
-    if (
-      method === 'POST' &&
-      path === '/api/control/host-window/restart-countdown/cancel'
-    ) {
-      state.status.scheduledRestart = {
+    if (method === 'POST' && path === '/api/control/v2/host-window/restart-countdown/cancel') {
+      state.scheduledRestart = {
         active: false,
+        minutes: null,
         targetUtc: null,
         remainingSeconds: null,
       };
-      return { ok: true, scheduledRestart: state.status.scheduledRestart } as T;
+      state.v2Status.hostWindow.scheduledRestart = { ...state.scheduledRestart };
+      const res: ControlV2HostWindowResponse = {
+        apiVersion: 'v2',
+        ok: true,
+        scheduledRestart: { ...state.scheduledRestart },
+      };
+      return res as T;
     }
 
-    if (method === 'POST' && path === '/api/control/stop') {
-      for (const r of state.status.realmStatuses) {
+    if (method === 'POST' && path === '/api/control/v2/emergency-lock') {
+      state.maintenance = true;
+      state.v2Status.hostWindow.maintenance = true;
+      for (const r of state.v2Status.realms) {
         r.running = false;
         r.webReady = false;
+        r.desktopReady = false;
         r.state = 'stopped';
-        r.onlinePlayers = 0;
+        r.onlineCount = 0;
       }
-      state.status.gameServer = false;
-      state.status.totalOnlinePlayers = 0;
-      state.status.emergencyLocked = state.maintenance.enabled;
-      return { ok: true } as T;
+      state.v2Status.healthy = false;
+      const res: ControlV2EmergencyLockResponse = {
+        apiVersion: 'v2',
+        locked: true,
+        databaseKeptUp: true,
+        maintenanceRealms: ['s6', 's9', 'arena', 'classic'],
+        stoppedRealms: ['s6', 's9', 'arena', 'classic'],
+        errors: [],
+      };
+      return res as T;
     }
 
-    if (method === 'GET' && path.startsWith('/api/control/update')) {
-      return {
+    if (method === 'GET' && path.startsWith('/api/control/v2/update')) {
+      return structuredClone(state.updateState) as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/update') {
+      const res: ControlV2UpdateTriggerResponse = {
+        apiVersion: 'v2',
         ok: true,
-        currentVersion: state.status.version ?? 'sandbox-mock',
-        updateAvailable: state.status.updateAvailable ?? null,
-      } as T;
+        message: 'The update started.',
+      };
+      return res as T;
     }
 
-    if (method === 'POST' && path === '/api/control/update') {
-      return {
-        ok: true,
-        message: 'Update check/install triggered cleanly on mock bridge.',
-      } as T;
-    }
-
-    return { ok: true } as T;
+    return { apiVersion: 'v2', ok: true } as T;
   }
 
-  getStatus(target: HnmoBridgeTarget): Promise<HnmoControlStatus> {
-    return this.requestJson<HnmoControlStatus>(
+  /**
+   * Redeems a one-time pairing code (or `hnmo-pair://` QR payload) for a per-device
+   * `Authorization: Bearer` token via `POST /api/control/pairing/redeem`.
+   */
+  async redeemPairing(
+    bridgeBaseUrl: string,
+    payload: { code: string; name: string },
+    mockMode?: boolean,
+  ): Promise<HnmoPairingRedeemResult> {
+    const path = '/api/control/pairing/redeem';
+    const baseUrl = this.validateAndNormalizeBaseUrl(bridgeBaseUrl, path);
+    const code = extractHnmoPairingCode(payload.code);
+    const name = typeof payload.name === 'string' ? payload.name.trim() : '';
+
+    if (!code) {
+      throw new HnmoBridgeError('INVALID_ARGUMENT', 'Pairing code is required.', path);
+    }
+    if (!name) {
+      throw new HnmoBridgeError('INVALID_ARGUMENT', 'Device name is required.', path);
+    }
+
+    const useMock = !this.customFetch && (mockMode ?? this.defaultMockMode);
+    if (useMock) {
+      return {
+        deviceId: `dev-mock-${Date.now()}`,
+        name,
+        role: 'Administrator',
+        token: `mock-bearer-${code.toLowerCase()}`,
+        createdUtc: new Date().toISOString(),
+      };
+    }
+
+    const response = await this.requestRaw(baseUrl, 'POST', path, null, { code, name });
+    const rawText = await response.text();
+    let parsed: unknown = null;
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText) as unknown;
+      } catch {
+        if (!response.ok) {
+          throw this.buildHttpError(path, response.status, null, rawText);
+        }
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO pairing endpoint returned invalid JSON.',
+          path,
+          response.status,
+        );
+      }
+    }
+
+    if (!response.ok) {
+      throw this.buildHttpError(path, response.status, parsed);
+    }
+
+    const rec = parsed as Partial<HnmoPairingRedeemResult> | null;
+    if (
+      !rec ||
+      typeof rec.deviceId !== 'string' ||
+      typeof rec.token !== 'string' ||
+      !rec.token.trim() ||
+      (rec.role !== 'Viewer' && rec.role !== 'Operator' && rec.role !== 'Administrator')
+    ) {
+      throw new HnmoBridgeError(
+        'INVALID_RESPONSE',
+        'HNMO pairing response is missing deviceId, role, or token.',
+        path,
+        response.status,
+      );
+    }
+
+    return {
+      deviceId: rec.deviceId,
+      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : name,
+      role: rec.role,
+      token: rec.token.trim(),
+      createdUtc:
+        typeof rec.createdUtc === 'string' && rec.createdUtc.trim()
+          ? rec.createdUtc
+          : new Date().toISOString(),
+    };
+  }
+
+  getV2Status(target: HnmoBridgeTarget): Promise<ControlV2StatusResponse> {
+    return this.requestJson<ControlV2StatusResponse>(
       target,
       'GET',
-      '/api/control/status',
+      '/api/control/v2/status',
     );
   }
 
-  getHostWindowSummary(
+  getBackups(target: HnmoBridgeTarget): Promise<ControlV2BackupsResponse> {
+    return this.requestJson<ControlV2BackupsResponse>(
+      target,
+      'GET',
+      '/api/control/v2/backups',
+    );
+  }
+
+  async getStatus(target: HnmoBridgeTarget): Promise<HnmoControlStatus> {
+    const v2 = await this.getV2Status(target);
+    const backups = await this.getBackups(target).catch(() => null);
+    const state = this.mockStates.get(target.bridgeBaseUrl.trim().replace(/\/+$/, ''));
+    return normalizeV2ToHnmoControlStatus(v2, backups, {
+      emergencyLocked: state?.maintenance,
+      scheduledRestart: state?.scheduledRestart,
+    });
+  }
+
+  getPlayers(
     target: HnmoBridgeTarget,
-  ): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+    realm?: ControlV2RealmKey | string,
+  ): Promise<ControlV2PlayersResponse> {
+    if (realm !== undefined && realm.trim() !== '') {
+      const normalized = normalizeRealmKey(realm);
+      if (!normalized) {
+        return Promise.reject(
+          new HnmoBridgeError(
+            'INVALID_ARGUMENT',
+            `Invalid realm filter "${realm}". Expected s6, s9, arena, or classic.`,
+            '/api/control/v2/players',
+          ),
+        );
+      }
+      return this.requestJson<ControlV2PlayersResponse>(
+        target,
+        'GET',
+        `/api/control/v2/players?realm=${normalized}`,
+      );
+    }
+    return this.requestJson<ControlV2PlayersResponse>(
       target,
       'GET',
-      '/api/control/host-window/summary',
+      '/api/control/v2/players',
     );
+  }
+
+  getOperationStatus(
+    target: HnmoBridgeTarget,
+    operationId: string,
+  ): Promise<ControlV2OperationResponse> {
+    const clean = operationId.trim();
+    if (!SAFE_OPERATION_ID_RE.test(clean)) {
+      return Promise.reject(
+        new HnmoBridgeError(
+          'INVALID_ARGUMENT',
+          'Invalid operationId format.',
+          '/api/control/v2/operations/:operationId',
+        ),
+      );
+    }
+    return this.requestJson<ControlV2OperationResponse>(
+      target,
+      'GET',
+      `/api/control/v2/operations/${encodeURIComponent(clean)}`,
+    );
+  }
+
+  async openBackupDownloadStream(
+    target: HnmoBridgeTarget,
+    fileName: string,
+    externalSignal?: AbortSignal,
+  ): Promise<HnmoBackupDownloadStream> {
+    const cleanFile = fileName.trim();
+    const path = `/api/control/v2/backups/${encodeURIComponent(cleanFile)}`;
+    const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
+    const bearerToken = resolveBearerToken(target, path);
+
+    if (!SAFE_BACKUP_FILENAME_RE.test(cleanFile) || cleanFile.includes('..')) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'Invalid backup archive fileName.',
+        path,
+      );
+    }
+
+    const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
+    if (useMock) {
+      const buf = Buffer.from(`PK\x05\x06mock-backup:${cleanFile}`, 'utf8');
+      if (buf.byteLength > this.maxBackupDownloadBytes) {
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          `Backup archive exceeds maximum allowed size (${this.maxBackupDownloadBytes} bytes).`,
+          path,
+          413,
+        );
+      }
+      return {
+        fileName: cleanFile,
+        contentType: 'application/zip',
+        contentLength: buf.byteLength,
+        stream: Readable.from([buf]),
+        abort: () => {},
+      };
+    }
+
+    const fetchFn = this.customFetch ?? globalThis.fetch;
+    const url = `${baseUrl}${path}`;
+    const controller = new AbortController();
+    let headerTimedOut = false;
+    let bodyTimedOut = false;
+    let clientAborted = false;
+
+    const onExternalAbort = () => {
+      clientAborted = true;
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const headerTimer = setTimeout(() => {
+      headerTimedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    headerTimer.unref?.();
+
+    let response: Response;
+    try {
+      response = await fetchFn(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/zip, application/octet-stream, application/json',
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        redirect: 'error',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(headerTimer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      const reason = headerTimedOut
+        ? `request headers timed out after ${this.timeoutMs}ms`
+        : clientAborted
+          ? 'download aborted by client'
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      throw new HnmoBridgeError(
+        'BRIDGE_UNREACHABLE',
+        `HNMO Bridge unreachable at ${baseUrl}${path}: ${reason}`,
+        path,
+        headerTimedOut ? 504 : null,
+      );
+    } finally {
+      clearTimeout(headerTimer);
+    }
+
+    const cleanupSignals = () => {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    if (!response.ok) {
+      let errTimedOut = false;
+      const errTimeoutMs = this.backupErrorBodyTimeoutMs;
+      const errTimer = setTimeout(() => {
+        errTimedOut = true;
+        controller.abort();
+      }, errTimeoutMs);
+      errTimer.unref?.();
+
+      const raceErrBodyTimeout = <R>(promise: Promise<R>): Promise<R> =>
+        new Promise<R>((resolve, reject) => {
+          if (errTimedOut) {
+            reject(new Error(`Backup error body read timed out after ${errTimeoutMs}ms.`));
+            return;
+          }
+          const onAbort = () => {
+            reject(
+              new Error(
+                errTimedOut
+                  ? `Backup error body read timed out after ${errTimeoutMs}ms.`
+                  : 'Backup error body read aborted.',
+              ),
+            );
+          };
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+          promise.then(
+            (val) => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              controller.signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
+
+      try {
+        let rawText = '';
+        if (response.body) {
+          const reader = response.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          try {
+            while (total < MAX_ERROR_BODY_BYTES) {
+              const { value, done } = await raceErrBodyTimeout(reader.read());
+              if (done || !value) break;
+              const slice =
+                total + value.byteLength > MAX_ERROR_BODY_BYTES
+                  ? value.subarray(0, MAX_ERROR_BODY_BYTES - total)
+                  : value;
+              chunks.push(slice);
+              total += slice.byteLength;
+              if (total >= MAX_ERROR_BODY_BYTES) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
+            }
+          } catch (readErr) {
+            await reader.cancel().catch(() => {});
+            if (errTimedOut) {
+              throw new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                `HNMO Bridge error response body timed out after ${errTimeoutMs}ms on ${path} (HTTP ${response.status}).`,
+                path,
+                504,
+              );
+            }
+            throw readErr;
+          } finally {
+            reader.releaseLock();
+          }
+          rawText = Buffer.concat(chunks).toString('utf8');
+        } else {
+          rawText = (await raceErrBodyTimeout(response.text()).catch((e) => {
+            if (errTimedOut) {
+              throw new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                `HNMO Bridge error response body timed out after ${errTimeoutMs}ms on ${path} (HTTP ${response.status}).`,
+                path,
+                504,
+              );
+            }
+            throw e;
+          })).slice(0, MAX_ERROR_BODY_BYTES);
+        }
+        let parsed: unknown = null;
+        if (rawText.trim()) {
+          try {
+            parsed = JSON.parse(rawText) as unknown;
+          } catch {
+            parsed = null;
+          }
+        }
+        throw this.buildHttpError(path, response.status, parsed, rawText);
+      } finally {
+        clearTimeout(errTimer);
+        cleanupSignals();
+      }
+    }
+
+    const rawLength = response.headers.get('content-length');
+    let parsedContentLength: number | null = null;
+    if (rawLength !== null && rawLength.trim().length > 0) {
+      const n = Number(rawLength.trim());
+      if (Number.isInteger(n) && n >= 0) {
+        parsedContentLength = n;
+        if (n > this.maxBackupDownloadBytes) {
+          controller.abort();
+          void response.body?.cancel().catch(() => {});
+          cleanupSignals();
+          throw new HnmoBridgeError(
+            'INVALID_RESPONSE',
+            `Backup archive size (${n} bytes) exceeds maximum allowed limit (${this.maxBackupDownloadBytes} bytes).`,
+            path,
+            413,
+          );
+        }
+      }
+    }
+
+    const contentType = response.headers.get('content-type') || 'application/zip';
+    const maxBytes = this.maxBackupDownloadBytes;
+    const bodyTimeoutMs = this.backupBodyTimeoutMs;
+    const totalTimeoutMs = this.backupTotalTimeoutMs;
+
+    if (!response.body) {
+      cleanupSignals();
+      return {
+        fileName: cleanFile,
+        contentType,
+        contentLength: parsedContentLength ?? 0,
+        stream: Readable.from([]),
+        abort: () => {},
+      };
+    }
+
+    const reader = response.body.getReader();
+    let settled = false;
+    let totalBytes = 0;
+    let totalTimedOut = false;
+    let reading = false;
+    let readRequested = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let totalTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const releaseReader = () => {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader already released.
+      }
+    };
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const clearTotalTimer = () => {
+      if (totalTimer !== null) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    };
+
+    const finishTimers = () => {
+      clearIdleTimer();
+      clearTotalTimer();
+      cleanupSignals();
+    };
+
+    const armIdleTimer = () => {
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        bodyTimedOut = true;
+        controller.abort();
+        void reader.cancel(new Error(`Backup body idle-timed out after ${bodyTimeoutMs}ms`)).catch(() => {});
+      }, bodyTimeoutMs);
+      idleTimer.unref?.();
+    };
+
+    const raceWithBodyTimeout = async <R>(promise: Promise<R>): Promise<R> => {
+      return await new Promise<R>((resolve, reject) => {
+        if (totalTimedOut) {
+          reject(new Error(`Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`));
+          return;
+        }
+        if (bodyTimedOut) {
+          reject(new Error(`Backup download body idle-timed out after ${bodyTimeoutMs}ms.`));
+          return;
+        }
+        const onAbort = () => {
+          reject(
+            new Error(
+              totalTimedOut
+                ? `Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`
+                : bodyTimedOut
+                  ? `Backup download body idle-timed out after ${bodyTimeoutMs}ms.`
+                  : 'Backup download aborted.',
+            ),
+          );
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+          (val) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+    };
+
+    let nodeStream: Readable;
+
+    const pump = async (): Promise<void> => {
+      if (reading || !readRequested || settled) {
+        return;
+      }
+      reading = true;
+      try {
+        while (readRequested && !settled) {
+          readRequested = false;
+          armIdleTimer();
+          const { value, done } = await raceWithBodyTimeout(reader.read());
+          clearIdleTimer();
+          if (settled) {
+            releaseReader();
+            return;
+          }
+          if (done) {
+            settled = true;
+            finishTimers();
+            releaseReader();
+            nodeStream.push(null);
+            return;
+          }
+          if (!value || value.byteLength === 0) {
+            readRequested = true;
+            continue;
+          }
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            settled = true;
+            controller.abort();
+            void reader.cancel().catch(() => {});
+            finishTimers();
+            releaseReader();
+            nodeStream.destroy(
+              new HnmoBridgeError(
+                'INVALID_RESPONSE',
+                `Backup archive stream exceeded maximum allowed size (${maxBytes} bytes).`,
+                path,
+                413,
+              ),
+            );
+            return;
+          }
+          const wantMore = nodeStream.push(
+            Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+          );
+          if (wantMore) {
+            readRequested = true;
+          }
+        }
+      } catch (err) {
+        if (settled) {
+          releaseReader();
+          return;
+        }
+        settled = true;
+        finishTimers();
+        releaseReader();
+        const streamErr = totalTimedOut
+          ? new HnmoBridgeError(
+              'BRIDGE_UNREACHABLE',
+              `Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`,
+              path,
+              504,
+            )
+          : bodyTimedOut
+            ? new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                `Backup download body timed out after ${bodyTimeoutMs}ms.`,
+                path,
+                504,
+              )
+            : err instanceof HnmoBridgeError
+              ? err
+              : new HnmoBridgeError(
+                  'BRIDGE_UNREACHABLE',
+                  err instanceof Error ? err.message : 'Backup download stream failed.',
+                  path,
+                  502,
+                );
+        nodeStream.destroy(streamErr);
+      } finally {
+        reading = false;
+        if (settled) {
+          releaseReader();
+        }
+      }
+    };
+
+    nodeStream = new Readable({
+      read() {
+        readRequested = true;
+        void pump();
+      },
+      destroy(err, cb) {
+        if (!settled) {
+          settled = true;
+          controller.abort();
+          finishTimers();
+          void reader
+            .cancel(err ?? undefined)
+            .catch(() => {})
+            .finally(() => {
+              if (!reading) {
+                releaseReader();
+              }
+            });
+        }
+        cb(err);
+      },
+    });
+
+    totalTimer = setTimeout(() => {
+      if (settled) return;
+      totalTimedOut = true;
+      settled = true;
+      controller.abort();
+      finishTimers();
+      void reader
+        .cancel(new Error(`Backup download exceeded overall deadline of ${totalTimeoutMs}ms`))
+        .catch(() => {})
+        .finally(() => {
+          if (!reading) {
+            releaseReader();
+          }
+        });
+      nodeStream.destroy(
+        new HnmoBridgeError(
+          'BRIDGE_UNREACHABLE',
+          `Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`,
+          path,
+          504,
+        ),
+      );
+    }, totalTimeoutMs);
+    totalTimer.unref?.();
+
+    return {
+      fileName: cleanFile,
+      contentType,
+      contentLength: parsedContentLength,
+      stream: nodeStream,
+      abort: () => {
+        if (!settled) {
+          controller.abort();
+          nodeStream.destroy();
+        }
+      },
+    };
+  }
+
+  async downloadBackup(
+    target: HnmoBridgeTarget,
+    fileName: string,
+  ): Promise<{ fileName: string; contentType: string; data: Buffer }> {
+    const opened = await this.openBackupDownloadStream(target, fileName);
+    const chunks: Buffer[] = [];
+    for await (const chunk of opened.stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return {
+      fileName: opened.fileName,
+      contentType: opened.contentType,
+      data: Buffer.concat(chunks),
+    };
   }
 
   async controlRealm(
     target: HnmoBridgeTarget,
-    season: string,
+    realm: string,
     action: HnmoRealmAction,
-  ): Promise<Record<string, unknown>> {
-    const cleanSeason = season.trim();
-    if (!SEASON_SLUG_RE.test(cleanSeason)) {
+  ): Promise<ControlV2OperationResponse> {
+    const cleanRealm = normalizeRealmKey(realm);
+    if (!cleanRealm) {
       throw new HnmoBridgeError(
         'INVALID_ARGUMENT',
-        'Invalid realm season identifier.',
-        '/api/control/realms/:season/:action',
+        'Invalid realm identifier. Expected s6, s9, arena, or classic.',
+        '/api/control/v2/realms/:realm/:action',
       );
     }
     if (action !== 'start' && action !== 'stop' && action !== 'restart') {
       throw new HnmoBridgeError(
         'INVALID_ARGUMENT',
         `Unsupported realm action "${String(action)}".`,
-        '/api/control/realms/:season/:action',
+        '/api/control/v2/realms/:realm/:action',
       );
     }
-    return this.requestJson<Record<string, unknown>>(
+    return this.requestJson<ControlV2OperationResponse>(
       target,
       'POST',
-      `/api/control/realms/${encodeURIComponent(cleanSeason)}/${action}`,
+      `/api/control/v2/realms/${cleanRealm}/${action}`,
       {},
+    );
+  }
+
+  restartHost(
+    target: HnmoBridgeTarget,
+    payload: { confirmText?: string; confirm?: boolean } = {},
+  ): Promise<ControlV2OperationResponse> {
+    const confirmText =
+      typeof payload.confirmText === 'string' && payload.confirmText.trim()
+        ? payload.confirmText.trim()
+        : undefined;
+    const body = confirmText
+      ? { confirmText }
+      : { confirm: payload.confirm ?? true };
+    return this.requestJson<ControlV2OperationResponse>(
+      target,
+      'POST',
+      '/api/control/v2/restart',
+      body,
     );
   }
 
   triggerBackup(
     target: HnmoBridgeTarget,
     payload: { includeDatabase?: boolean; note?: string } = {},
-  ): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+  ): Promise<ControlV2BackupCreateResponse> {
+    return this.requestJson<ControlV2BackupCreateResponse>(
       target,
       'POST',
-      '/api/control/backup',
+      '/api/control/v2/backups',
       payload,
     );
   }
 
   async triggerRestore(
     target: HnmoBridgeTarget,
-    payload: { fileName: string; restoreDatabase?: boolean },
-  ): Promise<Record<string, unknown>> {
-    if (!payload.fileName || !payload.fileName.trim()) {
+    payload: { fileName: string; restoreDatabase?: boolean; confirmText?: string },
+  ): Promise<ControlV2RestoreResponse> {
+    const cleanFile = typeof payload.fileName === 'string' ? payload.fileName.trim() : '';
+    if (!cleanFile || !SAFE_BACKUP_FILENAME_RE.test(cleanFile) || cleanFile.includes('..')) {
       throw new HnmoBridgeError(
         'INVALID_ARGUMENT',
-        'Backup fileName is required for restore.',
-        '/api/control/restore',
+        'Valid backup fileName is required for restore.',
+        '/api/control/v2/restore',
       );
     }
-    return this.requestJson<Record<string, unknown>>(
+    const confirmText =
+      typeof payload.confirmText === 'string' && payload.confirmText.trim()
+        ? payload.confirmText.trim()
+        : '';
+    if (!confirmText) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'confirmText matching the HNMO host machine name is required for restore.',
+        '/api/control/v2/restore',
+      );
+    }
+    return this.requestJson<ControlV2RestoreResponse>(
       target,
       'POST',
-      '/api/control/restore',
-      payload,
+      '/api/control/v2/restore',
+      {
+        fileName: cleanFile,
+        restoreDatabase: Boolean(payload.restoreDatabase),
+        confirmText,
+      },
     );
   }
 
   setMaintenance(
     target: HnmoBridgeTarget,
-    payload: { enabled: boolean; message?: string },
-  ): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+    payload: { enabled: boolean },
+  ): Promise<ControlV2HostWindowResponse> {
+    return this.requestJson<ControlV2HostWindowResponse>(
       target,
       'POST',
-      '/api/control/host-window/maintenance',
-      payload,
+      '/api/control/v2/host-window/maintenance',
+      { enabled: Boolean(payload.enabled) },
     );
   }
 
   setWeekendBoost(
     target: HnmoBridgeTarget,
-    payload: { enabled: boolean; multiplier?: number },
-  ): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+    payload: { enabled: boolean },
+  ): Promise<ControlV2HostWindowResponse> {
+    return this.requestJson<ControlV2HostWindowResponse>(
       target,
       'POST',
-      '/api/control/host-window/weekend-boost',
-      payload,
+      '/api/control/v2/host-window/weekend-boost',
+      { enabled: Boolean(payload.enabled) },
     );
   }
 
   startRestartCountdown(
     target: HnmoBridgeTarget,
-    payload: { delaySeconds: number; reason?: string },
-  ): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+    payload: { minutes?: number; delaySeconds?: number },
+  ): Promise<ControlV2HostWindowResponse> {
+    let resolvedMinutes: 5 | 10 | 30 | null = null;
+    if (payload.minutes !== undefined) {
+      if (payload.minutes === 5 || payload.minutes === 10 || payload.minutes === 30) {
+        resolvedMinutes = payload.minutes;
+      }
+    } else if (typeof payload.delaySeconds === 'number' && Number.isFinite(payload.delaySeconds)) {
+      const mins = Math.round(payload.delaySeconds / 60);
+      resolvedMinutes = mins >= 20 ? 30 : mins >= 8 ? 10 : 5;
+    }
+
+    if (!resolvedMinutes) {
+      return Promise.reject(
+        new HnmoBridgeError(
+          'INVALID_ARGUMENT',
+          'Restart countdown minutes must be 5, 10, or 30.',
+          '/api/control/v2/host-window/restart-countdown',
+        ),
+      );
+    }
+
+    return this.requestJson<ControlV2HostWindowResponse>(
       target,
       'POST',
-      '/api/control/host-window/restart-countdown',
-      payload,
+      '/api/control/v2/host-window/restart-countdown',
+      { minutes: resolvedMinutes },
     );
   }
 
   cancelRestartCountdown(
     target: HnmoBridgeTarget,
-  ): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+  ): Promise<ControlV2HostWindowResponse> {
+    return this.requestJson<ControlV2HostWindowResponse>(
       target,
       'POST',
-      '/api/control/host-window/restart-countdown/cancel',
+      '/api/control/v2/host-window/restart-countdown/cancel',
       {},
     );
   }
 
   getLogs(
     target: HnmoBridgeTarget,
-    query: { lines?: number; source?: string; season?: string } = {},
-  ): Promise<{ lines: string[]; [key: string]: unknown }> {
+    query: {
+      realm?: string;
+      file?: string;
+      q?: string;
+      lines?: number;
+      season?: string;
+      source?: string;
+    } = {},
+  ): Promise<ControlV2LogsResponse> {
     const params = new URLSearchParams();
+    const rawRealm = (query.realm ?? query.season ?? 'all').trim().toLowerCase();
+    if (rawRealm && rawRealm !== 'all') {
+      const valid = normalizeRealmKey(rawRealm);
+      if (!valid) {
+        return Promise.reject(
+          new HnmoBridgeError(
+            'INVALID_ARGUMENT',
+            `Invalid realm "${rawRealm}". Expected s6, s9, arena, classic, or all.`,
+            '/api/control/v2/logs',
+          ),
+        );
+      }
+      params.set('realm', valid);
+    } else {
+      params.set('realm', 'all');
+    }
+
+    const file = (query.file ?? query.source ?? '').trim();
+    if (file) {
+      params.set('file', file);
+    }
+    if (query.q && query.q.trim()) {
+      params.set('q', query.q.trim());
+    }
     if (query.lines !== undefined && Number.isFinite(query.lines)) {
-      params.set('lines', String(Math.max(1, Math.min(2000, Math.floor(query.lines)))));
+      params.set('lines', String(Math.max(1, Math.min(1000, Math.floor(query.lines)))));
     }
-    if (query.source) {
-      params.set('source', query.source);
-    }
-    if (query.season) {
-      params.set('season', query.season);
-    }
+
     const qs = params.toString();
-    const path = qs ? `/api/control/logs?${qs}` : '/api/control/logs';
-    return this.requestJson<{ lines: string[]; [key: string]: unknown }>(
+    const path = qs ? `/api/control/v2/logs?${qs}` : '/api/control/v2/logs';
+    return this.requestJson<ControlV2LogsResponse>(target, 'GET', path);
+  }
+
+  checkUpdate(target: HnmoBridgeTarget, check = false): Promise<ControlV2UpdateResponse> {
+    return this.requestJson<ControlV2UpdateResponse>(
       target,
       'GET',
-      path,
+      check ? '/api/control/v2/update?check=1' : '/api/control/v2/update',
     );
   }
 
-  checkUpdate(target: HnmoBridgeTarget, check = false): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
-      target,
-      'GET',
-      check ? '/api/control/update?check=1' : '/api/control/update',
-    );
-  }
-
-  triggerUpdate(target: HnmoBridgeTarget): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+  triggerUpdate(target: HnmoBridgeTarget): Promise<ControlV2UpdateTriggerResponse> {
+    return this.requestJson<ControlV2UpdateTriggerResponse>(
       target,
       'POST',
-      '/api/control/update',
-      {},
+      '/api/control/v2/update',
+      { confirm: true },
     );
   }
 
-  async emergencyLock(target: HnmoBridgeTarget): Promise<Record<string, unknown>> {
-    const maint = await this.setMaintenance(target, {
-      enabled: true,
-      message: 'Emergency maintenance lock enabled via dktx.',
-    });
-    const stopped = await this.requestJson<Record<string, unknown>>(
+  async emergencyLock(
+    target: HnmoBridgeTarget,
+    payload: { confirmText?: string; confirm?: boolean } = {},
+  ): Promise<ControlV2EmergencyLockResponse> {
+    const confirmText =
+      typeof payload.confirmText === 'string' && payload.confirmText.trim()
+        ? payload.confirmText.trim()
+        : '';
+    if (!confirmText) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'confirmText matching the HNMO host machine name is required for emergency lock.',
+        '/api/control/v2/emergency-lock',
+      );
+    }
+    return this.requestJson<ControlV2EmergencyLockResponse>(
       target,
       'POST',
-      '/api/control/stop',
-      {},
+      '/api/control/v2/emergency-lock',
+      { confirmText },
     );
-    return {
-      ok: true,
-      emergencyLocked: true,
-      maintenance: maint,
-      stopped,
-      message: 'Emergency lock engaged: new logins blocked and game servers stopped.',
-    };
   }
 }

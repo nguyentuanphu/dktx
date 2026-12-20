@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2PlayersResponse",
+  "type": "object",
+  "required": ["apiVersion", "realms", "players"],
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "realms": {
+      "type": "array",
+      "items": { "enum": ["s6", "s9", "arena", "classic"] }
+    },
+    "players": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["realm", "name", "account", "map", "serverId"],
+        "properties": {
+          "realm": { "enum": ["s6", "s9", "arena", "classic"] },
+          "name": { "type": "string" },
+          "account": { "type": "string" },
+          "map": { "type": "string" },
+          "serverId": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

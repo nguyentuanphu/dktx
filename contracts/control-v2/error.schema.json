@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2ErrorResponse",
+  "type": "object",
+  "required": ["apiVersion", "ok", "error", "message", "messageVi", "details"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "ok": { "const": false },
+    "error": {
+      "enum": [
+        "unauthorized",
+        "forbidden_peer",
+        "insufficient_role",
+        "invalid_realm",
+        "invalid_log_file",
+        "invalid_role",
+        "invalid_backup_filename",
+        "invalid_minutes",
+        "invalid_json",
+        "invalid_name",
+        "invalid_pairing_code",
+        "pairing_expired",
+        "confirmation_required",
+        "launcher_disabled",
+        "operation_not_found",
+        "device_not_found",
+        "backup_not_found",
+        "not_found",
+        "update_in_progress",
+        "restore_in_progress",
+        "backup_in_progress",
+        "install_id_choice_required",
+        "restore_missing_realms",
+        "backup_failed",
+        "update_failed",
+        "restore_failed",
+        "operation_failed",
+        "payload_too_large",
+        "rate_limited"
+      ]
+    },
+    "message": { "type": "string" },
+    "messageVi": { "type": "string" },
+    "details": { "type": "object" }
+  }
+}

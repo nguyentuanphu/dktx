@@ -853,20 +853,26 @@ describe('db/repositories.ts', () => {
       });
       assert.equal(repos.safetyLocks.resolve(lock.id, 'reverted')?.status, 'reverted');
 
-      // 5. HNMO Link secret isolation + private URL enforcement
+      // 5. HNMO Paired Link secret isolation + private URL enforcement
       assert.throws(() =>
-        repos.hnmoLinks.upsertLink({
+        repos.hnmoLinks.upsertPairedLink({
           instanceId: instance.id,
           bridgeBaseUrl: 'https://public-host.example.com',
-          hostToken: 'secret-host-token',
+          bearerToken: 'secret-bearer-token',
+          pairedDeviceId: 'dev-bad',
+          pairedDeviceName: 'Test HVR',
+          pairedRole: 'Administrator',
         }),
       );
 
-      const secretHostToken = 'super-secret-hnmo-host-token';
-      const linkSummary = repos.hnmoLinks.upsertLink({
+      const secretBearerToken = 'super-secret-hnmo-bearer-token';
+      const linkSummary = repos.hnmoLinks.upsertPairedLink({
         instanceId: instance.id,
         bridgeBaseUrl: 'http://100.64.0.10:8080/',
-        hostToken: secretHostToken,
+        bearerToken: secretBearerToken,
+        pairedDeviceId: 'dev-1',
+        pairedDeviceName: 'Owner HVR',
+        pairedRole: 'Administrator',
       });
 
       decryptCallCount = 0;
@@ -874,14 +880,43 @@ describe('db/repositories.ts', () => {
       const listedLinks = repos.hnmoLinks.listLinks();
       assert.equal(decryptCallCount, 0);
       assert.equal(linkSummary.bridgeBaseUrl, 'http://100.64.0.10:8080');
-      assert.equal(fetchedLink?.hasHostToken, true);
+      assert.equal(fetchedLink?.hasPairedDevice, true);
+      assert.equal(fetchedLink?.pairedDeviceId, 'dev-1');
+      assert.equal(fetchedLink?.pairedRole, 'Administrator');
       assert.equal(listedLinks.length, 1);
-      assert.equal(JSON.stringify(fetchedLink).includes(secretHostToken), false);
-      assert.equal(JSON.stringify(listedLinks).includes(secretHostToken), false);
+      assert.equal(JSON.stringify(fetchedLink).includes(secretBearerToken), false);
+      assert.equal(JSON.stringify(listedLinks).includes(secretBearerToken), false);
 
-      const decryptedLink = repos.hnmoLinks.getDecryptedHostToken(instance.id);
+      const decryptedLink = repos.hnmoLinks.getDecryptedCredentials(instance.id);
       assert.ok(decryptCallCount > 0);
-      assert.equal(decryptedLink?.hostToken, secretHostToken);
+      assert.equal(decryptedLink?.bearerToken, secretBearerToken);
+      assert.equal(decryptedLink?.authMode, 'bearer');
+      assert.equal(fetchedLink?.rePairRequired, false);
+
+      // URL change clears paired device token & forces re-pair so old token is never sent to a new host
+      const urlChangedLink = repos.hnmoLinks.upsertLink({
+        instanceId: instance.id,
+        bridgeBaseUrl: 'http://100.64.0.99:8080',
+        enabled: true,
+      });
+      assert.equal(urlChangedLink.hasHostToken, false);
+      assert.equal(urlChangedLink.hasPairedDevice, false);
+      assert.equal(urlChangedLink.pairedDeviceId, null);
+      assert.equal(urlChangedLink.rePairRequired, true);
+      assert.equal(repos.hnmoLinks.getDecryptedCredentials(instance.id), null);
+
+      // Legacy unpaired link (non-empty host_token_enc, null paired_device_id) surfaces rePairRequired and never decrypts legacy token
+      const rawVault = new CryptoVault(randomBytes(32));
+      const legacyEnc = rawVault.encrypt('legacy-shared-host-token');
+      db.prepare(
+        `UPDATE hnmo_links SET host_token_enc = ?, paired_device_id = NULL, paired_device_name = NULL, paired_role = NULL, last_error = NULL WHERE instance_id = ?`,
+      ).run(legacyEnc, instance.id);
+      const legacySummary = repos.hnmoLinks.getLinkByInstanceId(instance.id);
+      assert.equal(legacySummary?.hasHostToken, true);
+      assert.equal(legacySummary?.hasPairedDevice, false);
+      assert.equal(legacySummary?.rePairRequired, true);
+      assert.match(legacySummary?.rePairReason ?? '', /re-pair/i);
+      assert.equal(repos.hnmoLinks.getDecryptedCredentials(instance.id), null);
 
       // 6. KV config
       repos.kvConfig.set('vapid_private', 'secret-vapid-value', true);

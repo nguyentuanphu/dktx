@@ -90,6 +90,9 @@ export function createApp(
   const alertEngine = new AlertEngine(repos, config);
   const hnmoBridge = new HnmoBridgeClient({
     allowedTailnetSuffix: config.tailnetSuffix,
+    maxBackupDownloadBytes: config.hnmoBackupMaxBytes,
+    backupBodyTimeoutMs: config.hnmoBackupBodyTimeoutMs,
+    backupTotalTimeoutMs: config.hnmoBackupTotalTimeoutMs,
   });
   const syncWorker = new SyncWorker(
     repos,

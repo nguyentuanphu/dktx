@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2HostWindowResponse",
+  "type": "object",
+  "oneOf": [
+    {
+      "title": "Toggle",
+      "type": "object",
+      "required": ["apiVersion", "ok", "enabled", "realms", "errors"],
+      "additionalProperties": false,
+      "properties": {
+        "apiVersion": { "const": "v2" },
+        "ok": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "realms": {
+          "type": "array",
+          "items": { "enum": ["s6", "s9", "arena", "classic"] }
+        },
+        "errors": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    {
+      "title": "Countdown",
+      "type": "object",
+      "required": ["apiVersion", "ok", "minutes", "scheduledRestart"],
+      "additionalProperties": false,
+      "properties": {
+        "apiVersion": { "const": "v2" },
+        "ok": { "type": "boolean" },
+        "minutes": { "enum": [5, 10, 30] },
+        "scheduledRestart": { "$ref": "#/$defs/scheduledRestart" }
+      }
+    },
+    {
+      "title": "Cancel",
+      "type": "object",
+      "required": ["apiVersion", "ok", "scheduledRestart"],
+      "additionalProperties": false,
+      "properties": {
+        "apiVersion": { "const": "v2" },
+        "ok": { "type": "boolean" },
+        "scheduledRestart": { "$ref": "#/$defs/scheduledRestart" }
+      }
+    }
+  ],
+  "$defs": {
+    "scheduledRestart": {
+      "type": "object",
+      "required": ["active", "minutes", "targetUtc", "remainingSeconds"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "minutes": { "type": ["integer", "null"] },
+        "targetUtc": { "type": ["string", "null"], "format": "date-time" },
+        "remainingSeconds": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

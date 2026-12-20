@@ -1167,38 +1167,58 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     );
     assert.equal(instAfterRevert.data.instance.tailscaleIp, '100.64.55.20');
 
-    // 3. HNMO Bridge link rejects public URL, accepts Tailscale URL, hides hostToken
-    const badHnmo = await apiRequest(baseUrl, '/api/hnmo/links', {
+    // 3. HNMO Bridge v2 pairing rejects legacy hostToken & public URL, accepts Tailscale URL via /pair, hides bearer token
+    const legacyHostTokenAttempt = await apiRequest(baseUrl, '/api/hnmo/links', {
       method: 'POST',
       jar: hnmoAdmin.jar,
       body: {
         instanceId: opsWin.id,
+        bridgeBaseUrl: 'http://100.64.10.12:8080',
+        hostToken: 'legacy-host-token',
+      },
+    });
+    assert.equal(legacyHostTokenAttempt.status, 400);
+
+    const hnmoPairAdmin = await enrollUserWithTotp(
+      hnmoAdmin.jar,
+      hnmoAdmin.wallet,
+      'hnmopairadmin',
+      'TestHnmoPairAdmin!2026',
+      'Administrator',
+    );
+
+    const badHnmo = await apiRequest(baseUrl, '/api/hnmo/pair', {
+      method: 'POST',
+      jar: hnmoPairAdmin.jar,
+      body: {
+        instanceId: opsWin.id,
         bridgeBaseUrl: 'https://public-host.example.com:8080',
-        hostToken: 'test-hnmo-secret-token',
+        pairingCode: 'HVR-8812-AB',
       },
     });
     assert.equal(badHnmo.status, 400);
 
-    const goodHnmo = await apiRequest<{ link: HnmoLinkSummary }>(
+    const goodHnmo = await apiRequest<{ link: HnmoLinkSummary; device?: { deviceId: string; role: string } }>(
       baseUrl,
-      '/api/hnmo/links',
+      `/api/hnmo/${opsWin.id}/pair`,
       {
         method: 'POST',
-        jar: hnmoAdmin.jar,
+        jar: hnmoPairAdmin.jar,
         body: {
-          instanceId: opsWin.id,
           bridgeBaseUrl: 'http://100.64.10.12:8080',
-          hostToken: 'test-hnmo-secret-token',
+          pairingCode: 'hnmo-pair://TEST-9910-ZX',
+          deviceName: 'HVR API Test Device',
           stepUp: {
-            totpCode: hnmoAdmin.wallet.nextCode(),
+            totpCode: hnmoPairAdmin.wallet.nextCode(),
             typedConfirmation: opsWin.displayName,
           },
         },
       },
     );
     assert.equal(goodHnmo.status, 200, goodHnmo.rawText);
-    assert.equal(goodHnmo.data.link.hasHostToken, true);
-    assert.equal(goodHnmo.rawText.includes('test-hnmo-secret-token'), false);
+    assert.equal(goodHnmo.data.link.hasPairedDevice, true);
+    assert.equal(goodHnmo.data.link.pairedRole, 'Administrator');
+    assert.equal(goodHnmo.rawText.includes('mock-bearer-'), false);
 
     const pollHnmo = await apiRequest<{ link: HnmoLinkSummary }>(
       baseUrl,
@@ -1206,7 +1226,59 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
       { method: 'POST', jar: operatorJar },
     );
     assert.equal(pollHnmo.status, 200);
-    assert.equal(pollHnmo.data.link.lastStatus?.gameServer, true);
+    assert.equal(pollHnmo.data.link.lastStatus?.apiVersion, 'v2');
+    assert.equal(pollHnmo.data.link.lastStatus?.realms?.length, 4);
+    assert.ok(pollHnmo.data.link.lastStatus?.realms?.some((r) => r.realm === 'classic'));
+
+    const playersRes = await apiRequest<{ apiVersion: string; players: Array<{ realm: string }> }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/players?realm=classic`,
+      { jar: viewerJar },
+    );
+    assert.equal(playersRes.status, 200, playersRes.rawText);
+    assert.equal(playersRes.data.apiVersion, 'v2');
+    assert.ok(playersRes.data.players.every((p) => p.realm === 'classic'));
+
+    const backupsRes = await apiRequest<{ apiVersion: string; backups: Array<{ fileName: string }> }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/backups`,
+      { jar: viewerJar },
+    );
+    assert.equal(backupsRes.status, 200, backupsRes.rawText);
+    assert.ok(backupsRes.data.backups.length > 0);
+
+    const hnmoDlAdmin = await enrollUserWithTotp(
+      hnmoPairAdmin.jar,
+      hnmoPairAdmin.wallet,
+      'hnmodladmin',
+      'TestHnmoDlAdmin!2026',
+      'Administrator',
+    );
+
+    const dlRes = await fetch(
+      `${baseUrl}/api/hnmo/${opsWin.id}/backups/${encodeURIComponent('hnmo-backup-run.zip')}/download`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-dktx-csrf': '1',
+          cookie: hnmoDlAdmin.jar.header(),
+        },
+        body: JSON.stringify({
+          stepUp: {
+            totpCode: hnmoDlAdmin.wallet.nextCode(),
+            typedConfirmation: opsWin.displayName,
+          },
+        }),
+      },
+    );
+    assert.equal(dlRes.status, 200);
+    // Regression check: letters 'r' and 'n' must NEVER be stripped from Content-Disposition filename
+    assert.equal(
+      dlRes.headers.get('content-disposition'),
+      'attachment; filename="hnmo-backup-run.zip"',
+    );
+    assert.ok((await dlRes.arrayBuffer()).byteLength > 0);
 
     const safeAction = await apiRequest<{ ok: boolean }>(
       baseUrl,
@@ -1214,11 +1286,126 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
       {
         method: 'POST',
         jar: operatorJar,
-        body: { action: 'weekend-boost', payload: { enabled: true, multiplier: 2 } },
+        body: { action: 'weekend-boost', payload: { enabled: true } },
       },
     );
     assert.equal(safeAction.status, 200);
     assert.equal(safeAction.data.ok, true);
+
+    const hnmoV2Admin = await enrollUserWithTotp(
+      hnmoDlAdmin.jar,
+      hnmoDlAdmin.wallet,
+      'hnmov2admin',
+      'TestHnmoV2Admin!2026',
+      'Administrator',
+    );
+
+    const hostRestartAction = await apiRequest<{ ok: boolean; operationId?: string }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/action`,
+      {
+        method: 'POST',
+        jar: hnmoV2Admin.jar,
+        body: {
+          action: 'host:restart',
+          stepUp: {
+            totpCode: hnmoV2Admin.wallet.nextCode(),
+            typedConfirmation: opsWin.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(hostRestartAction.status, 200, hostRestartAction.rawText);
+    assert.equal(hostRestartAction.data.ok, true);
+    assert.ok(hostRestartAction.data.operationId);
+
+    const emergencyLockAction = await apiRequest<{ ok: boolean; locked?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/action`,
+      {
+        method: 'POST',
+        jar: hnmoV2Admin.jar,
+        body: {
+          action: 'emergency-lock',
+          stepUp: {
+            totpCode: hnmoV2Admin.wallet.nextCode(),
+            typedConfirmation: opsWin.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(emergencyLockAction.status, 200, emergencyLockAction.rawText);
+    assert.equal(emergencyLockAction.data.locked, true);
+
+    const hnmoUrlChangeAdmin = await enrollUserWithTotp(
+      superAdmin2.jar,
+      superAdmin2.wallet,
+      'hnmourladmin',
+      'TestHnmoUrlAdmin!2026',
+      'Administrator',
+    );
+
+    // Changing Bridge URL must clear the paired token & require re-pairing (never send old token to new URL)
+    const changeUrlRes = await apiRequest<{ link: HnmoLinkSummary; rePairRequired?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/link`,
+      {
+        method: 'POST',
+        jar: hnmoUrlChangeAdmin.jar,
+        body: {
+          bridgeBaseUrl: 'http://100.64.10.99:8080',
+          enabled: true,
+          stepUp: {
+            totpCode: hnmoUrlChangeAdmin.wallet.nextCode(),
+            typedConfirmation: opsWin.displayName,
+          },
+        },
+      },
+    );
+    assert.equal(changeUrlRes.status, 200, changeUrlRes.rawText);
+    assert.equal(changeUrlRes.data.rePairRequired, true);
+    assert.equal(changeUrlRes.data.link.hasHostToken, false);
+    assert.equal(changeUrlRes.data.link.hasPairedDevice, false);
+    assert.equal(changeUrlRes.data.link.rePairRequired, true);
+    assert.equal(ctx.repos.hnmoLinks.getDecryptedCredentials(opsWin.id), null);
+
+    const pollAfterUrlChange = await apiRequest<{ code?: string; rePairRequired?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsWin.id}/poll`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(pollAfterUrlChange.status, 409, pollAfterUrlChange.rawText);
+    assert.equal(pollAfterUrlChange.data.code, 'REPAIR_REQUIRED');
+    assert.equal(pollAfterUrlChange.data.rePairRequired, true);
+
+    // Legacy link without a paired device shows clear re-pair needed state instead of silent 403
+    ctx.repos.hnmoLinks.upsertLink({
+      instanceId: opsLinux.id,
+      bridgeBaseUrl: 'http://100.64.10.11:8080',
+      hostToken: 'legacy-shared-host-token',
+      enabled: true,
+    });
+
+    const legacyListRes = await apiRequest<{ links: HnmoLinkSummary[] }>(
+      baseUrl,
+      '/api/hnmo',
+      { jar: viewerJar },
+    );
+    assert.equal(legacyListRes.status, 200);
+    const legacyRow = legacyListRes.data.links.find((l) => l.instanceId === opsLinux.id);
+    assert.ok(legacyRow);
+    assert.equal(legacyRow.hasPairedDevice, false);
+    assert.equal(legacyRow.rePairRequired, true);
+    assert.match(legacyRow.rePairReason ?? '', /re-pair/i);
+
+    const legacyPollRes = await apiRequest<{ code?: string; rePairRequired?: boolean }>(
+      baseUrl,
+      `/api/hnmo/${opsLinux.id}/poll`,
+      { method: 'POST', jar: operatorJar },
+    );
+    assert.equal(legacyPollRes.status, 409, legacyPollRes.rawText);
+    assert.equal(legacyPollRes.data.code, 'REPAIR_REQUIRED');
+    assert.equal(legacyPollRes.data.rePairRequired, true);
 
     // 4. Alerts RBAC + Ack
     const createdAlert = ctx.repos.alerts.createAlert({
@@ -1252,8 +1439,8 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
 
     // 5. Disabling Viewer user invalidates existing session via securityStamp
     const userAdmin = await enrollUserWithTotp(
-      superAdmin2.jar,
-      superAdmin2.wallet,
+      hnmoUrlChangeAdmin.jar,
+      hnmoUrlChangeAdmin.wallet,
       'useradmin',
       'TestUserAdmin!2026',
       'Administrator',

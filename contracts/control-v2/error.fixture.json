@@ -1,0 +1,11 @@
+{
+  "apiVersion": "v2",
+  "ok": false,
+  "error": "insufficient_role",
+  "message": "This action requires the Administrator role.",
+  "messageVi": "Thao tác này yêu cầu quyền Administrator.",
+  "details": {
+    "requiredRole": "Administrator",
+    "actualRole": "Operator"
+  }
+}

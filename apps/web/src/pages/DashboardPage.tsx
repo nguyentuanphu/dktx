@@ -1089,6 +1089,9 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                         }).valid
                           ? adminCandidate
                           : null;
+                      const hnmoRePairNeeded = Boolean(
+                        hnmoLink && (hnmoLink.rePairRequired || !hnmoLink.hasPairedDevice),
+                      );
                       return (
                         <div
                           style={{
@@ -1107,7 +1110,9 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                             </strong>
                             <span
                               className={
-                                st?.emergencyLocked
+                                hnmoRePairNeeded
+                                  ? 'dktx-badge dktx-badge-warn'
+                                  : st?.emergencyLocked
                                   ? 'dktx-badge dktx-badge-danger'
                                   : st?.gameServer
                                     ? 'dktx-badge dktx-badge-ok'
@@ -1116,7 +1121,9 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                                       : 'dktx-badge dktx-badge-muted'
                               }
                             >
-                              {st?.emergencyLocked
+                              {hnmoRePairNeeded
+                                ? 'Re-pair Needed'
+                                : st?.emergencyLocked
                                 ? 'Emergency Locked'
                                 : st?.gameServer
                                   ? 'Online'
@@ -1125,6 +1132,11 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
                                     : 'Pending Poll'}
                             </span>
                           </div>
+                          {hnmoRePairNeeded && (
+                            <div className="dktx-hint" style={{ fontSize: 11, color: '#fde68a' }}>
+                              Re-pair required in HNMO tab (legacy link or Bridge URL changed).
+                            </div>
+                          )}
                           <div className="dktx-hint" style={{ fontSize: 11 }}>
                             Players: <strong style={{ color: '#e2e8f0' }}>{st?.totalOnlinePlayers ?? '—'}</strong>
                             {' · '}Last backup:{' '}

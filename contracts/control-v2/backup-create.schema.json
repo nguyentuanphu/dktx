@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2BackupCreateResponse",
+  "type": "object",
+  "required": ["apiVersion", "ok", "backup", "summary", "databaseDump"],
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "ok": { "const": true },
+    "backup": {
+      "type": "object",
+      "required": ["fileName", "sizeBytes", "createdSydney", "hasDatabaseDump", "databases"],
+      "properties": {
+        "fileName": { "type": "string" },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "createdSydney": { "type": "string" },
+        "hasDatabaseDump": { "type": "boolean" },
+        "databases": { "type": ["array", "null"], "items": { "type": "string" } }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["totalKept", "totalBytes", "removedCount"],
+      "properties": {
+        "totalKept": { "type": "integer", "minimum": 0 },
+        "totalBytes": { "type": "integer", "minimum": 0 },
+        "removedCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "databaseDump": { "type": "boolean" }
+  }
+}

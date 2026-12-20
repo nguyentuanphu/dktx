@@ -1,0 +1,14 @@
+{
+  "apiVersion": "v2",
+  "totalBytes": 4096,
+  "backups": [
+    {
+      "fileName": "backup-20261220-000000.zip",
+      "sizeBytes": 4096,
+      "createdUtc": "2026-12-20T00:00:00Z",
+      "hasDatabaseDump": true,
+      "databases": ["hnmo", "hnmo_s9", "hnmo_arena", "hnmo_classic"],
+      "realms": ["s6", "s9", "arena", "classic"]
+    }
+  ]
+}

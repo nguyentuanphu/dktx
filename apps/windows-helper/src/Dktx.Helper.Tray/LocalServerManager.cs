@@ -20,7 +20,7 @@ public sealed record LocalHnmoDetection(
 [SupportedOSPlatform("windows")]
 public sealed class LocalServerManager : IDisposable
 {
-    private static readonly int[] HnmoAdminPorts = [8095, 8096, 8097];
+    private static readonly int[] HnmoAdminPorts = [8095, 8096, 8097, 8098];
     private static readonly int[] HnmoBridgePorts = [8080];
     private readonly SemaphoreSlim _startLock = new(1, 1);
     private readonly ConcurrentQueue<string> _recentLogs = new();
@@ -285,17 +285,71 @@ public sealed class LocalServerManager : IDisposable
     }
 
     /// <summary>
-    /// Scans local loopback ports for running HNMO AdminPanel (8095-8097) and Bridge (8080).
+    /// Scans local loopback ports for running HNMO Bridge (8080 via <c>/api/control/v2/status</c>)
+    /// and AdminPanel (dynamically discovered realm <c>adminPort</c>s plus fallback 8095-8098 including Classic +3).
     /// </summary>
-    public static async Task<LocalHnmoDetection> DetectLocalHnmoAsync(CancellationToken ct = default)
+    public static Task<LocalHnmoDetection> DetectLocalHnmoAsync(CancellationToken ct = default) =>
+        DetectLocalHnmoAsync(httpHandler: null, ct);
+
+    public static async Task<LocalHnmoDetection> DetectLocalHnmoAsync(
+        HttpMessageHandler? httpHandler,
+        CancellationToken ct = default)
     {
-        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        using var http = new HttpClient(
+            httpHandler ?? new HttpClientHandler { AllowAutoRedirect = false },
+            disposeHandler: httpHandler is null)
         {
             Timeout = TimeSpan.FromMilliseconds(500),
         };
 
+        var bridgeUrls = new List<string>();
+        var discoveredAdminPorts = new List<int>();
+        var seenAdminPorts = new HashSet<int>();
+
+        foreach (var port in HnmoBridgePorts)
+        {
+            var baseUrl = $"http://127.0.0.1:{port}";
+            try
+            {
+                using var v2Res = await http.GetAsync($"{baseUrl}/api/control/v2/status", ct).ConfigureAwait(false);
+                var v2Code = (int)v2Res.StatusCode;
+                if (v2Code == 200 || v2Code == 401 || v2Code == 403)
+                {
+                    bridgeUrls.Add(baseUrl);
+                    if (v2Code == 200)
+                    {
+                        var body = await v2Res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                        ExtractDynamicAdminPorts(body, discoveredAdminPorts, seenAdminPorts);
+                    }
+                    continue;
+                }
+
+                if (v2Code == 404)
+                {
+                    using var v1Res = await http.GetAsync($"{baseUrl}/api/control/status", ct).ConfigureAwait(false);
+                    var v1Code = (int)v1Res.StatusCode;
+                    if (v1Code == 200 || v1Code == 401 || v1Code == 403)
+                    {
+                        bridgeUrls.Add(baseUrl);
+                    }
+                }
+            }
+            catch
+            {
+                // Port not listening locally.
+            }
+        }
+
+        foreach (var fallbackPort in HnmoAdminPorts)
+        {
+            if (seenAdminPorts.Add(fallbackPort))
+            {
+                discoveredAdminPorts.Add(fallbackPort);
+            }
+        }
+
         var adminUrls = new List<string>();
-        foreach (var port in HnmoAdminPorts)
+        foreach (var port in discoveredAdminPorts)
         {
             var url = $"http://127.0.0.1:{port}";
             try
@@ -313,31 +367,63 @@ public sealed class LocalServerManager : IDisposable
             }
         }
 
-        var bridgeUrls = new List<string>();
-        foreach (var port in HnmoBridgePorts)
-        {
-            var baseUrl = $"http://127.0.0.1:{port}";
-            try
-            {
-                using var res = await http.GetAsync($"{baseUrl}/api/control/status", ct).ConfigureAwait(false);
-                var statusCode = (int)res.StatusCode;
-                if (statusCode == 200 || statusCode == 401 || statusCode == 403)
-                {
-                    bridgeUrls.Add(baseUrl);
-                }
-            }
-            catch
-            {
-                // Port not listening locally.
-            }
-        }
-
         return new LocalHnmoDetection(
             Found: adminUrls.Count > 0 || bridgeUrls.Count > 0,
             AdminUrl: adminUrls.FirstOrDefault(),
             BridgeUrl: bridgeUrls.FirstOrDefault(),
             AdminUrls: adminUrls,
             BridgeUrls: bridgeUrls);
+    }
+
+    private static void ExtractDynamicAdminPorts(
+        string jsonBody,
+        List<int> targetPorts,
+        HashSet<int> seenPorts)
+    {
+        if (string.IsNullOrWhiteSpace(jsonBody))
+        {
+            return;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonBody);
+            if (doc.RootElement.TryGetProperty("adminUrl", out var adminUrlEl) &&
+                adminUrlEl.ValueKind == JsonValueKind.String &&
+                Uri.TryCreate(adminUrlEl.GetString(), UriKind.Absolute, out var parsedAdmin) &&
+                parsedAdmin.IsLoopback &&
+                parsedAdmin.Port is > 0 and <= 65535 &&
+                seenPorts.Add(parsedAdmin.Port))
+            {
+                targetPorts.Add(parsedAdmin.Port);
+            }
+
+            if (doc.RootElement.TryGetProperty("realms", out var realmsEl) &&
+                realmsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var realm in realmsEl.EnumerateArray())
+                {
+                    if (realm.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+                    var enabled = !realm.TryGetProperty("enabled", out var enEl) || enEl.ValueKind != JsonValueKind.False;
+                    if (enabled &&
+                        realm.TryGetProperty("adminPort", out var portEl) &&
+                        portEl.ValueKind == JsonValueKind.Number &&
+                        portEl.TryGetInt32(out var port) &&
+                        port is > 0 and <= 65535 &&
+                        seenPorts.Add(port))
+                    {
+                        targetPorts.Add(port);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Malformed or partial JSON payload — fall back to static ports safely.
+        }
     }
 
     private static string? WalkUpForWorkspace(string startPath)

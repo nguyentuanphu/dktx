@@ -39,7 +39,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const HNMO_ADMIN_PORTS = [8095, 8096, 8097] as const;
+const HNMO_ADMIN_PORTS = [8095, 8096, 8097, 8098] as const;
 const HNMO_BRIDGE_PORT = 8080;
 
 export interface DetectedTailscaleStatus {
@@ -671,7 +671,10 @@ export function createSetupRouter(
         }),
         (async () => {
           const baseUrl = `http://127.0.0.1:${HNMO_BRIDGE_PORT}`;
-          const probe = await probeHttp(`${baseUrl}/api/control/status`);
+          const v2Probe = await probeHttp(`${baseUrl}/api/control/v2/status`);
+          const probe = v2Probe.reachable
+            ? v2Probe
+            : await probeHttp(`${baseUrl}/api/control/status`);
           if (probe.reachable) {
             hnmoEndpoints.push({
               kind: 'bridge',
@@ -698,7 +701,10 @@ export function createSetupRouter(
         onlinePeers.map(async (peer) => {
           const ip = peer.tailscaleIp!;
           const bridgeBase = `http://${ip}:${HNMO_BRIDGE_PORT}`;
-          const bridgeProbe = await probeHttp(`${bridgeBase}/api/control/status`);
+          const v2BridgeProbe = await probeHttp(`${bridgeBase}/api/control/v2/status`);
+          const bridgeProbe = v2BridgeProbe.reachable
+            ? v2BridgeProbe
+            : await probeHttp(`${bridgeBase}/api/control/status`);
           if (bridgeProbe.reachable) {
             hnmoEndpoints.push({
               kind: 'bridge',

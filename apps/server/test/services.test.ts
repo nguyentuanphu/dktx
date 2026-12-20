@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import net from 'node:net';
+import { Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -9,6 +11,7 @@ import {
   DEFAULT_ALERT_RULES,
   DEFAULT_ALWAYS_FREE_QUOTA,
   type AccountUsageReport,
+  type ControlV2StatusResponse,
   type HnmoControlStatus,
   type OracleAccountSummary,
   type SafetyLockRecord,
@@ -549,58 +552,112 @@ test('AlertEngine persists VAPID keys, evaluates instance/account/HNMO rules, an
   }
 });
 
-test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to mocked /api/control/status', async () => {
+test('HnmoBridgeClient uses Control API v2 with Authorization Bearer, enforces private URLs/redirects, and parses v2 errors & pairing', async () => {
   let fetchCalled = false;
   const seenRequests: Array<{
     url: string;
     method: string;
-    token: string | null;
+    authHeader: string | null;
+    legacyHostTokenHeader: string | null;
     body: string | null;
     redirect: RequestRedirect | undefined;
   }> = [];
 
-  const mockStatus: HnmoControlStatus = {
-    webGame: true,
-    webGameState: 'running',
-    webGameReason: null,
-    desktopReady: true,
-    database: true,
-    gameServer: true,
-    gameServerDownReason: null,
-    adminPanel: true,
-    realmStatuses: [
+  const mockV2Status: ControlV2StatusResponse = {
+    apiVersion: 'v2',
+    version: '1.0.9',
+    adminUrl: 'https://hnmo-host.tailnet.ts.net:8080/adminpanel/',
+    websiteAdminPath: 'adminpanel',
+    healthy: true,
+    uptimeSeconds: 7200,
+    disk: {
+      freeBytes: 20_000_000_000,
+      totalBytes: 50_000_000_000,
+      saveBytes: 500_000_000,
+      lowDiskWarning: false,
+    },
+    lastBackupUtc: '2026-12-20T00:00:00Z',
+    crashWatch: {
+      autoRestartOnCrash: true,
+      unacknowledgedCount: 0,
+      totalIncidents: 0,
+    },
+    updateAvailable: true,
+    hostWindow: {
+      maintenance: true,
+      weekendBoost: true,
+      scheduledRestart: {
+        active: true,
+        minutes: 10,
+        targetUtc: '2026-12-20T01:00:00Z',
+        remainingSeconds: 420,
+      },
+    },
+    realms: [
       {
-        season: 's6',
-        name: 'Season 6',
+        realm: 's6',
+        displayName: 'Season 6.3',
         enabled: true,
         running: true,
         webReady: true,
+        desktopReady: true,
         state: 'ready',
-        downReason: null,
-        onlinePlayers: 12,
+        onlineCount: 12,
+        connectServerPort: 44406,
+        adminPort: 8095,
+      },
+      {
+        realm: 's9',
+        displayName: 'Season 9',
+        enabled: true,
+        running: true,
+        webReady: true,
+        desktopReady: true,
+        state: 'ready',
+        onlineCount: 8,
+        connectServerPort: 44506,
+        adminPort: 8096,
+      },
+      {
+        realm: 'arena',
+        displayName: 'Arena',
+        enabled: true,
+        running: true,
+        webReady: true,
+        desktopReady: true,
+        state: 'ready',
+        onlineCount: 4,
+        connectServerPort: 44606,
+        adminPort: 8097,
+      },
+      {
+        realm: 'classic',
+        displayName: 'Classic 0.97d',
+        enabled: true,
+        running: true,
+        webReady: true,
+        desktopReady: true,
+        state: 'ready',
+        onlineCount: 5,
+        connectServerPort: 44706,
+        adminPort: 8098,
       },
     ],
-    backups: [],
-    backupTotalBytes: 0,
-    disk: {
-      freeMb: 20_000,
-      totalMb: 50_000,
-      usedPercent: 60,
-      lowDiskWarning: false,
-    },
-    crashWatch: null,
   };
 
   let redirectForceFail = false;
+  let nextMockError: { status: number; body: unknown } | null = null;
   const client = new HnmoBridgeClient({
     allowedTailnetSuffix: 'tailnet.ts.net',
     fetchFn: async (input, init) => {
       fetchCalled = true;
       const headers = new Headers(init?.headers);
+      const urlStr = String(input);
       seenRequests.push({
-        url: String(input),
+        url: urlStr,
         method: init?.method ?? 'GET',
-        token: headers.get('X-HNMO-Host-Token'),
+        authHeader: headers.get('Authorization'),
+        legacyHostTokenHeader: headers.get('X-HNMO-Host-Token'),
         body: typeof init?.body === 'string' ? init.body : null,
         redirect: init?.redirect,
       });
@@ -612,18 +669,75 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
         throw new TypeError('fetch failed: unexpected redirect');
       }
 
-      return new Response(JSON.stringify(mockStatus), {
+      if (nextMockError) {
+        const err = nextMockError;
+        nextMockError = null;
+        return new Response(JSON.stringify(err.body), {
+          status: err.status,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      if (urlStr.endsWith('/api/control/pairing/redeem')) {
+        return new Response(
+          JSON.stringify({
+            deviceId: 'dev-42',
+            name: 'Owner HVR',
+            role: 'Administrator',
+            token: 'paired-bearer-secret-42',
+            createdUtc: '2026-12-20T05:00:00Z',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      if (urlStr.endsWith('/api/control/v2/status')) {
+        return new Response(JSON.stringify(mockV2Status), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      if (urlStr.endsWith('/api/control/v2/backups')) {
+        return new Response(
+          JSON.stringify({
+            apiVersion: 'v2',
+            totalBytes: 1024,
+            backups: [
+              {
+                fileName: 'snap.zip',
+                sizeBytes: 1024,
+                createdUtc: '2026-12-20T01:00:00Z',
+                hasDatabaseDump: true,
+                databases: ['hnmo'],
+                realms: ['s6', 'classic'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      if (urlStr.endsWith('/api/control/v2/backups/snap.zip')) {
+        return new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        });
+      }
+
+      return new Response(JSON.stringify({ apiVersion: 'v2', ok: true }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
     },
   });
 
+  // Public IP & public DNS rejected before any network dial
   await assert.rejects(
     () =>
       client.getStatus({
         bridgeBaseUrl: 'https://203.0.113.50:8080',
-        hostToken: 'secret-token-value',
+        bearerToken: 'secret-token-value',
       }),
     (err: unknown) =>
       err instanceof HnmoBridgeError && err.code === 'INVALID_BRIDGE_URL',
@@ -634,94 +748,182 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
     () =>
       client.getStatus({
         bridgeBaseUrl: 'https://bridge.public-example.org',
-        hostToken: 'secret-token-value',
+        bearerToken: 'secret-token-value',
       }),
     (err: unknown) =>
       err instanceof HnmoBridgeError && err.code === 'INVALID_BRIDGE_URL',
   );
   assert.equal(fetchCalled, false);
 
+  // Pairing redeem extracts QR code and sends no token headers
+  const redeemed = await client.redeemPairing('https://100.64.0.10:8080/', {
+    code: 'hnmo-pair://PAIR-7711-AB',
+    name: 'Owner HVR',
+  });
+  assert.equal(redeemed.token, 'paired-bearer-secret-42');
+  assert.equal(redeemed.role, 'Administrator');
+  const pairReq = seenRequests[seenRequests.length - 1]!;
+  assert.equal(pairReq.url, 'https://100.64.0.10:8080/api/control/pairing/redeem');
+  assert.equal(pairReq.authHeader, null);
+  assert.equal(pairReq.legacyHostTokenHeader, null);
+  assert.equal(JSON.parse(pairReq.body ?? '{}').code, 'PAIR-7711-AB');
+
+  // Unified v2 pairing error envelope (050416508)
+  nextMockError = {
+    status: 400,
+    body: {
+      apiVersion: 'v2',
+      ok: false,
+      error: 'invalid_pairing_code',
+      message: 'Pairing code is invalid.',
+      messageVi: 'Mã ghép nối không hợp lệ.',
+      details: {},
+    },
+  };
+  await assert.rejects(
+    () => client.redeemPairing('https://100.64.0.10:8080', { code: 'BAD-CODE', name: 'PC' }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.statusCode === 400 &&
+      err.bridgeErrorCode === 'invalid_pairing_code' &&
+      err.messageVi === 'Mã ghép nối không hợp lệ.',
+  );
+
+  // Legacy pairing error shape + v2 error envelope both handled cleanly
+  nextMockError = { status: 401, body: { error: 'pairing_expired' } };
+  await assert.rejects(
+    () => client.redeemPairing('https://100.64.0.10:8080', { code: 'OLD-1', name: 'PC' }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.statusCode === 401 &&
+      err.bridgeErrorCode === 'pairing_expired',
+  );
+
+  // Status + hostWindow + backups normalized cleanly across all 4 realms
   const status = await client.getStatus({
     bridgeBaseUrl: 'https://100.64.0.10:8080/',
-    hostToken: 'bridge-test-token',
+    bearerToken: 'bridge-test-token',
   });
+  assert.equal(status.apiVersion, 'v2');
   assert.equal(status.gameServer, true);
-  assert.equal(status.realmStatuses[0].season, 's6');
-  assert.equal(seenRequests.length, 1);
-  assert.equal(seenRequests[0].url, 'https://100.64.0.10:8080/api/control/status');
-  assert.equal(seenRequests[0].method, 'GET');
-  assert.equal(seenRequests[0].token, 'bridge-test-token');
-  assert.equal(seenRequests[0].redirect, 'error');
+  assert.equal(status.updateAvailableBool, true);
+  assert.equal(status.websiteAdminPath, 'adminpanel');
+  assert.equal(status.maintenance, true);
+  assert.equal(status.emergencyLocked, true);
+  assert.equal(status.weekendBoost, true);
+  assert.equal(status.scheduledRestart?.active, true);
+  assert.equal(status.scheduledRestart?.minutes, 10);
+  assert.equal(status.scheduledRestart?.remainingSeconds, 420);
+  assert.equal(status.realms?.length, 4);
+  assert.equal(status.backups[0]?.fileName, 'snap.zip');
+  assert.equal(status.totalOnlinePlayers, 29);
 
+  // Foreign tailnet rejected
   await assert.rejects(
     () =>
       client.getStatus({
         bridgeBaseUrl: 'https://rogue-host.foreign-tailnet.ts.net:8443',
-        hostToken: 'secret-token-value',
+        bearerToken: 'secret-token-value',
       }),
     (err: unknown) =>
       err instanceof HnmoBridgeError && err.code === 'INVALID_BRIDGE_URL',
   );
 
-  await client.controlRealm(
-    {
-      bridgeBaseUrl: 'https://hnmo-host.tailnet.ts.net:8443',
-      hostToken: 'bridge-test-token',
-    },
-    's6',
-    'restart',
-  );
-  assert.equal(
-    seenRequests[1].url,
-    'https://hnmo-host.tailnet.ts.net:8443/api/control/realms/s6/restart',
-  );
-  assert.equal(seenRequests[1].method, 'POST');
-  assert.equal(seenRequests[1].token, 'bridge-test-token');
-
-  // Sandbox mock mode handles Tailscale mock URLs without network calls.
-  const mockClient = new HnmoBridgeClient({ mockMode: true });
-  const mockResult = await mockClient.getStatus({
-    bridgeBaseUrl: 'https://100.64.0.10:8080',
-    hostToken: 'sandbox-token',
-    mockMode: true,
-  });
-  assert.equal(mockResult.database, true);
-  assert.ok(mockResult.realmStatuses.length > 0);
-
-  // Verify remaining bridge endpoints send X-HNMO-Host-Token and clean error handling when unreachable.
+  // Validation guards reject missing confirmText / invalid minutes / bad fileName
   const tailTarget = {
-    bridgeBaseUrl: 'https://100.64.0.10:8080',
-    hostToken: 'bridge-test-token',
+    bridgeBaseUrl: 'https://hnmo-host.tailnet.ts.net:8443',
+    bearerToken: 'bridge-test-token',
   };
-  await client.getHostWindowSummary(tailTarget);
+  await assert.rejects(
+    () => client.emergencyLock(tailTarget, {}),
+    (err: unknown) => err instanceof HnmoBridgeError && err.code === 'INVALID_ARGUMENT',
+  );
+  await assert.rejects(
+    () => client.triggerRestore(tailTarget, { fileName: 'snap.zip' }),
+    (err: unknown) => err instanceof HnmoBridgeError && err.code === 'INVALID_ARGUMENT',
+  );
+  await assert.rejects(
+    () => client.startRestartCountdown(tailTarget, { minutes: 15 }),
+    (err: unknown) => err instanceof HnmoBridgeError && err.code === 'INVALID_ARGUMENT',
+  );
+  await assert.rejects(
+    () => client.downloadBackup(tailTarget, '../evil.zip'),
+    (err: unknown) => err instanceof HnmoBridgeError && err.code === 'INVALID_ARGUMENT',
+  );
+
+  // Exercise all Control API v2 routes & exact request payloads
+  await client.controlRealm(tailTarget, 'classic', 'restart');
+  await client.restartHost(tailTarget, { confirmText: 'win-hnmo-box' });
   await client.triggerBackup(tailTarget, { includeDatabase: true });
-  await client.triggerRestore(tailTarget, { fileName: 'snap.zip', restoreDatabase: true });
-  await client.setMaintenance(tailTarget, { enabled: true, message: 'Patching' });
-  await client.setWeekendBoost(tailTarget, { enabled: true, multiplier: 2 });
-  await client.startRestartCountdown(tailTarget, { delaySeconds: 120, reason: 'Deploy' });
+  await client.triggerRestore(tailTarget, {
+    fileName: 'snap.zip',
+    restoreDatabase: true,
+    confirmText: 'win-hnmo-box',
+  });
+  await client.downloadBackup(tailTarget, 'snap.zip');
+  await client.setMaintenance(tailTarget, { enabled: true });
+  await client.setWeekendBoost(tailTarget, { enabled: true });
+  await client.startRestartCountdown(tailTarget, { minutes: 10 });
   await client.cancelRestartCountdown(tailTarget);
-  await client.getLogs(tailTarget, { lines: 100, source: 'gameserver', season: 's6' });
+  await client.getLogs(tailTarget, {
+    lines: 100,
+    realm: 'classic',
+    file: 'classic-gameserver.log',
+    q: 'Online',
+  });
+  await client.getPlayers(tailTarget, 'classic');
+  await client.getOperationStatus(tailTarget, 'op-123');
+  await client.checkUpdate(tailTarget, true);
+  await client.triggerUpdate(tailTarget);
+  await client.emergencyLock(tailTarget, { confirmText: 'win-hnmo-box' });
 
-  const requestedPaths = seenRequests.map((r) => r.url);
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/summary')));
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/backup')));
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/restore')));
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/maintenance')));
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/weekend-boost')));
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/restart-countdown')));
-  assert.ok(requestedPaths.some((u) => u.endsWith('/api/control/host-window/restart-countdown/cancel')));
-  assert.ok(requestedPaths.some((u) => u.includes('/api/control/logs?lines=100')));
-  assert.ok(seenRequests.every((r) => r.token === 'bridge-test-token'));
-  assert.ok(seenRequests.every((r) => r.redirect === 'error'));
+  const v2Reqs = seenRequests.filter((r) => r.url.includes('/api/control/v2/'));
+  assert.ok(v2Reqs.length >= 16);
+  assert.ok(v2Reqs.every((r) => r.authHeader === 'Bearer bridge-test-token'));
+  assert.ok(v2Reqs.every((r) => r.legacyHostTokenHeader === null));
+  assert.ok(v2Reqs.every((r) => r.redirect === 'error'));
 
-  // Item 8: Redirect responses must fail closed because redirect='error' is passed alongside X-HNMO-Host-Token
+  const findReq = (suffix: string) => v2Reqs.find((r) => r.url.includes(suffix));
+  const findPostReq = (suffix: string) =>
+    v2Reqs.find((r) => r.method === 'POST' && r.url.includes(suffix));
+  assert.ok(findPostReq('/api/control/v2/realms/classic/restart'));
+  assert.equal(JSON.parse(findPostReq('/api/control/v2/restart')!.body ?? '{}').confirmText, 'win-hnmo-box');
+  assert.ok(findReq('/api/control/v2/update?check=1'));
+  assert.equal(JSON.parse(findPostReq('/api/control/v2/update')!.body ?? '{}').confirm, true);
+  assert.equal(JSON.parse(findPostReq('/api/control/v2/emergency-lock')!.body ?? '{}').confirmText, 'win-hnmo-box');
+  assert.equal(JSON.parse(findPostReq('/api/control/v2/restore')!.body ?? '{}').confirmText, 'win-hnmo-box');
+  assert.equal(JSON.parse(findPostReq('/api/control/v2/host-window/restart-countdown')!.body ?? '{}').minutes, 10);
+  assert.ok(findReq('/api/control/v2/logs?realm=classic&file=classic-gameserver.log&q=Online&lines=100'));
+  assert.ok(findReq('/api/control/v2/players?realm=classic'));
+  assert.ok(findReq('/api/control/v2/backups/snap.zip'));
+  assert.ok(findReq('/api/control/v2/operations/op-123'));
+
+  // Verify ControlV2ErrorResponse 403 insufficient_role metadata extraction
+  nextMockError = {
+    status: 403,
+    body: {
+      apiVersion: 'v2',
+      ok: false,
+      error: 'insufficient_role',
+      message: 'This action requires the Administrator role.',
+      messageVi: 'Thao tác này yêu cầu quyền Administrator.',
+      details: { requiredRole: 'Administrator', actualRole: 'Operator' },
+    },
+  };
+  await assert.rejects(
+    () => client.triggerUpdate(tailTarget),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.statusCode === 403 &&
+      err.bridgeErrorCode === 'insufficient_role' &&
+      err.messageVi === 'Thao tác này yêu cầu quyền Administrator.' &&
+      err.errorDetails?.requiredRole === 'Administrator',
+  );
+
+  // Redirect responses must fail closed because redirect='error' is passed alongside Authorization: Bearer
   redirectForceFail = true;
   await assert.rejects(
-    () =>
-      client.getStatus({
-        bridgeBaseUrl: 'https://hnmo-host.tailnet.ts.net:8443',
-        hostToken: 'bridge-test-token',
-      }),
+    () => client.getV2Status(tailTarget),
     (err: unknown) => err instanceof HnmoBridgeError && err.code === 'BRIDGE_UNREACHABLE',
   );
   redirectForceFail = false;
@@ -735,13 +937,275 @@ test('HnmoBridgeClient rejects non-private URLs and sends X-HNMO-Host-Token to m
     () =>
       failingClient.getStatus({
         bridgeBaseUrl: 'https://100.64.0.10:8080',
-        hostToken: 'super-secret-host-token',
+        bearerToken: 'super-secret-bearer-token',
       }),
     (err: unknown) =>
       err instanceof HnmoBridgeError &&
       err.code === 'BRIDGE_UNREACHABLE' &&
-      !err.message.includes('super-secret-host-token'),
+      !err.message.includes('super-secret-bearer-token'),
   );
+
+  // Backup download streaming enforces Content-Length cap, chunked stream cap, and body timeout
+  const cappedContentLenClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    maxBackupDownloadBytes: 64,
+    fetchFn: async () =>
+      new Response(new Uint8Array(32), {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'content-length': '4096',
+        },
+      }),
+  });
+  await assert.rejects(
+    () => cappedContentLenClient.openBackupDownloadStream(tailTarget, 'snap.zip'),
+    (err: unknown) => err instanceof HnmoBridgeError && err.statusCode === 413,
+  );
+
+  const cappedChunkedClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    maxBackupDownloadBytes: 50,
+    fetchFn: async () => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(30).fill(0x41));
+          ctrl.enqueue(new Uint8Array(30).fill(0x42));
+          ctrl.close();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+  const chunkedOpened = await cappedChunkedClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of chunkedOpened.stream) {
+        // consume stream until cap triggers
+      }
+    },
+    (err: unknown) => err instanceof HnmoBridgeError && err.statusCode === 413,
+  );
+
+  const stalledBodyClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 40,
+    fetchFn: async (_url, init) => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(8).fill(0x50));
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              ctrl.error(new Error('aborted'));
+            } catch {
+              // ignore already closed
+            }
+          });
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+  const stalledOpened = await stalledBodyClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of stalledOpened.stream) {
+        // wait for body timeout
+      }
+    },
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504,
+  );
+
+  // Follow-up 1: Stalled HTTP error response body must time out instead of hanging forever
+  const stalledErrorBodyClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupErrorBodyTimeoutMs: 40,
+    fetchFn: async (_url, init) => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              ctrl.error(new Error('aborted'));
+            } catch {
+              // ignore already closed
+            }
+          });
+        },
+      });
+      return new Response(bodyStream, {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await assert.rejects(
+    () => stalledErrorBodyClient.openBackupDownloadStream(tailTarget, 'snap.zip'),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504,
+  );
+
+  // Follow-up 2: Slow steady backup delivering chunks every 25ms succeeds past a 45ms idle timeout
+  const steadySlowClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 45,
+    fetchFn: async () => {
+      const bodyStream = new ReadableStream<Uint8Array>({
+        async start(ctrl) {
+          for (let i = 0; i < 4; i++) {
+            await delay(25);
+            ctrl.enqueue(new Uint8Array(8).fill(0x5a));
+          }
+          ctrl.close();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+  const steadyOpened = await steadySlowClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  let steadyBytes = 0;
+  for await (const chunk of steadyOpened.stream) {
+    steadyBytes += (chunk as Buffer).byteLength;
+  }
+  assert.equal(steadyBytes, 32);
+
+  // Pull-based backpressure: 4 MiB body into a slow 16 KiB sink must complete without hanging at 64 KiB
+  const fourMibBytes = 4 * 1024 * 1024;
+  const chunkSize = 64 * 1024;
+  const sourcePayload = randomBytes(fourMibBytes);
+  const expectedHash = createHash('sha256').update(sourcePayload).digest('hex');
+
+  const slowSinkClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    maxBackupDownloadBytes: fourMibBytes + 1024,
+    backupBodyTimeoutMs: 2_000,
+    backupTotalTimeoutMs: 15_000,
+    fetchFn: async () => {
+      let offset = 0;
+      const bodyStream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (offset >= sourcePayload.byteLength) {
+            ctrl.close();
+            return;
+          }
+          const end = Math.min(offset + chunkSize, sourcePayload.byteLength);
+          ctrl.enqueue(sourcePayload.subarray(offset, end));
+          offset = end;
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'content-length': String(fourMibBytes),
+        },
+      });
+    },
+  });
+
+  const backpressureOpened = await slowSinkClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  let receivedBytes = 0;
+  const sinkHash = createHash('sha256');
+  const slowSink = new Writable({
+    highWaterMark: 16 * 1024,
+    write(chunk: Buffer, _encoding, cb) {
+      receivedBytes += chunk.byteLength;
+      sinkHash.update(chunk);
+      setTimeout(cb, 1);
+    },
+  });
+  await pipeline(backpressureOpened.stream, slowSink);
+  assert.equal(receivedBytes, fourMibBytes);
+  assert.equal(sinkHash.digest('hex'), expectedHash);
+
+  // Overall download deadline terminates both continuous slow streams and stalled-sink backpressure
+  const totalDeadlineClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 120,
+    backupTotalTimeoutMs: 55,
+    fetchFn: async (_url, init) => {
+      let stopped = false;
+      init?.signal?.addEventListener('abort', () => {
+        stopped = true;
+      });
+      const bodyStream = new ReadableStream<Uint8Array>({
+        async pull(ctrl) {
+          if (stopped) return;
+          await delay(15);
+          if (stopped) return;
+          ctrl.enqueue(new Uint8Array(32 * 1024).fill(0x41));
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+
+  const deadlineOpened = await totalDeadlineClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of deadlineOpened.stream) {
+        // Consume until overall deadline hits
+      }
+    },
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504 &&
+      /overall deadline/i.test(err.message),
+  );
+
+  let upstreamAbortedOnFrozenSink = false;
+  const frozenSinkClient = new HnmoBridgeClient({
+    allowedTailnetSuffix: 'tailnet.ts.net',
+    backupBodyTimeoutMs: 2_000,
+    backupTotalTimeoutMs: 50,
+    fetchFn: async (_url, init) => {
+      init?.signal?.addEventListener('abort', () => {
+        upstreamAbortedOnFrozenSink = true;
+      });
+      const bodyStream = new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          ctrl.enqueue(new Uint8Array(64 * 1024).fill(0x42));
+        },
+      });
+      return new Response(bodyStream, {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    },
+  });
+
+  const frozenOpened = await frozenSinkClient.openBackupDownloadStream(tailTarget, 'snap.zip');
+  const frozenSink = new Writable({
+    highWaterMark: 16 * 1024,
+    write(_chunk, _encoding, _cb) {
+      // Intentionally never invoke callback so Readable push() stops returning true
+    },
+  });
+  await assert.rejects(
+    () => pipeline(frozenOpened.stream, frozenSink),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.code === 'BRIDGE_UNREACHABLE' &&
+      err.statusCode === 504,
+  );
+  assert.equal(upstreamAbortedOnFrozenSink, true);
 });
 
 test('SshTicketService enforces single-use consumption, TTL expiration, and private-mesh policy', () => {
@@ -968,10 +1432,13 @@ test('SyncWorker syncAllEnabledAccounts isolates per-account failures and polls 
       oracleAccountId: okAccount.id,
     });
     const winInstance = instances.find((i) => i.osType === 'windows')!;
-    repos.hnmoLinks.upsertLink({
+    repos.hnmoLinks.upsertPairedLink({
       instanceId: winInstance.id,
       bridgeBaseUrl: 'https://100.64.0.10:8080',
-      hostToken: 'mock-hnmo-token',
+      bearerToken: 'mock-hnmo-token',
+      pairedDeviceId: 'dev-sync-test',
+      pairedDeviceName: 'Sync Worker HVR',
+      pairedRole: 'Administrator',
       enabled: true,
     });
 
@@ -986,6 +1453,7 @@ test('SyncWorker syncAllEnabledAccounts isolates per-account failures and polls 
     assert.ok(updatedLink.lastPolledAt);
     assert.equal(updatedLink.lastError, null);
     assert.ok(updatedLink.lastStatus?.gameServer);
+    assert.equal(updatedLink.lastStatus?.apiVersion, 'v2');
 
     worker.start();
     worker.stop();

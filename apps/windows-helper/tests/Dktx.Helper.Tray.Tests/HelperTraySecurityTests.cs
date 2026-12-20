@@ -253,6 +253,74 @@ public sealed class HelperTraySecurityTests : IDisposable
         Assert.Equal("MUST-SURVIVE", File.ReadAllText(outsideFile));
     }
 
+    [Fact]
+    public async Task LocalServerManager_DetectLocalHnmo_ProbesV2StatusAndClassicAdminPort()
+    {
+        var handler = new StubHnmoProbeHandler(req =>
+        {
+            var uri = req.RequestUri!;
+            if (uri.Port == 8080 && uri.AbsolutePath == "/api/control/v2/status")
+            {
+                const string v2Json = """
+                    {
+                      "apiVersion": "v2",
+                      "version": "1.0.9",
+                      "adminUrl": "http://127.0.0.1:8095",
+                      "websiteAdminPath": "adminpanel",
+                      "healthy": true,
+                      "uptimeSeconds": 100,
+                      "disk": { "freeBytes": 1000, "totalBytes": 2000, "saveBytes": 100, "lowDiskWarning": false },
+                      "lastBackupUtc": null,
+                      "crashWatch": { "autoRestartOnCrash": true, "unacknowledgedCount": 0, "totalIncidents": 0 },
+                      "updateAvailable": false,
+                      "hostWindow": {
+                        "maintenance": false,
+                        "weekendBoost": false,
+                        "scheduledRestart": { "active": false, "minutes": null, "targetUtc": null, "remainingSeconds": null }
+                      },
+                      "realms": [
+                        { "realm": "s6", "displayName": "Season 6.3", "enabled": true, "running": true, "webReady": true, "desktopReady": true, "state": "ready", "onlineCount": 1, "connectServerPort": 44406, "adminPort": 8095 },
+                        { "realm": "s9", "displayName": "Season 9", "enabled": true, "running": true, "webReady": true, "desktopReady": true, "state": "ready", "onlineCount": 1, "connectServerPort": 44506, "adminPort": 8096 },
+                        { "realm": "arena", "displayName": "Arena", "enabled": true, "running": true, "webReady": true, "desktopReady": true, "state": "ready", "onlineCount": 1, "connectServerPort": 44606, "adminPort": 8097 },
+                        { "realm": "classic", "displayName": "Classic 0.97d", "enabled": true, "running": true, "webReady": true, "desktopReady": true, "state": "ready", "onlineCount": 1, "connectServerPort": 44706, "adminPort": 8098 }
+                      ]
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(v2Json, System.Text.Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (uri.Port == 8098)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var result = await LocalServerManager.DetectLocalHnmoAsync(handler);
+
+        Assert.True(result.Found);
+        Assert.Contains("http://127.0.0.1:8080", result.BridgeUrls);
+        Assert.Contains("http://127.0.0.1:8098", result.AdminUrls);
+        Assert.Contains(handler.RequestedPaths, p => p == "8080:/api/control/v2/status");
+        Assert.Contains(handler.RequestedPaths, p => p == "8098:/");
+    }
+
+    private sealed class StubHnmoProbeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        : HttpMessageHandler
+    {
+        public List<string> RequestedPaths { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestedPaths.Add($"{request.RequestUri!.Port}:{request.RequestUri!.AbsolutePath}");
+            return Task.FromResult(responder(request));
+        }
+    }
+
     private static void RestoreOwnerWriteAccess(string rootPath)
     {
         if (!Directory.Exists(rootPath)) return;
