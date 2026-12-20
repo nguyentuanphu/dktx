@@ -41,8 +41,10 @@ export interface HnmoBridgeClientOptions {
   allowedTailnetSuffix?: string | null;
   /** Maximum byte size permitted when streaming a backup archive from HNMO Bridge (default: 512 MiB). */
   maxBackupDownloadBytes?: number;
-  /** Maximum total/idle duration in ms permitted for streaming a backup archive body (default: 120s). */
+  /** Maximum idle duration in ms between chunks when streaming a backup archive body (default: 120s). */
   backupBodyTimeoutMs?: number;
+  /** Maximum total duration in ms permitted for reading a backup HTTP error body (default: 5s). */
+  backupErrorBodyTimeoutMs?: number;
 }
 
 export interface HnmoBackupDownloadStream {
@@ -101,6 +103,7 @@ const SAFE_OPERATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_TIMEOUT_MS = 8_000;
 export const DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_BACKUP_BODY_TIMEOUT_MS = 120_000;
+export const DEFAULT_BACKUP_ERROR_BODY_TIMEOUT_MS = 5_000;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 interface MockBridgeState {
@@ -415,6 +418,7 @@ export class HnmoBridgeClient {
   private readonly allowedTailnetSuffix: string | null;
   private readonly maxBackupDownloadBytes: number;
   private readonly backupBodyTimeoutMs: number;
+  private readonly backupErrorBodyTimeoutMs: number;
   private readonly mockStates = new Map<string, MockBridgeState>();
 
   constructor(options: HnmoBridgeClientOptions = {}) {
@@ -424,6 +428,9 @@ export class HnmoBridgeClient {
     this.allowedTailnetSuffix = options.allowedTailnetSuffix ?? null;
     this.maxBackupDownloadBytes = options.maxBackupDownloadBytes ?? DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES;
     this.backupBodyTimeoutMs = options.backupBodyTimeoutMs ?? DEFAULT_BACKUP_BODY_TIMEOUT_MS;
+    this.backupErrorBodyTimeoutMs =
+      options.backupErrorBodyTimeoutMs ??
+      Math.min(this.timeoutMs, DEFAULT_BACKUP_ERROR_BODY_TIMEOUT_MS);
   }
 
   private validateAndNormalizeBaseUrl(rawUrl: string, endpoint: string): string {
@@ -1158,6 +1165,42 @@ export class HnmoBridgeClient {
     };
 
     if (!response.ok) {
+      let errTimedOut = false;
+      const errTimeoutMs = this.backupErrorBodyTimeoutMs;
+      const errTimer = setTimeout(() => {
+        errTimedOut = true;
+        controller.abort();
+      }, errTimeoutMs);
+      errTimer.unref?.();
+
+      const raceErrBodyTimeout = <R>(promise: Promise<R>): Promise<R> =>
+        new Promise<R>((resolve, reject) => {
+          if (errTimedOut) {
+            reject(new Error(`Backup error body read timed out after ${errTimeoutMs}ms.`));
+            return;
+          }
+          const onAbort = () => {
+            reject(
+              new Error(
+                errTimedOut
+                  ? `Backup error body read timed out after ${errTimeoutMs}ms.`
+                  : 'Backup error body read aborted.',
+              ),
+            );
+          };
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+          promise.then(
+            (val) => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              controller.signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
+
       try {
         let rawText = '';
         if (response.body) {
@@ -1166,7 +1209,7 @@ export class HnmoBridgeClient {
           let total = 0;
           try {
             while (total < MAX_ERROR_BODY_BYTES) {
-              const { value, done } = await reader.read();
+              const { value, done } = await raceErrBodyTimeout(reader.read());
               if (done || !value) break;
               const slice =
                 total + value.byteLength > MAX_ERROR_BODY_BYTES
@@ -1179,12 +1222,33 @@ export class HnmoBridgeClient {
                 break;
               }
             }
+          } catch (readErr) {
+            await reader.cancel().catch(() => {});
+            if (errTimedOut) {
+              throw new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                `HNMO Bridge error response body timed out after ${errTimeoutMs}ms on ${path} (HTTP ${response.status}).`,
+                path,
+                504,
+              );
+            }
+            throw readErr;
           } finally {
             reader.releaseLock();
           }
           rawText = Buffer.concat(chunks).toString('utf8');
         } else {
-          rawText = (await response.text().catch(() => '')).slice(0, MAX_ERROR_BODY_BYTES);
+          rawText = (await raceErrBodyTimeout(response.text()).catch((e) => {
+            if (errTimedOut) {
+              throw new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                `HNMO Bridge error response body timed out after ${errTimeoutMs}ms on ${path} (HTTP ${response.status}).`,
+                path,
+                504,
+              );
+            }
+            throw e;
+          })).slice(0, MAX_ERROR_BODY_BYTES);
         }
         let parsed: unknown = null;
         if (rawText.trim()) {
@@ -1196,6 +1260,7 @@ export class HnmoBridgeClient {
         }
         throw this.buildHttpError(path, response.status, parsed, rawText);
       } finally {
+        clearTimeout(errTimer);
         cleanupSignals();
       }
     }
@@ -1238,16 +1303,27 @@ export class HnmoBridgeClient {
     const reader = response.body.getReader();
     let settled = false;
     let totalBytes = 0;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const bodyTimer = setTimeout(() => {
-      bodyTimedOut = true;
-      controller.abort();
-      void reader.cancel(new Error(`Backup body timed out after ${bodyTimeoutMs}ms`)).catch(() => {});
-    }, bodyTimeoutMs);
-    bodyTimer.unref?.();
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const armIdleTimer = () => {
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        bodyTimedOut = true;
+        controller.abort();
+        void reader.cancel(new Error(`Backup body idle-timed out after ${bodyTimeoutMs}ms`)).catch(() => {});
+      }, bodyTimeoutMs);
+      idleTimer.unref?.();
+    };
 
     const finishTimers = () => {
-      clearTimeout(bodyTimer);
+      clearIdleTimer();
       cleanupSignals();
     };
 
@@ -1267,14 +1343,14 @@ export class HnmoBridgeClient {
     const raceWithBodyTimeout = async <R>(promise: Promise<R>): Promise<R> => {
       return await new Promise<R>((resolve, reject) => {
         if (bodyTimedOut) {
-          reject(new Error(`Backup download body timed out after ${bodyTimeoutMs}ms.`));
+          reject(new Error(`Backup download body idle-timed out after ${bodyTimeoutMs}ms.`));
           return;
         }
         const onAbort = () => {
           reject(
             new Error(
               bodyTimedOut
-                ? `Backup download body timed out after ${bodyTimeoutMs}ms.`
+                ? `Backup download body idle-timed out after ${bodyTimeoutMs}ms.`
                 : 'Backup download aborted.',
             ),
           );
@@ -1296,7 +1372,9 @@ export class HnmoBridgeClient {
     void (async () => {
       try {
         while (!settled) {
+          armIdleTimer();
           const { value, done } = await raceWithBodyTimeout(reader.read());
+          clearIdleTimer();
           if (done) {
             settled = true;
             finishTimers();
