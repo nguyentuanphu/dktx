@@ -86,6 +86,16 @@ type PendingWizardDialog =
       description: string;
       confirmLabel: string;
       requiredTargetName: string;
+    }
+  | {
+      kind: 'open_admin_tunnel';
+      instanceId: string;
+      displayName: string;
+      endpointHost: string;
+      remoteAdminPort: number;
+      title: string;
+      description: string;
+      confirmLabel: string;
     };
 
 function statusBadge(done: boolean, doneLabel = 'Ready', pendingLabel = 'To do') {
@@ -365,49 +375,29 @@ export function SetupGuidePage({
     });
   };
 
-  const handleOpenAdminTunnel = async (ep: DiscoveredHnmoEndpoint) => {
+  const handleOpenAdminTunnel = (ep: DiscoveredHnmoEndpoint) => {
     const matchingInst = instances.find(
       (i) => i.tailscaleIp === ep.host || i.tailscaleHostname === ep.host || i.privateIp === ep.host,
     );
-    const defaultUser = matchingInst?.sshUsername || 'ubuntu';
-    const username =
-      matchingInst?.sshUsername ||
-      window.prompt(
-        `SSH username for "${ep.peerName}" (${ep.host}) to forward localhost:${ep.port}:`,
-        defaultUser,
-      )?.trim() ||
-      '';
-    if (!username) return;
-
-    const key = `${ep.host}:${ep.port}`;
-    setTunnelBusyKey(key);
-    try {
-      const res = await helperBridge.openAdminTunnel({
-        instanceId: matchingInst?.id,
-        displayName: matchingInst?.displayName ?? ep.peerName,
-        host: ep.host,
-        sshPort: matchingInst?.sshPort ?? 22,
-        username,
-        keyId: helperStatus?.keys?.[0]?.id,
-        remoteAdminPort: ep.port,
-      });
-      setTunnelUrls((prev) => ({ ...prev, [key]: res.localUrl }));
-      window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+    if (!matchingInst) {
       setBanner({
-        kind: 'success',
-        text: `HNMO Admin Panel tunnel ready at ${res.localUrl} (forwarding to ${ep.peerName} 127.0.0.1:${ep.port}).`,
+        kind: 'info',
+        text: `Link or match "${ep.peerName}" (${ep.host}) to a VPS instance in Step 2 above before opening an authorized HVR SSH tunnel.`,
       });
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        text:
-          err instanceof Error
-            ? `${err.message} Make sure HVR.exe is running and paired with this browser origin (${currentBrowserOrigin}).`
-            : 'Failed to open SSH tunnel via Windows Helper.',
-      });
-    } finally {
-      setTunnelBusyKey(null);
+      return;
     }
+
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'open_admin_tunnel',
+      instanceId: matchingInst.id,
+      displayName: matchingInst.displayName,
+      endpointHost: ep.host,
+      remoteAdminPort: ep.port,
+      title: `Open HNMO Admin Panel Tunnel (${matchingInst.displayName})`,
+      description: `Verify 2FA to issue a single-use server-signed tunnel ticket for ${matchingInst.displayName} (remote 127.0.0.1:${ep.port}).`,
+      confirmLabel: 'Authorize & Open Tunnel',
+    });
   };
 
   const handleUseBridgeInHnmoTab = (bridgeUrl: string) => {
@@ -513,6 +503,28 @@ export function SetupGuidePage({
             ? 'Removed stored Tailscale read-only API token.'
             : 'Saved Mode T Tailscale ACL identity & audit configuration.',
         });
+      } else if (pendingDialog.kind === 'open_admin_tunnel') {
+        const key = `${pendingDialog.endpointHost}:${pendingDialog.remoteAdminPort}`;
+        setTunnelBusyKey(key);
+        try {
+          const ticketRes = await api.createHelperAdminTunnelTicket(
+            pendingDialog.instanceId,
+            { remoteAdminPort: pendingDialog.remoteAdminPort },
+            proof,
+          );
+          const res = await helperBridge.openAdminTunnel({
+            ticket: ticketRes.ticket,
+            keyId: helperStatus?.keys?.[0]?.id,
+          });
+          setTunnelUrls((prev) => ({ ...prev, [key]: res.localUrl }));
+          window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+          setBanner({
+            kind: 'success',
+            text: `HNMO Admin Panel tunnel ready at ${res.localUrl} (forwarding to ${pendingDialog.displayName} 127.0.0.1:${pendingDialog.remoteAdminPort}).`,
+          });
+        } finally {
+          setTunnelBusyKey(null);
+        }
       }
       setPendingDialog(null);
     } catch (err) {

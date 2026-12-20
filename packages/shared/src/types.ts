@@ -863,6 +863,7 @@ export interface HelperSshTicketClaims {
   v: 1;
   jti: string;
   keyId: string;
+  purpose?: 'ssh' | 'admin_tunnel';
   sub: string;
   loginName: string;
   role: Role;
@@ -871,6 +872,7 @@ export interface HelperSshTicketClaims {
   host: string;
   port: number;
   username: string;
+  remoteAdminPort?: number;
   iat: number;
   exp: number;
 }
@@ -885,6 +887,7 @@ export interface HelperSshTicketResponse {
     host: string;
     port: number;
     username: string;
+    remoteAdminPort?: number;
   };
 }
 

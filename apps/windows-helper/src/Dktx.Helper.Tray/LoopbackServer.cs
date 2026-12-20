@@ -765,16 +765,45 @@ public sealed class LoopbackServer : IAsyncDisposable
             return;
         }
 
-        var sshPort = payload.SshPort is > 0 ? payload.SshPort.Value : 22;
-        var remoteAdminPort = payload.RemoteAdminPort is > 0 and <= 65535 ? payload.RemoteAdminPort.Value : 8095;
-        var endpoint = TailscaleGuard.ValidateEndpoint(payload.Host, sshPort, _allowLoopbackMeshForTests);
+        if (!string.IsNullOrWhiteSpace(payload.Host) ||
+            payload.SshPort.HasValue ||
+            !string.IsNullOrWhiteSpace(payload.Username) ||
+            !string.IsNullOrWhiteSpace(payload.InstanceId) ||
+            !string.IsNullOrWhiteSpace(payload.DisplayName) ||
+            payload.RemoteAdminPort.HasValue)
+        {
+            await WriteJsonAsync(
+                stream,
+                403,
+                new { error = "Admin tunnel target fields (host/sshPort/username/instanceId/remoteAdminPort) must not be supplied by the browser; use a server-signed admin-tunnel ticket." },
+                allowedOrigin,
+                ct).ConfigureAwait(false);
+            return;
+        }
+
+        var ticketValidation = await _ticketValidator.ValidateAndConsumeAsync(
+            payload.Ticket,
+            (keyId, token) => ResolveTicketPublicKeyAsync(keyId, allowedOrigin, token),
+            _allowLoopbackMeshForTests,
+            ct,
+            expectedPurpose: "admin_tunnel").ConfigureAwait(false);
+
+        if (!ticketValidation.Valid || ticketValidation.Claims is null)
+        {
+            await WriteJsonAsync(stream, 403, new { error = ticketValidation.Error ?? "Invalid server admin tunnel ticket." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var claims = ticketValidation.Claims;
+        var remoteAdminPort = claims.RemoteAdminPort ?? 8095;
+        var endpoint = TailscaleGuard.ValidateEndpoint(claims.Host, claims.Port, _allowLoopbackMeshForTests);
         if (!endpoint.Valid || endpoint.NormalizedHost is null)
         {
             await WriteJsonAsync(stream, 400, new { error = endpoint.Reason ?? "Invalid SSH tunnel host." }, allowedOrigin, ct).ConfigureAwait(false);
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(payload.Username))
+        if (string.IsNullOrWhiteSpace(claims.Username))
         {
             await WriteJsonAsync(stream, 400, new { error = "SSH username is required." }, allowedOrigin, ct).ConfigureAwait(false);
             return;
@@ -800,13 +829,14 @@ public sealed class LoopbackServer : IAsyncDisposable
 
         var connectReq = new HelperAdminTunnelRequest
         {
-            InstanceId = payload.InstanceId ?? string.Empty,
-            DisplayName = string.IsNullOrWhiteSpace(payload.DisplayName) ? endpoint.NormalizedHost : payload.DisplayName,
+            InstanceId = claims.InstanceId,
+            DisplayName = string.IsNullOrWhiteSpace(claims.DisplayName) ? endpoint.NormalizedHost : claims.DisplayName,
             Host = endpoint.NormalizedHost,
             SshPort = endpoint.Port,
-            Username = payload.Username.Trim(),
-            KeyId = payload.KeyId,
+            Username = claims.Username,
+            KeyId = string.IsNullOrWhiteSpace(payload.KeyId) ? null : payload.KeyId.Trim(),
             RemoteAdminPort = remoteAdminPort,
+            Ticket = payload.Ticket,
         };
 
         var consent = await _requestConsentAsync(
@@ -1441,11 +1471,12 @@ public sealed class LoopbackServer : IAsyncDisposable
         [property: JsonPropertyName("id")] string Id);
 
     private sealed record AdminTunnelPayload(
+        [property: JsonPropertyName("ticket")] string? Ticket,
         [property: JsonPropertyName("instanceId")] string? InstanceId,
         [property: JsonPropertyName("displayName")] string? DisplayName,
-        [property: JsonPropertyName("host")] string Host,
+        [property: JsonPropertyName("host")] string? Host,
         [property: JsonPropertyName("sshPort")] int? SshPort,
-        [property: JsonPropertyName("username")] string Username,
+        [property: JsonPropertyName("username")] string? Username,
         [property: JsonPropertyName("keyId")] string? KeyId,
         [property: JsonPropertyName("remoteAdminPort")] int? RemoteAdminPort,
         [property: JsonPropertyName("password")] string? Password);

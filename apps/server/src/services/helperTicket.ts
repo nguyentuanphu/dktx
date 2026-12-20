@@ -24,7 +24,10 @@ export const DEFAULT_HELPER_SSH_TICKET_TTL_MS = 60_000;
 const KV_HELPER_TICKET_PRIVATE_PEM = 'helper_ssh_ticket_ed25519_private_pem';
 const KV_HELPER_TICKET_PUBLIC_PEM = 'helper_ssh_ticket_ed25519_public_pem';
 
+export type HelperTicketPurpose = 'ssh' | 'admin_tunnel';
+
 export interface IssueHelperSshTicketInput {
+  purpose?: HelperTicketPurpose;
   userId: string;
   loginName: string;
   role: Role;
@@ -33,6 +36,7 @@ export interface IssueHelperSshTicketInput {
   host: string;
   port: number;
   username: string;
+  remoteAdminPort?: number;
 }
 
 export interface HelperSshTicketServiceOptions {
@@ -128,6 +132,7 @@ export class HelperSshTicketService {
   }
 
   issue(input: IssueHelperSshTicketInput): HelperSshTicketResponse & { jti: string } {
+    const purpose: HelperTicketPurpose = input.purpose ?? 'ssh';
     const cleanHost = input.host.trim();
     if (!isPrivateMeshHost(cleanHost, this.allowLoopback)) {
       throw new Error(
@@ -142,6 +147,15 @@ export class HelperSshTicketService {
       throw new Error('SSH username is required.');
     }
 
+    let cleanRemoteAdminPort: number | undefined;
+    if (purpose === 'admin_tunnel') {
+      const candidatePort = input.remoteAdminPort ?? 8095;
+      if (!Number.isInteger(candidatePort) || candidatePort < 1 || candidatePort > 65535) {
+        throw new Error(`Invalid remote admin port: ${candidatePort}`);
+      }
+      cleanRemoteAdminPort = candidatePort;
+    }
+
     const issuedMs = this.nowMs();
     const expMs = issuedMs + this.ttlMs;
     const iat = Math.floor(issuedMs / 1000);
@@ -153,6 +167,7 @@ export class HelperSshTicketService {
       v: 1,
       jti,
       keyId: this.keyId,
+      purpose,
       sub: input.userId,
       loginName: input.loginName,
       role: input.role,
@@ -161,6 +176,7 @@ export class HelperSshTicketService {
       host: cleanHost,
       port: input.port,
       username: cleanUser,
+      ...(cleanRemoteAdminPort !== undefined ? { remoteAdminPort: cleanRemoteAdminPort } : {}),
       iat,
       exp,
     };
@@ -181,11 +197,12 @@ export class HelperSshTicketService {
         host: cleanHost,
         port: input.port,
         username: cleanUser,
+        ...(cleanRemoteAdminPort !== undefined ? { remoteAdminPort: cleanRemoteAdminPort } : {}),
       },
     };
   }
 
-  verify(ticket: string): HelperSshTicketClaims | null {
+  verify(ticket: string, expectedPurpose?: HelperTicketPurpose): HelperSshTicketClaims | null {
     const dot = ticket.indexOf('.');
     if (dot <= 0 || dot >= ticket.length - 1 || ticket.indexOf('.', dot + 1) !== -1) {
       return null;
@@ -212,6 +229,18 @@ export class HelperSshTicketService {
         Buffer.from(payloadB64, 'base64url').toString('utf8'),
       ) as HelperSshTicketClaims;
       if (parsed.v !== 1 || parsed.keyId !== this.keyId) {
+        return null;
+      }
+      const actualPurpose: HelperTicketPurpose = parsed.purpose ?? 'ssh';
+      if (expectedPurpose && actualPurpose !== expectedPurpose) {
+        return null;
+      }
+      if (
+        actualPurpose === 'admin_tunnel' &&
+        (!Number.isInteger(parsed.remoteAdminPort) ||
+          (parsed.remoteAdminPort ?? 0) < 1 ||
+          (parsed.remoteAdminPort ?? 0) > 65535)
+      ) {
         return null;
       }
       const nowSec = Math.floor(this.nowMs() / 1000);

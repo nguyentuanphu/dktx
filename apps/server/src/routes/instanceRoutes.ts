@@ -905,6 +905,7 @@ export function createInstanceRouter(services: AppServices): Router {
       }
 
       const issued = services.helperSshTickets.issue({
+        purpose: 'ssh',
         userId: auth.user.id,
         loginName: auth.user.loginName,
         role: auth.user.role,
@@ -928,6 +929,102 @@ export function createInstanceRouter(services: AppServices): Router {
           host,
           port: instance.sshPort,
           username: instance.sshUsername,
+          keyId: issued.keyId,
+          jti: issued.jti,
+        },
+      });
+
+      res.json({
+        ticket: issued.ticket,
+        keyId: issued.keyId,
+        expiresAt: issued.expiresAt,
+        connectInfo: issued.connectInfo,
+      });
+    }),
+  );
+
+  router.post(
+    '/:id/helper-admin-tunnel-ticket',
+    requireAuth(services),
+    requireRole(services, 'instance:ssh'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const id = getParam(req, 'id');
+      const instance = services.repos.instances.getInstanceById(id);
+      if (!instance) {
+        res.status(404).json({ error: 'Instance not found.' });
+        return;
+      }
+
+      if (!services.helperSshTickets) {
+        res.status(503).json({ error: 'Helper ticket signer is not configured.' });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'instance:ssh',
+        targetType: 'instance',
+        targetId: instance.id,
+        targetName: instance.displayName,
+      });
+      if (!stepUpOk) return;
+
+      const host = selectPrivateMeshHost(instance);
+      if (!host) {
+        res.status(422).json({
+          error:
+            'Refusing Helper admin tunnel ticket: instance has no private-mesh Tailscale or WireGuard host configured.',
+        });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { remoteAdminPort?: unknown };
+      const linkedStatus = services.repos.hnmoLinks.getLinkByInstanceId(instance.id)?.lastStatus;
+      const allowedPorts = new Set<number>([8095, 8096, 8097, 8098]);
+      for (const r of linkedStatus?.realms ?? []) {
+        if (typeof r.adminPort === 'number' && Number.isInteger(r.adminPort) && r.adminPort >= 1024 && r.adminPort <= 65535) {
+          allowedPorts.add(r.adminPort);
+        }
+      }
+
+      const requestedPort =
+        body.remoteAdminPort === undefined || body.remoteAdminPort === null
+          ? 8095
+          : Number(body.remoteAdminPort);
+      if (!Number.isInteger(requestedPort) || !allowedPorts.has(requestedPort)) {
+        res.status(400).json({
+          error: `Requested remoteAdminPort is not an allowed HNMO AdminPanel loopback port for this instance.`,
+        });
+        return;
+      }
+
+      const issued = services.helperSshTickets.issue({
+        purpose: 'admin_tunnel',
+        userId: auth.user.id,
+        loginName: auth.user.loginName,
+        role: auth.user.role,
+        instanceId: instance.id,
+        displayName: instance.displayName,
+        host,
+        port: instance.sshPort,
+        username: instance.sshUsername,
+        remoteAdminPort: requestedPort,
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'instance:helper_admin_tunnel_ticket',
+        targetType: 'instance',
+        targetId: instance.id,
+        outcome: 'success',
+        details: {
+          host,
+          port: instance.sshPort,
+          username: instance.sshUsername,
+          remoteAdminPort: requestedPort,
           keyId: issued.keyId,
           jti: issued.jti,
         },

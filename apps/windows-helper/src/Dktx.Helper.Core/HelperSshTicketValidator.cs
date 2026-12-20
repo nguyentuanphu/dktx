@@ -20,6 +20,9 @@ public sealed record HelperSshTicketClaims
     [JsonPropertyName("keyId")]
     public string KeyId { get; init; } = string.Empty;
 
+    [JsonPropertyName("purpose")]
+    public string? Purpose { get; init; }
+
     [JsonPropertyName("sub")]
     public string SubjectUserId { get; init; } = string.Empty;
 
@@ -43,6 +46,9 @@ public sealed record HelperSshTicketClaims
 
     [JsonPropertyName("username")]
     public string Username { get; init; } = string.Empty;
+
+    [JsonPropertyName("remoteAdminPort")]
+    public int? RemoteAdminPort { get; init; }
 
     [JsonPropertyName("iat")]
     public long IssuedAtUnixSeconds { get; init; }
@@ -83,7 +89,8 @@ public sealed class HelperSshTicketValidator
         string? rawTicket,
         Func<string, CancellationToken, Task<byte[]?>> resolveTrustedPublicKeyAsync,
         bool allowLoopback = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string expectedPurpose = "ssh")
     {
         ArgumentNullException.ThrowIfNull(resolveTrustedPublicKeyAsync);
 
@@ -135,6 +142,18 @@ public sealed class HelperSshTicketValidator
             !string.Equals(claims.Role, "Administrator", StringComparison.Ordinal))
         {
             return Fail("Helper SSH ticket role is not permitted for SSH access.");
+        }
+
+        var actualPurpose = string.IsNullOrWhiteSpace(claims.Purpose) ? "ssh" : claims.Purpose.Trim();
+        if (!string.Equals(actualPurpose, expectedPurpose, StringComparison.Ordinal))
+        {
+            return Fail($"Helper ticket purpose '{actualPurpose}' is not permitted for '{expectedPurpose}'.");
+        }
+
+        if (string.Equals(actualPurpose, "admin_tunnel", StringComparison.Ordinal) &&
+            (claims.RemoteAdminPort is null || claims.RemoteAdminPort < 1 || claims.RemoteAdminPort > 65535))
+        {
+            return Fail("Admin tunnel ticket is missing a valid server-chosen remoteAdminPort.");
         }
 
         var nowUnix = _nowUtc().ToUnixTimeSeconds();

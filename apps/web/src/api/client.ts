@@ -176,13 +176,8 @@ export interface LocalHnmoDetection {
 }
 
 export interface HelperAdminTunnelRequest {
-  instanceId?: string;
-  displayName?: string;
-  host: string;
-  sshPort?: number;
-  username: string;
+  ticket: string;
   keyId?: string;
-  remoteAdminPort?: number;
   password?: string;
 }
 
@@ -1024,6 +1019,21 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async createHelperAdminTunnelTicket(
+      id: string,
+      input: { remoteAdminPort?: number },
+      stepUp: StepUpProof,
+    ): Promise<HelperSshTicketResponse> {
+      const { data } = await request<HelperSshTicketResponse>(
+        `/api/instances/${encodeURIComponent(id)}/helper-admin-tunnel-ticket`,
+        {
+          method: 'POST',
+          body: { ...input, stepUp },
+        },
+      );
+      return data;
+    },
+
     async rdpLaunchIntent(
       id: string,
       input: { fullScreen?: boolean },
@@ -1541,7 +1551,6 @@ export function createHelperBridge(
     },
 
     async openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse> {
-      assertPrivateTarget(req.host);
       return helperFetch<HelperAdminTunnelResponse>(
         '/api/admin-tunnel',
         {

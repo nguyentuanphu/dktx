@@ -98,7 +98,6 @@ function buildAccountView(
         ? parsed.suggestedHomeRegion
         : null;
     if (missing.length === 0 && !suggestedHome) {
-      services.repos.kvConfig?.delete(`region_suggestion:${account.id}`);
       return sanitized;
     }
     return {
@@ -292,8 +291,10 @@ export function createAccountRouter(services: AppServices): Router {
         discovered.catalog.map((c) => ({ key: c.code, name: c.id })),
       );
 
-      const body = (req.body ?? {}) as { apply?: unknown };
+      const body = (req.body ?? {}) as { apply?: unknown; replace?: unknown };
       let updatedAccount = sanitizeAccountSummary(existing);
+      let addedRegions: string[] = [];
+      let removedRegions: string[] = [];
       if (body.apply === true) {
         if (!canPerform(auth.user.role, 'oci:account_write')) {
           res.status(403).json({ error: 'Administrator role required to update monitored regions.' });
@@ -307,9 +308,17 @@ export function createAccountRouter(services: AppServices): Router {
         });
         if (!ok) return;
 
+        const replaceMode = body.replace === true;
+        const discoveredRegions = sanitizeRegions(discovered.monitoredRegions, discovered.homeRegion);
+        const nextRegions = replaceMode
+          ? discoveredRegions
+          : sanitizeRegions([...existing.regions, ...discoveredRegions], discovered.homeRegion);
+        addedRegions = nextRegions.filter((r) => !existing.regions.includes(r));
+        removedRegions = existing.regions.filter((r) => !nextRegions.includes(r));
+
         const saved = services.repos.oracleAccounts.updateAccount(existing.id, {
           homeRegion: discovered.homeRegion,
-          regions: sanitizeRegions(discovered.monitoredRegions, discovered.homeRegion),
+          regions: nextRegions,
         });
         services.repos.kvConfig.delete(`region_suggestion:${existing.id}`);
         if (saved) {
@@ -328,6 +337,9 @@ export function createAccountRouter(services: AppServices): Router {
               homeRegion: saved.homeRegion,
               previousRegions: existing.regions,
               regions: saved.regions,
+              addedRegions,
+              removedRegions,
+              replaceMode,
             },
           });
         }
@@ -338,6 +350,8 @@ export function createAccountRouter(services: AppServices): Router {
       res.json({
         ...discovered,
         ...grouped,
+        addedRegions,
+        removedRegions,
         account: updatedAccount,
       });
     }),

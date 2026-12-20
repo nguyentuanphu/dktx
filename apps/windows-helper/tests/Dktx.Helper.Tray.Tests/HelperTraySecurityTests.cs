@@ -583,6 +583,137 @@ public sealed class HelperTraySecurityTests : IDisposable
         Assert.Contains("already been used", replayErr, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task LoopbackServer_AdminTunnel_RequiresSignedAdminTunnelTicketAndRejectsBrowserTargets()
+    {
+        var dataDir = Path.Combine(_tempRoot, "hvr-admin-tunnel-test");
+        Directory.CreateDirectory(dataDir);
+        var protector = new TestMockProtector();
+        var vault = new LocalKeyVault(Path.Combine(dataDir, "keys.vault.json"), protector);
+        using var rsa = RSA.Create(2048);
+        var imported = vault.ImportKey("tunnel-test-key", rsa.ExportRSAPrivateKeyPem());
+
+        var gen = new Ed25519KeyPairGenerator();
+        gen.Init(new Ed25519KeyGenerationParameters(new SecureRandom()));
+        var kp = gen.GenerateKeyPair();
+        var priv = (Ed25519PrivateKeyParameters)kp.Private;
+        var rawPub = ((Ed25519PublicKeyParameters)kp.Public).GetEncoded();
+        var spkiDer = new byte[Ed25519Verifier.SpkiHeader.Length + 32];
+        Buffer.BlockCopy(Ed25519Verifier.SpkiHeader, 0, spkiDer, 0, Ed25519Verifier.SpkiHeader.Length);
+        Buffer.BlockCopy(rawPub, 0, spkiDer, Ed25519Verifier.SpkiHeader.Length, 32);
+        var keyId = Convert.ToHexStringLower(SHA256.HashData(spkiDer).AsSpan(0, 8));
+
+        const string pairingToken = "pair-admin-tunnel-test-123456";
+        HelperConsentRequest? observedConsent = null;
+
+        await using var server = new LoopbackServer(
+            port: 0,
+            vault: vault,
+            getPairingToken: () => pairingToken,
+            getOriginPolicy: () => new OriginPolicyOptions
+            {
+                AllowedOrigins = ["http://localhost:3410"],
+                AllowLoopbackOrigins = false,
+                AllowTailscaleHttpsOrigins = false,
+                AllowMissingOrigin = false,
+            },
+            requestConsentAsync: (req, _) =>
+            {
+                observedConsent = req;
+                return Task.FromResult(false);
+            },
+            launchRdpAsync: (_, _, _) => Task.CompletedTask,
+            hostKeyVerifier: _ => false,
+            trustedTicketPublicKeys: new Dictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                [keyId] = rawPub,
+            });
+
+        server.Start();
+        using var http = new HttpClient();
+        var tunnelUrl = $"http://127.0.0.1:{server.ListeningPort}/api/admin-tunnel";
+
+        async Task<(HttpStatusCode Status, string Body)> PostTunnelAsync(object payload)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, tunnelUrl);
+            req.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            req.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", pairingToken);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var res = await http.SendAsync(req);
+            return (res.StatusCode, await res.Content.ReadAsStringAsync());
+        }
+
+        // 1. Browser supplying host/sshPort/username/remoteAdminPort directly is forbidden
+        var (badStatus, badBody) = await PostTunnelAsync(new
+        {
+            instanceId = "inst-browser",
+            host = "100.64.0.99",
+            sshPort = 22,
+            username = "root",
+            remoteAdminPort = 8095,
+            keyId = imported.Id,
+        });
+        Assert.Equal(HttpStatusCode.Forbidden, badStatus);
+        Assert.Contains("must not be supplied by the browser", badBody, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(observedConsent);
+
+        static string B64Url(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        string MakeTicket(string jti, string purpose, int? remoteAdminPort)
+        {
+            var nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var claims = new HelperSshTicketClaims
+            {
+                Version = 1,
+                Jti = jti,
+                KeyId = keyId,
+                Purpose = purpose,
+                SubjectUserId = "u-1",
+                LoginName = "admin",
+                Role = "Administrator",
+                InstanceId = "inst-srv-tunnel",
+                DisplayName = "server-hnmo-box",
+                Host = "100.64.10.88",
+                Port = 2222,
+                Username = "ubuntu",
+                RemoteAdminPort = remoteAdminPort,
+                IssuedAtUnixSeconds = nowSec,
+                ExpiresAtUnixSeconds = nowSec + 60,
+            };
+            var p = B64Url(JsonSerializer.SerializeToUtf8Bytes(claims));
+            var msg = Encoding.UTF8.GetBytes($"{HelperSshTicketValidator.TicketSignDomain}{p}");
+            var signer = new Ed25519Signer();
+            signer.Init(true, priv);
+            signer.BlockUpdate(msg, 0, msg.Length);
+            return $"{p}.{B64Url(signer.GenerateSignature())}";
+        }
+
+        // 2. Plain 'ssh' ticket is rejected for admin_tunnel
+        var sshOnlyTicket = MakeTicket("tunnel-jti-wrong", "ssh", null);
+        var (wrongStatus, wrongBody) = await PostTunnelAsync(new { ticket = sshOnlyTicket, keyId = imported.Id });
+        Assert.Equal(HttpStatusCode.Forbidden, wrongStatus);
+        Assert.Contains("purpose", wrongBody, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(observedConsent);
+
+        // 3. Valid 'admin_tunnel' ticket passes verification & reaches tray consent with server target
+        var validTicket = MakeTicket("tunnel-jti-ok", "admin_tunnel", 8098);
+        var (okStatus, okBody) = await PostTunnelAsync(new { ticket = validTicket, keyId = imported.Id });
+        Assert.Equal(HttpStatusCode.Forbidden, okStatus); // denied in mock consent callback above
+        Assert.NotNull(observedConsent);
+        Assert.Equal(HelperConsentKind.AdminTunnel, observedConsent!.Kind);
+        Assert.Equal("100.64.10.88", observedConsent.Host);
+        Assert.Equal(8098, observedConsent.Port);
+        Assert.Equal("ubuntu", observedConsent.Username);
+        Assert.Equal("inst-srv-tunnel", observedConsent.InstanceId);
+        Assert.Contains("denied", okBody, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Replay of admin_tunnel ticket is rejected before consent
+        observedConsent = null;
+        var (replayStatus, replayBody) = await PostTunnelAsync(new { ticket = validTicket, keyId = imported.Id });
+        Assert.Equal(HttpStatusCode.Forbidden, replayStatus);
+        Assert.Null(observedConsent);
+        Assert.Contains("already been used", replayBody, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class StubHnmoProbeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
         : HttpMessageHandler
     {

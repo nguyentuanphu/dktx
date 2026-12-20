@@ -53,6 +53,7 @@ export interface DktxAppContext {
   syncWorker: SyncWorker;
   safetyLocks: SafetyLockManager;
   sshTickets: SshTicketService;
+  helperSshTickets: HelperSshTicketService;
   wss: WebSocketServer;
   close(): Promise<void>;
 }
@@ -340,6 +341,7 @@ export function createApp(
     syncWorker,
     safetyLocks,
     sshTickets,
+    helperSshTickets,
     wss,
     close,
   };

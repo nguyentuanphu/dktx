@@ -3343,6 +3343,49 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
     assert.equal(verifyRegTotp.status, 200);
     const regAdmin = { jar: regJar, wallet: regWallet };
 
+    const createTunnelRes = await apiRequest(baseUrl, '/api/users', {
+      method: 'POST',
+      jar: regAdmin.jar,
+      body: {
+        loginName: 'tunneladmin',
+        password: 'TestTunnelAdmin!2026',
+        role: 'Administrator',
+        stepUp: { totpCode: regAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(createTunnelRes.status, 201, createTunnelRes.rawText);
+    const tunJar = new CookieJar();
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          jar: tunJar,
+          body: {
+            loginName: 'tunneladmin',
+            password: 'TestTunnelAdmin!2026',
+            deviceLabel: 'tunneladmin-agent',
+          },
+        })
+      ).status,
+      200,
+    );
+    const setupTunTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar: tunJar,
+    });
+    const tunWallet = new TotpWallet(setupTunTotp.data.secret);
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/auth/totp/verify', {
+          method: 'POST',
+          jar: tunJar,
+          body: { code: tunWallet.nextCode() },
+        })
+      ).status,
+      200,
+    );
+    const tunnelAdmin = { jar: tunJar, wallet: tunWallet };
+
     // 3. Valid 2FA issues signed ticket with SERVER-CHOSEN host/port/username, ignoring spoofed body target
     const ticketRes = await apiRequest<{
       ticket: string;
@@ -3350,13 +3393,13 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
       connectInfo: { instanceId: string; host: string; port: number; username: string };
     }>(baseUrl, `/api/instances/${linuxInst.id}/helper-ssh-ticket`, {
       method: 'POST',
-      jar: regAdmin.jar,
+      jar: tunnelAdmin.jar,
       body: {
         host: '198.51.100.99',
         port: 9999,
         username: 'attacker',
         instanceId: 'other-id',
-        stepUp: { totpCode: regAdmin.wallet.nextCode() },
+        stepUp: { totpCode: tunnelAdmin.wallet.nextCode() },
       },
     });
     assert.equal(ticketRes.status, 200, ticketRes.rawText);
@@ -3365,29 +3408,71 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
     assert.notEqual(ticketRes.data.connectInfo.host, '198.51.100.99');
     assert.equal(ticketRes.data.connectInfo.username, linuxInst.sshUsername);
 
+    // 3b. Admin-tunnel ticket ALSO requires server 2FA step-up, binds server-chosen host & port, and audits
+    const tunnelTicketRes = await apiRequest<{
+      ticket: string;
+      keyId: string;
+      connectInfo: { instanceId: string; host: string; port: number; username: string; remoteAdminPort: number };
+    }>(baseUrl, `/api/instances/${linuxInst.id}/helper-admin-tunnel-ticket`, {
+      method: 'POST',
+      jar: tunnelAdmin.jar,
+      body: {
+        host: '198.51.100.99',
+        sshPort: 9999,
+        username: 'attacker',
+        remoteAdminPort: 8098,
+        stepUp: { totpCode: tunnelAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(tunnelTicketRes.status, 200, tunnelTicketRes.rawText);
+    assert.equal(tunnelTicketRes.data.connectInfo.remoteAdminPort, 8098);
+    assert.notEqual(tunnelTicketRes.data.connectInfo.host, '198.51.100.99');
+    assert.ok(ctx.helperSshTickets?.verify(tunnelTicketRes.data.ticket, 'admin_tunnel'));
+    assert.equal(ctx.helperSshTickets?.verify(tunnelTicketRes.data.ticket, 'ssh'), null);
+
     const auditEntries = ctx.repos.audit.list(50).entries;
     assert.ok(
       auditEntries.some(
         (e) => e.operation === 'instance:helper_ssh_ticket' && e.targetId === linuxInst.id,
       ),
     );
-
-    // 4. Region suggestion surfaced non-destructively until audited step-up apply clears it
-    ctx.repos.kvConfig.set(
-      `region_suggestion:${acc.id}`,
-      JSON.stringify({
-        suggestedRegions: [acc.homeRegion, 'ap-tokyo-1'],
-        suggestedHomeRegion: null,
-        missingRegions: ['ap-tokyo-1'],
-        detectedAt: new Date().toISOString(),
-      }),
-      false,
+    assert.ok(
+      auditEntries.some(
+        (e) => e.operation === 'instance:helper_admin_tunnel_ticket' && e.targetId === linuxInst.id,
+      ),
     );
+
+    // 4. Region suggestion stays intact on plain GET reads and apply merges with user-added regions
+    const suggestionJson = JSON.stringify({
+      suggestedRegions: [acc.homeRegion, 'ap-tokyo-1'],
+      suggestedHomeRegion: null,
+      missingRegions: ['ap-tokyo-1'],
+      detectedAt: new Date().toISOString(),
+    });
+    ctx.repos.kvConfig.set(`region_suggestion:${acc.id}`, suggestionJson, false);
+
+    // Also add an already-monitored stale suggestion case to prove GET /api/accounts NEVER deletes kvConfig
+    const userAddedRegion = 'us-phoenix-1';
+    ctx.repos.oracleAccounts.updateAccount(acc.id, {
+      regions: Array.from(new Set([...acc.regions, userAddedRegion])),
+    });
     const listBefore = await apiRequest<{ accounts: OracleAccountSummary[] }>(baseUrl, '/api/accounts', { jar });
     const accView = listBefore.data.accounts.find((a) => a.id === acc.id)!;
     assert.deepEqual(accView.regionSuggestion?.missingRegions, ['ap-tokyo-1']);
+    assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), suggestionJson);
 
-    const applyRes = await apiRequest<{ account: OracleAccountSummary }>(
+    // Even when a suggestion has zero missing regions left, plain GET read must NOT delete kvConfig
+    const emptyMissingJson = JSON.stringify({
+      suggestedRegions: acc.regions,
+      suggestedHomeRegion: null,
+      missingRegions: [],
+      detectedAt: new Date().toISOString(),
+    });
+    ctx.repos.kvConfig.set(`region_suggestion:${acc.id}`, emptyMissingJson, false);
+    await apiRequest<{ accounts: OracleAccountSummary[] }>(baseUrl, '/api/accounts', { jar });
+    assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), emptyMissingJson);
+
+    const applyRes = await apiRequest<{ account: OracleAccountSummary; removedRegions?: string[] }>(
       baseUrl,
       `/api/accounts/${acc.id}/discover-regions`,
       {
@@ -3403,6 +3488,8 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
       },
     );
     assert.equal(applyRes.status, 200, applyRes.rawText);
+    assert.ok(applyRes.data.account.regions.includes(userAddedRegion), 'user-added region must be preserved on apply');
+    assert.deepEqual(applyRes.data.removedRegions, []);
     assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), null);
     assert.ok(
       ctx.repos.audit

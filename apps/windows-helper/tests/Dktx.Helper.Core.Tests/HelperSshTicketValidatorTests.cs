@@ -117,5 +117,15 @@ public sealed class HelperSshTicketValidatorTests
             priv);
         var publicRes = await validator.ValidateAndConsumeAsync(publicTargetTicket, Resolver);
         Assert.False(publicRes.Valid);
+
+        // Purpose isolation: ssh ticket cannot be used for admin_tunnel and vice-versa.
+        var adminTicket = SignTicket(
+            validClaims with { Jti = "jti-007", Purpose = "admin_tunnel", RemoteAdminPort = 8096 },
+            priv);
+        var wrongPurpose = await validator.ValidateAndConsumeAsync(adminTicket, Resolver, expectedPurpose: "ssh");
+        Assert.False(wrongPurpose.Valid);
+        var rightPurpose = await validator.ValidateAndConsumeAsync(adminTicket, Resolver, expectedPurpose: "admin_tunnel");
+        Assert.True(rightPurpose.Valid, rightPurpose.Error);
+        Assert.Equal(8096, rightPurpose.Claims!.RemoteAdminPort);
     }
 }
