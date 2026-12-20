@@ -24,4 +24,10 @@
     <ProjectReference Include="..\..\src\Dktx.Helper.Tray\Dktx.Helper.Tray.csproj" />
   </ItemGroup>
 
+  <Target Name="RemoveUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+
 </Project>

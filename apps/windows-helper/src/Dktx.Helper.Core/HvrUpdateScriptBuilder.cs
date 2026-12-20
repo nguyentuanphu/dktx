@@ -43,6 +43,10 @@ $staged = {QuotePs(stagedDir)}
 $exeDst = {QuotePs(targetExe)}
 $wsDst = {workspaceLiteral}
 Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force
+$stagedLoader = Join-Path $staged 'WebView2Loader.dll'
+if (Test-Path $stagedLoader) {{
+  Copy-Item -Path $stagedLoader -Destination (Join-Path (Split-Path -Parent $exeDst) 'WebView2Loader.dll') -Force
+}}
 if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 'apps\server\package.json'))) {{
   $stagedLock = Join-Path $staged 'package-lock.json'
   $dstLock = Join-Path $wsDst 'package-lock.json'

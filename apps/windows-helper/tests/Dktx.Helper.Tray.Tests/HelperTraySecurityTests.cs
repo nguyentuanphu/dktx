@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -712,6 +713,156 @@ public sealed class HelperTraySecurityTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, replayStatus);
         Assert.Null(observedConsent);
         Assert.Contains("already been used", replayBody, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void HvrMainWindow_NavigationOriginGuard_AllowsConfiguredDashboardAndBlocksForeignOrigins()
+    {
+        var localDash = new Uri("http://localhost:3410/");
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://localhost:3410/#/guide"), localDash));
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://127.0.0.1:3410/api/auth/me"), localDash));
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("about:blank"), localDash));
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("blob:http://localhost:3410/1234-5678"), localDash));
+
+        // Different port, scheme, foreign host, file/javascript/data schemes must NEVER navigate inside app WebView2
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://127.0.0.1:8095/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://accounts.google.com/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://evil.example.org/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("file:///C:/Windows/win.ini"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("javascript:alert(1)"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("data:text/html,<script>alert(1)</script>"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("data:text/plain;base64,SGVsbG8="), localDash));
+
+        // Regression cases: userinfo spoofing, foreign blob:, and lookalike hosts must all fail closed
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://user:pass@localhost:3410/#/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://admin@127.0.0.1:3410/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("blob:http://user:pass@localhost:3410/1234-5678"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("blob:https://evil.example/1234-5678"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("blob:http://127.0.0.1:8095/1234-5678"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("blob:http://localhost.evil.com:3410/1234"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://localhost.evil.com:3410/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://127.0.0.1.evil.com:3410/"), localDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://evillocalhost:3410/"), localDash));
+
+        // Download guard permits dashboard-origin & same-origin blob: downloads only
+        Assert.True(HvrMainWindow.IsAllowedDownloadUri("blob:http://localhost:3410/export-rdp", localDash));
+        Assert.True(HvrMainWindow.IsAllowedDownloadUri("http://127.0.0.1:3410/api/instances/1/hnmo/backups/snap.zip", localDash));
+        Assert.False(HvrMainWindow.IsAllowedDownloadUri("about:blank", localDash));
+        Assert.False(HvrMainWindow.IsAllowedDownloadUri("data:text/plain,payload", localDash));
+        Assert.False(HvrMainWindow.IsAllowedDownloadUri("blob:https://evil.example/payload", localDash));
+        Assert.False(HvrMainWindow.IsAllowedDownloadUri("http://user:pass@localhost:3410/file.zip", localDash));
+
+        var tailDash = new Uri("https://hvr-ctrl.tailnet.ts.net:8443/");
+        Assert.True(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://hvr-ctrl.tailnet.ts.net:8443/#/instances/1"), tailDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://hvr-ctrl.tailnet.ts.net:8443/"), tailDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://other.tailnet.ts.net:8443/"), tailDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://hvr-ctrl.tailnet.ts.net.evil.com:8443/"), tailDash));
+        Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://evil-hvr-ctrl.tailnet.ts.net:8443/"), tailDash));
+    }
+
+    [Fact]
+    public async Task HelperConfigStore_EraseAllLocalDataDetailed_RetriesReleasedWebViewLocksAndReportsRemainingFiles()
+    {
+        // Case A: asynchronous browser lock held for ~160ms on WebView2 Cookies must succeed via retry
+        var transientDir = Path.Combine(_tempRoot, "HVR-WebView-Retry");
+        var transientStore = new HelperConfigStore(
+            transientDir,
+            new TestMockProtector(),
+            legacyDataDirectory: string.Empty,
+            serverDataDirectory: Path.Combine(transientDir, "server-data"));
+        transientStore.EnforceUserOnlyDirectoryPermissions();
+
+        var cookiesPath = Path.Combine(transientStore.ManagedWebViewDataDirectory, "EBWebView", "Default", "Cookies");
+        Directory.CreateDirectory(Path.GetDirectoryName(cookiesPath)!);
+        var heldStream = new FileStream(cookiesPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+        var releaseTask = Task.Run(async () =>
+        {
+            await Task.Delay(160);
+            await heldStream.DisposeAsync();
+        });
+
+        var transientResult = await Task.Run(() => transientStore.EraseAllLocalDataDetailed(retryTimeoutMs: 2500, retryIntervalMs: 40));
+        await releaseTask;
+        Assert.Empty(transientResult.RemainingPaths);
+        Assert.False(File.Exists(cookiesPath));
+        Assert.False(Directory.Exists(transientStore.ManagedWebViewDataDirectory));
+
+        // Case B: persistent lock beyond retry timeout must accurately report exact remaining files
+        var lockedDir = Path.Combine(_tempRoot, "HVR-WebView-Locked");
+        var lockedStore = new HelperConfigStore(
+            lockedDir,
+            new TestMockProtector(),
+            legacyDataDirectory: string.Empty,
+            serverDataDirectory: Path.Combine(lockedDir, "server-data"));
+        lockedStore.EnforceUserOnlyDirectoryPermissions();
+
+        var lockPath = Path.Combine(lockedStore.ManagedWebViewDataDirectory, "EBWebView", "Default", "Local Storage", "LOCK");
+        Directory.CreateDirectory(Path.GetDirectoryName(lockPath)!);
+        using (var persistentLock = new FileStream(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            var partialResult = lockedStore.EraseAllLocalDataDetailed(retryTimeoutMs: 120, retryIntervalMs: 30);
+            Assert.Contains(lockPath, partialResult.RemainingPaths);
+        }
+
+        // Cleanup after releasing handle
+        var cleanupResult = lockedStore.EraseAllLocalDataDetailed(retryTimeoutMs: 500, retryIntervalMs: 25);
+        Assert.Empty(cleanupResult.RemainingPaths);
+    }
+
+    [Fact]
+    public async Task TrayApplicationContext_ActivationPipe_EnforcesFirstPipeInstanceAndCurrentUserOnly()
+    {
+        var pipeScopeDir = Path.Combine(_tempRoot, "HVR-Pipe-Scope");
+        Directory.CreateDirectory(pipeScopeDir);
+        var pipeName = TrayApplicationContext.BuildSingleInstancePipeName(pipeScopeDir);
+
+        await using var server = TrayApplicationContext.CreateActivationPipeServer(pipeName, pipeSecurity: null);
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            using var duplicate = TrayApplicationContext.CreateActivationPipeServer(pipeName, pipeSecurity: null);
+        });
+
+        var readTask = Task.Run(async () =>
+        {
+            await server.WaitForConnectionAsync();
+            using var reader = new StreamReader(server, Encoding.UTF8);
+            return (await reader.ReadLineAsync())?.Trim();
+        });
+
+        var signalled = await Task.Run(() => TrayApplicationContext.TrySignalExistingInstanceToShow(pipeScopeDir));
+        Assert.True(signalled);
+        Assert.Equal("SHOW", await readTask);
+    }
+
+    [Fact]
+    public void HelperConfigStore_ManagesWebViewDataDirectory_WithUserOnlyAclAndSingleInstancePipeName()
+    {
+        var hvrDir = Path.Combine(_tempRoot, "HVR-WebView-Acl");
+        var serverDataDir = Path.Combine(hvrDir, "server-data");
+        var store = new HelperConfigStore(hvrDir, new TestMockProtector(), legacyDataDirectory: string.Empty, serverDataDirectory: serverDataDir);
+
+        var wvDir = store.ManagedWebViewDataDirectory;
+        Assert.Equal(Path.GetFullPath(Path.Combine(hvrDir, "webview2")), wvDir);
+
+        var aclReport = store.EnforceUserOnlyDirectoryPermissions();
+        Assert.True(aclReport.UserOnly);
+        Assert.True(Directory.Exists(wvDir));
+
+        var cacheFile = Path.Combine(wvDir, "EBWebView", "test.dat");
+        Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
+        File.WriteAllText(cacheFile, "webview-cache-stub");
+
+        var p1 = TrayApplicationContext.BuildSingleInstancePipeName(@"C:\Apps\HVR\");
+        var p2 = TrayApplicationContext.BuildSingleInstancePipeName(@"c:\apps\hvr");
+        var p3 = TrayApplicationContext.BuildSingleInstancePipeName(@"C:\Apps\HVR-Other");
+        Assert.StartsWith("HVR.Remote.Pipe.", p1, StringComparison.Ordinal);
+        Assert.Equal(p1, p2);
+        Assert.NotEqual(p1, p3);
+
+        var removed = store.EraseAllLocalData();
+        Assert.True(removed >= 1);
+        Assert.False(File.Exists(cacheFile));
+        Assert.False(Directory.Exists(wvDir));
     }
 
     private sealed class StubHnmoProbeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
