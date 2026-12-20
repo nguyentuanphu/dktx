@@ -1001,20 +1001,64 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     });
     assert.equal(replayCode, 4401);
 
-    // RDP launch intent succeeds for private-mesh host
+    // Free-form host or port overrides on SSH ticket must be refused (400)
+    const sshOverrideRejected = await apiRequest(baseUrl, `/api/instances/${opsLinux.id}/ssh-ticket`, {
+      method: 'POST',
+      jar: op2.jar,
+      body: {
+        host: '198.51.100.1',
+        port: 2222,
+      },
+    });
+    assert.equal(sshOverrideRejected.status, 400);
+
+    // Chain rdpAdmin from sshAdmin so sshAdminTotp/rdpAdmin keep fresh TOTP budget for safetyadmin
+    const rdpAdmin = await enrollUserWithTotp(
+      sshAdminJar,
+      sshAdminTotp,
+      'rdpadmin',
+      'TestRdpAdmin!2026',
+      'Administrator',
+    );
+    sshAdminJar = rdpAdmin.jar;
+    sshAdminTotp = rdpAdmin.wallet;
+    const op3 = await enrollUserWithTotp(
+      sshAdminJar,
+      sshAdminTotp,
+      'operator3',
+      'TestOperator3!2026',
+      'Operator',
+    );
+
+    // RDP launch intent requires 2FA step-up (Phase A -> 428 STEP_UP_REQUIRED)
+    const rdpNoStepUp = await apiRequest(
+      baseUrl,
+      `/api/instances/${opsWin.id}/rdp-launch-intent`,
+      { method: 'POST', jar: op3.jar, body: { fullScreen: true } },
+    );
+    assert.equal(rdpNoStepUp.status, 428);
+    assert.equal((rdpNoStepUp.data as { code?: string }).code, 'STEP_UP_REQUIRED');
+
+    // RDP launch intent succeeds with 2FA step-up and emits credential-less rdpUri / .rdp file
     const rdpOk = await apiRequest<{
       intent: { host: string; port: number; username: string };
       dktxUri: string;
+      rdpUri: string;
+      rdpFileContent: string;
     }>(baseUrl, `/api/instances/${opsWin.id}/rdp-launch-intent`, {
       method: 'POST',
-      jar: op2.jar,
-      body: { fullScreen: true },
+      jar: op3.jar,
+      body: { fullScreen: true, stepUp: { totpCode: op3.wallet.nextCode() } },
     });
     assert.equal(rdpOk.status, 200);
     assert.equal(rdpOk.data.intent.host, '100.64.10.12');
     assert.match(rdpOk.data.dktxUri, /^dktx:\/\/rdp\?/);
+    assert.match(rdpOk.data.rdpUri, /^rdp:\/\/full%20address=s:100\.64\.10\.12/);
+    assert.match(rdpOk.data.rdpFileContent, /full address:s:100\.64\.10\.12/);
+    assert.match(rdpOk.data.rdpFileContent, /prompt for credentials:i:1/);
+    assert.ok(!rdpOk.data.rdpFileContent.toLowerCase().includes('password'));
 
-    // Instance with NO private-mesh IP must reject RDP launch intent
+    // Instance with NO private-mesh IP must reject RDP launch intent even with valid 2FA step-up
     const publicOnlyInst = ctx.repos.instances.upsertInstance({
       oracleAccountId: operatorAccountId,
       compartmentId: opsWin.compartmentId,
@@ -1034,7 +1078,11 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     const rdpRejected = await apiRequest(
       baseUrl,
       `/api/instances/${publicOnlyInst.id}/rdp-launch-intent`,
-      { method: 'POST', jar: op2.jar, body: {} },
+      {
+        method: 'POST',
+        jar: op3.jar,
+        body: { stepUp: { totpCode: op3.wallet.nextCode() } },
+      },
     );
     assert.equal(rdpRejected.status, 422);
   });

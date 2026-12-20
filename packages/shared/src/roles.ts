@@ -42,6 +42,7 @@ const STEP_UP_REQUIRED_ACTIONS = new Set<PermissionAction>([
   'instance:power',
   'instance:snapshot',
   'instance:ssh',
+  'instance:rdp',
   'safety_lock:manage',
   'hnmo:control_destructive',
   'users:manage',

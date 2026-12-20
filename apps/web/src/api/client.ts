@@ -977,14 +977,57 @@ export function createApiClient(options: ApiClientOptions = {}) {
     async createSshTicket(
       id: string,
       stepUp: StepUpProof,
-    ): Promise<{ ticket: string; wsPath: string; expiresAt: string }> {
-      const { data } = await request<{ ticket: string; wsPath: string; expiresAt: string }>(
-        `/api/instances/${encodeURIComponent(id)}/ssh-ticket`,
-        {
-          method: 'POST',
-          body: { stepUp },
-        },
-      );
+    ): Promise<{
+      ticket: string;
+      wsPath: string;
+      expiresAt: string;
+      connectInfo?: {
+        instanceId: string;
+        displayName: string;
+        host: string;
+        port: number;
+        username: string;
+        sandboxMode: boolean;
+      };
+    }> {
+      const { data } = await request<{
+        ticket: string;
+        wsPath: string;
+        expiresAt: string;
+        connectInfo?: {
+          instanceId: string;
+          displayName: string;
+          host: string;
+          port: number;
+          username: string;
+          sandboxMode: boolean;
+        };
+      }>(`/api/instances/${encodeURIComponent(id)}/ssh-ticket`, {
+        method: 'POST',
+        body: { stepUp },
+      });
+      return data;
+    },
+
+    async rdpLaunchIntent(
+      id: string,
+      input: { fullScreen?: boolean },
+      stepUp: StepUpProof,
+    ): Promise<{
+      intent: HelperRdpLaunchRequest;
+      dktxUri: string;
+      rdpUri: string;
+      rdpFileContent: string;
+    }> {
+      const { data } = await request<{
+        intent: HelperRdpLaunchRequest;
+        dktxUri: string;
+        rdpUri: string;
+        rdpFileContent: string;
+      }>(`/api/instances/${encodeURIComponent(id)}/rdp-launch-intent`, {
+        method: 'POST',
+        body: { ...input, stepUp },
+      });
       return data;
     },
 

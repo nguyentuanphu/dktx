@@ -911,6 +911,7 @@ pre,
   display: flex;
   flex-direction: column;
   gap: 14px;
+  overflow-x: clip;
 }
 
 .sm-page-head {

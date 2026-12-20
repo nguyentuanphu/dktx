@@ -6,7 +6,14 @@ import { isPrivateMeshHost, type Role } from '@dktx/shared';
 import type { AuditLogInput, AuditLogger } from '../security/audit.js';
 
 const DEFAULT_TICKET_TTL_MS = 30_000;
+const MAX_TICKET_TTL_MS = 60_000;
+const DEFAULT_SSH_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_PENDING_CLIENT_BYTES = 256 * 1024;
+
+export interface AttachSshTunnelOptions {
+  /** Idle inactivity timeout in ms before closing the tunnel and logging to audit (default: 15 min). */
+  idleTimeoutMs?: number;
+}
 
 export interface SshTicketClaims {
   userId: string;
@@ -62,8 +69,8 @@ export class SshTicketService implements SshTicketVerifier {
   private readonly nowMs: () => number;
 
   constructor(ttlMs = DEFAULT_TICKET_TTL_MS, nowMs: () => number = () => Date.now()) {
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new Error('SSH ticket TTL must be positive.');
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TICKET_TTL_MS) {
+      throw new Error(`SSH ticket TTL must be between 1 and ${MAX_TICKET_TTL_MS} ms (<= 60s).`);
     }
     this.ttlMs = ttlMs;
     this.nowMs = nowMs;
@@ -165,11 +172,29 @@ function attachSandboxInteractiveShell(
   claims: SshTicketClaims,
   sourceIp: string,
   auditLogger: SshTunnelAuditLogger,
+  idleTimeoutMs = DEFAULT_SSH_IDLE_TIMEOUT_MS,
 ): void {
   const hostname = claims.instanceId.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 32) || 'sandbox-vps';
   const prompt = `${claims.username}@${hostname}:~$ `;
   let lineBuffer = '';
   let closed = false;
+  let disconnectReason = 'ws_close';
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const refreshIdleTimer = (): void => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (closed || idleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      if (closed) return;
+      closed = true;
+      disconnectReason = 'idle_timeout_15m';
+      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+        ws.close(1000, 'Idle timeout (15 min)');
+      }
+    }, idleTimeoutMs);
+  };
+
+  refreshIdleTimer();
 
   const sendText = (text: string): void => {
     if (!closed && ws.readyState === ws.OPEN) {
@@ -295,9 +320,18 @@ function attachSandboxInteractiveShell(
     ].join('\r\n') + prompt,
   );
 
+  let sandboxHandshakeChecked = false;
   ws.on('message', (raw: RawData) => {
     if (closed) return;
-    const text = rawDataToBuffer(raw).toString('utf8');
+    refreshIdleTimer();
+    let text = rawDataToBuffer(raw).toString('utf8');
+    if (!sandboxHandshakeChecked) {
+      sandboxHandshakeChecked = true;
+      if (text.startsWith('SSH-2.0-')) {
+        text = text.replace(/^SSH-2\.0-[^\r\n]*(?:\r?\n)?/, '');
+        if (!text) return;
+      }
+    }
     for (let i = 0; i < text.length; i += 1) {
       const ch = text[i];
       if (ch === '\r' || ch === '\n') {
@@ -332,6 +366,10 @@ function attachSandboxInteractiveShell(
 
   ws.once('close', () => {
     closed = true;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
     safeAudit(auditLogger, {
       actorUserId: claims.userId,
       actorLoginName: claims.loginName ?? claims.userId,
@@ -341,7 +379,7 @@ function attachSandboxInteractiveShell(
       targetType: 'instance',
       targetId: claims.instanceId,
       outcome: 'success',
-      details: { sandboxMode: true, host: claims.host, port: claims.port },
+      details: { sandboxMode: true, host: claims.host, port: claims.port, reason: disconnectReason },
     });
   });
 }
@@ -349,13 +387,21 @@ function attachSandboxInteractiveShell(
 /**
  * Attaches an authenticated raw-TCP SSH tunnel WebSocket bridge to `wss`.
  * Validates single-use ticket and private-mesh host policy before dialing TCP;
- * SSH key custody and handshake remain strictly on the client or Windows Helper.
+ * enforces idle timeout (default 15 min) and logs disconnect events.
  */
 export function attachSshTunnelWebSocket(
   wss: WebSocketServer,
   tickets: SshTicketVerifier,
   auditLogger: AuditLogger | SshTunnelAuditLogger,
+  options: AttachSshTunnelOptions = {},
 ): void {
+  const idleTimeoutMs =
+    typeof options.idleTimeoutMs === 'number' &&
+    Number.isFinite(options.idleTimeoutMs) &&
+    options.idleTimeoutMs > 0
+      ? options.idleTimeoutMs
+      : DEFAULT_SSH_IDLE_TIMEOUT_MS;
+
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const sourceIp = extractClientIp(req);
     let ticketToken = '';
@@ -425,7 +471,7 @@ export function attachSshTunnelWebSocket(
           username: claims.username,
         },
       });
-      attachSandboxInteractiveShell(ws, claims, sourceIp, auditLogger);
+      attachSandboxInteractiveShell(ws, claims, sourceIp, auditLogger, idleTimeoutMs);
       return;
     }
 
@@ -439,6 +485,14 @@ export function attachSshTunnelWebSocket(
     let disconnectAudited = false;
     let pendingBytes = 0;
     const pendingChunks: Buffer[] = [];
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
 
     const auditDisconnect = (reason: string): void => {
       if (disconnectAudited) return;
@@ -462,6 +516,7 @@ export function attachSshTunnelWebSocket(
     };
 
     const teardown = (reason: string, wsCode = 1000, wsReason = 'Tunnel closed'): void => {
+      clearIdleTimer();
       auditDisconnect(reason);
       if (!tcpSocket.destroyed) {
         tcpSocket.destroy();
@@ -470,6 +525,16 @@ export function attachSshTunnelWebSocket(
         ws.close(wsCode, wsReason.slice(0, 120));
       }
     };
+
+    const refreshIdleTimer = (): void => {
+      clearIdleTimer();
+      if (disconnectAudited || idleTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        teardown('idle_timeout_15m', 1000, 'Idle timeout (15 min)');
+      }, idleTimeoutMs);
+    };
+
+    refreshIdleTimer();
 
     tcpSocket.once('connect', () => {
       connected = true;
@@ -498,6 +563,7 @@ export function attachSshTunnelWebSocket(
     });
 
     tcpSocket.on('data', (chunk: Buffer) => {
+      refreshIdleTimer();
       if (ws.readyState === ws.OPEN) {
         ws.send(chunk, { binary: true }, (err) => {
           if (err) {
@@ -537,6 +603,7 @@ export function attachSshTunnelWebSocket(
     });
 
     ws.on('message', (data: RawData) => {
+      refreshIdleTimer();
       const buf = rawDataToBuffer(data);
       if (buf.byteLength === 0) return;
 
@@ -564,6 +631,7 @@ export function attachSshTunnelWebSocket(
     });
 
     ws.once('close', () => {
+      clearIdleTimer();
       auditDisconnect('ws_close');
       if (!tcpSocket.destroyed) {
         tcpSocket.end();

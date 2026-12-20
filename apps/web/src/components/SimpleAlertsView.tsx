@@ -3,6 +3,7 @@ import type { AlertItem } from '@dktx/shared';
 import type { AppTab } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
+import { translatePlainAlert } from '../utils/plainErrors';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 
 export interface SimpleAlertsViewProps {
@@ -46,7 +47,7 @@ export function SimpleAlertsView({
   onDismissBanner,
   onNavigate,
 }: SimpleAlertsViewProps) {
-  const { bi } = useSimpleMode();
+  const { lang, bi } = useSimpleMode();
   const [helpOpen, setHelpOpen] = useState(false);
 
   const activeAlerts = alerts.filter((a) => a.acknowledgedAt === null);
@@ -124,41 +125,54 @@ export function SimpleAlertsView({
           )}
         </section>
       ) : (
-        activeAlerts.map((alert) => (
-          <section key={alert.id} className="sm-card sm-card-error">
-            <PlainErrorAlert
-              error={`${alert.title} ${alert.message}`}
-              onRetry={() => void onRefresh()}
-            />
-            <div className="dktx-hint">
-              {bi('Ghi nhận lúc:', 'Detected:')} {formatShortTimestamp(alert.createdAt)} ·{' '}
-              <strong>{alert.title}</strong>
-            </div>
-            <div className="sm-btn-grid-2">
-              {onNavigate && (
-                <button
-                  type="button"
-                  className="sm-btn"
-                  onClick={() => onNavigate('guide')}
-                >
-                  {bi('🔧 Mở Thiết lập sửa lỗi', '🔧 Open Setup')}
-                </button>
-              )}
-              {canAck && (
-                <button
-                  type="button"
-                  className="sm-btn sm-btn-primary"
-                  disabled={ackingId === alert.id}
-                  onClick={() => void onAck(alert)}
-                >
-                  {ackingId === alert.id
-                    ? bi('Đang lưu…', 'Saving…')
-                    : bi('✓ Tôi đã kiểm tra xong', '✓ Mark checked')}
-                </button>
-              )}
-            </div>
-          </section>
-        ))
+        activeAlerts.map((alert) => {
+          const info = translatePlainAlert(alert, lang);
+          return (
+            <section key={alert.id} className="sm-card sm-card-error">
+              <div className="sm-plain-alert">
+                <span className="dktx-badge dktx-badge-danger" style={{ alignSelf: 'flex-start' }}>
+                  {bi('Cần kiểm tra', 'Needs attention')}
+                </span>
+                <h3 className="sm-plain-alert-title">{info.title}</h3>
+                <p className="sm-plain-alert-desc">{info.summary}</p>
+                {info.steps.length > 0 && (
+                  <ul className="sm-checklist">
+                    {info.steps.map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div className="dktx-hint">
+                {bi('Ghi nhận lúc:', 'Detected:')} {formatShortTimestamp(alert.createdAt)} ·{' '}
+                <strong>{alert.title}</strong>
+              </div>
+              <div className="sm-btn-grid-2">
+                {onNavigate && (
+                  <button
+                    type="button"
+                    className="sm-btn"
+                    onClick={() => onNavigate('guide')}
+                  >
+                    {bi('🔧 Mở Thiết lập sửa lỗi', '🔧 Open Setup')}
+                  </button>
+                )}
+                {canAck && (
+                  <button
+                    type="button"
+                    className="sm-btn sm-btn-primary"
+                    disabled={ackingId === alert.id}
+                    onClick={() => void onAck(alert)}
+                  >
+                    {ackingId === alert.id
+                      ? bi('Đang lưu…', 'Saving…')
+                      : bi('✓ Tôi đã kiểm tra xong', '✓ Mark checked')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        })
       )}
 
       {/* Push Notifications Card */}

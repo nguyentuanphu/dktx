@@ -24,6 +24,7 @@ import {
 } from '../api/client';
 import { NetworkThroughputChart, ResourceUtilizationChart } from '../components/Charts';
 import { SimpleInstanceDetailView } from '../components/SimpleInstanceDetailView';
+import { SimpleRemoteConnect } from '../components/SimpleRemoteConnect';
 import { SshTerminal } from '../components/SshTerminal';
 import { StepUpDialog } from '../components/StepUpDialog';
 import { useSimpleMode } from '../context/SimpleModeContext';
@@ -117,6 +118,13 @@ type PendingDialog =
       description: string;
       confirmLabel: string;
       requiredTargetName: string;
+    }
+  | {
+      kind: 'rdp';
+      title: string;
+      description: string;
+      confirmLabel: string;
+      requiredTargetName?: string | null;
     };
 
 function stateBadgeClass(state: VpsLifecycleState): string {
@@ -415,35 +423,31 @@ export function InstanceDetailPage({
     }
   };
 
-  const handleOpenRdp = async () => {
+  const handleOpenRdp = () => {
+    if (!instance || !canRdp) return;
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'rdp',
+      title: `Launch Windows RDP: ${instance.displayName}`,
+      description:
+        'Verify 2FA step-up before generating a private Tailscale RDP launch intent (never stores passwords).',
+      confirmLabel: 'Verify 2FA & Open RDP',
+      requiredTargetName: null,
+    });
+  };
+
+  const executeRdpWithProof = async (proof: StepUpProof) => {
     if (!instance || !canRdp) return;
     setLaunchingRdp(true);
     setRdpFallback(null);
     setBanner(null);
 
     try {
-      const intentRes = await fetch(
-        `/api/instances/${encodeURIComponent(instance.id)}/rdp-launch-intent`,
-        {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-DKTX-CSRF': '1',
-          },
-          body: JSON.stringify({ fullScreen: rdpFullScreen }),
-        },
+      const intentData = await api.rdpLaunchIntent(
+        instance.id,
+        { fullScreen: rdpFullScreen },
+        proof,
       );
-      const intentData = (await intentRes.json()) as {
-        intent?: HelperRdpLaunchRequest;
-        dktxUri?: string;
-        error?: string;
-      };
-      if (!intentRes.ok || !intentData.intent || !intentData.dktxUri) {
-        throw new Error(intentData.error || `RDP launch intent failed (HTTP ${intentRes.status}).`);
-      }
-
       const { intent, dktxUri } = intentData;
 
       // Attempt loopback Windows Helper POST http://127.0.0.1:<helperPort>/rdp with paired token
@@ -584,6 +588,8 @@ export function InstanceDetailPage({
         const updated = await api.revertSafetyLock(pendingDialog.lock.id, proof);
         setSafetyLocks((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
         setBanner({ kind: 'info', text: `Safety lock reverted: "${updated.description}".` });
+      } else if (pendingDialog.kind === 'rdp') {
+        await executeRdpWithProof(proof);
       }
 
       setPendingDialog(null);
@@ -655,14 +661,12 @@ export function InstanceDetailPage({
         onRefresh={loadAll}
         onNavigate={onNavigate}
         connectSlot={
-          <SshTerminal
+          <SimpleRemoteConnect
             instance={instance}
             user={user}
             helperBridge={bridge}
             helperPort={helperPort}
-            onHelperPortChange={setHelperPort}
             helperPairingToken={helperPairingToken}
-            onHelperPairingTokenChange={setHelperPairingToken}
           />
         }
       />

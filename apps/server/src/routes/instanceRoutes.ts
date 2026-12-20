@@ -362,6 +362,19 @@ export function createInstanceRouter(services: AppServices): Router {
         return;
       }
 
+      const reqBody = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        reqBody.host !== undefined ||
+        reqBody.port !== undefined ||
+        reqBody.targetHost !== undefined ||
+        reqBody.targetPort !== undefined
+      ) {
+        res.status(400).json({
+          error: 'SSH tunnel refuses free-form host or port targets.',
+        });
+        return;
+      }
+
       const ok = await verifyStepUp(services, req, res, {
         action: 'instance:power',
         targetType: 'instance',
@@ -685,6 +698,19 @@ export function createInstanceRouter(services: AppServices): Router {
         return;
       }
 
+      const reqBody = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        reqBody.host !== undefined ||
+        reqBody.port !== undefined ||
+        reqBody.targetHost !== undefined ||
+        reqBody.targetPort !== undefined
+      ) {
+        res.status(400).json({
+          error: 'SSH tunnel refuses free-form host or port targets.',
+        });
+        return;
+      }
+
       const ok = await verifyStepUp(services, req, res, {
         action: 'instance:ssh',
         targetType: 'instance',
@@ -749,7 +775,7 @@ export function createInstanceRouter(services: AppServices): Router {
     '/:id/rdp-launch-intent',
     requireAuth(services),
     requireRole(services, 'instance:rdp'),
-    asyncRoute((req, res) => {
+    asyncRoute(async (req, res) => {
       const auth = (req as RequestWithAuth).auth!;
       const id = getParam(req, 'id');
       const instance = services.repos.instances.getInstanceById(id);
@@ -757,6 +783,14 @@ export function createInstanceRouter(services: AppServices): Router {
         res.status(404).json({ error: 'Instance not found.' });
         return;
       }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'instance:rdp',
+        targetType: 'instance',
+        targetId: instance.id,
+        targetName: instance.displayName,
+      });
+      if (!stepUpOk) return;
 
       const host = selectPrivateMeshHost(instance);
       if (!host) {
@@ -801,6 +835,23 @@ export function createInstanceRouter(services: AppServices): Router {
         fullScreen: String(Boolean(intent.fullScreen)),
       });
       const dktxUri = `dktx://rdp?${qs.toString()}`;
+      const rdpAddress = intent.port === 3389 ? intent.host : `${intent.host}:${intent.port}`;
+      const rdpUri =
+        `rdp://full%20address=s:${encodeURIComponent(rdpAddress)}` +
+        `&username=s:${encodeURIComponent(intent.username)}` +
+        `&prompt%20for%20credentials=i:1` +
+        `&screen%20mode%20id=i:${intent.fullScreen ? 2 : 1}`;
+      // Credential-less .rdp file for Microsoft Windows App over Tailscale (zero password/secrets).
+      const rdpFileContent = [
+        `full address:s:${rdpAddress}`,
+        `username:s:${intent.username}`,
+        `screen mode id:i:${intent.fullScreen ? 2 : 1}`,
+        'prompt for credentials:i:1',
+        'authentication level:i:2',
+        'enablecredsspsupport:i:1',
+        'audiomode:i:0',
+        '',
+      ].join('\r\n');
 
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -814,7 +865,7 @@ export function createInstanceRouter(services: AppServices): Router {
         details: { host: intent.host, port: intent.port },
       });
 
-      res.json({ intent, dktxUri });
+      res.json({ intent, dktxUri, rdpUri, rdpFileContent });
     }),
   );
 

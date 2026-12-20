@@ -1107,6 +1107,44 @@ test('attachSshTunnelWebSocket rejects invalid tickets & non-private hosts, supp
       ws.once('error', reject);
     });
     assert.equal(echoed, 'ECHO:SSH-2.0-OpenSSH_test');
+
+    // 5. Reject SSH ticket TTL > 60s and enforce idle disconnect + audit log.
+    assert.throws(() => new SshTicketService(61_000), /60s/);
+
+    const wssIdle = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve) => wssIdle.once('listening', resolve));
+    const idleAddr = wssIdle.address() as net.AddressInfo;
+    attachSshTunnelWebSocket(wssIdle, tickets, repos.audit, { idleTimeoutMs: 60 });
+
+    const idleTicket = tickets.issue({
+      userId: 'u-idle',
+      loginName: 'operator1',
+      role: 'Operator',
+      instanceId: 'inst-idle-check',
+      host: '127.0.0.1',
+      port: tcpAddr.port,
+      username: 'ubuntu',
+      sandboxMode: false,
+    });
+    const idleClose = await new Promise<{ code: number; reason: string }>((resolve) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${idleAddr.port}/?ticket=${encodeURIComponent(idleTicket.ticket)}`,
+      );
+      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }));
+    });
+    assert.equal(idleClose.code, 1000);
+    assert.match(idleClose.reason, /Idle timeout/);
+    const idleAudit = repos.audit.list(20);
+    assert.ok(
+      idleAudit.entries.some(
+        (e) =>
+          e.operation === 'ssh.tunnel.disconnect' &&
+          e.targetId === 'inst-idle-check' &&
+          typeof e.detailsJson === 'string' &&
+          e.detailsJson.includes('idle_timeout_15m'),
+      ),
+    );
+    await new Promise<void>((resolve) => wssIdle.close(() => resolve()));
   } finally {
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => tcpServer.close(() => resolve()));

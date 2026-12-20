@@ -253,6 +253,7 @@ describe('RBAC and confirmation helpers', () => {
       'instance:power',
       'instance:snapshot',
       'instance:ssh',
+      'instance:rdp',
       'safety_lock:manage',
       'hnmo:control_destructive',
       'users:manage',
