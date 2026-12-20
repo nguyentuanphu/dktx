@@ -3498,3 +3498,151 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
     );
   });
 });
+
+describe('Region Apply Concurrency & Replace Mode', () => {
+  let tmpDir: string;
+  let ctx: DktxAppContext;
+  let baseUrl: string;
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-region-apply-test-'));
+    ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      rpId: '127.0.0.1',
+      rpOrigin: 'http://127.0.0.1',
+      cookieSecure: false,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('re-reads concurrent region additions before applying and drops extra regions when replace: true', async () => {
+    const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+    const jar = new CookieJar();
+    const bootRes = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      jar,
+      body: {
+        loginName: 'regionreplaceadmin',
+        password: 'TestRegionReplace!2026',
+        setupToken,
+      },
+    });
+    assert.equal(bootRes.status, 201, bootRes.rawText);
+
+    const setupTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar,
+    });
+    assert.equal(setupTotp.status, 200);
+    const wallet = new TotpWallet(setupTotp.data.secret);
+    const verifyTotp = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar,
+      body: { code: wallet.nextCode() },
+    });
+    assert.equal(verifyTotp.status, 200);
+
+    const userAddedRegion = 'us-phoenix-1';
+    const concurrentRegion = 'eu-milan-1';
+    const acc = ctx.repos.oracleAccounts.createAccount({
+      label: 'Concurrency Test Account',
+      tenancyOcid: 'ocid1.tenancy.oc1..mockconcurrent1',
+      userOcid: 'ocid1.user.oc1..mockconcurrent1',
+      homeRegion: 'ap-singapore-1',
+      regions: ['ap-singapore-1', userAddedRegion],
+      keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
+      privilegeMode: 'operator',
+      providerMode: 'sandbox_mock',
+    });
+
+    const origGetDecrypted = ctx.repos.oracleAccounts.getDecryptedAccountCredentials.bind(
+      ctx.repos.oracleAccounts,
+    );
+    let injectedConcurrent = false;
+    ctx.repos.oracleAccounts.getDecryptedAccountCredentials = (accountId: string) => {
+      const result = origGetDecrypted(accountId);
+      if (accountId === acc.id && !injectedConcurrent) {
+        injectedConcurrent = true;
+        const current = ctx.repos.oracleAccounts.getAccountById(acc.id)!;
+        ctx.repos.oracleAccounts.updateAccount(acc.id, {
+          regions: Array.from(new Set([...current.regions, concurrentRegion])),
+        });
+      }
+      return result;
+    };
+
+    try {
+      const mergeRaceRes = await apiRequest<{
+        account: OracleAccountSummary;
+        addedRegions?: string[];
+        removedRegions?: string[];
+      }>(baseUrl, `/api/accounts/${acc.id}/discover-regions`, {
+        method: 'POST',
+        jar,
+        body: {
+          apply: true,
+          stepUp: {
+            totpCode: wallet.nextCode(),
+            typedConfirmation: acc.label,
+          },
+        },
+      });
+      assert.equal(mergeRaceRes.status, 200, mergeRaceRes.rawText);
+      assert.equal(injectedConcurrent, true);
+      assert.ok(
+        mergeRaceRes.data.account.regions.includes(concurrentRegion),
+        'region added concurrently between initial read and write must survive merge apply',
+      );
+      assert.ok(mergeRaceRes.data.account.regions.includes(userAddedRegion));
+      assert.ok(mergeRaceRes.data.account.regions.includes('ap-sydney-1'));
+      assert.deepEqual(mergeRaceRes.data.removedRegions, []);
+    } finally {
+      ctx.repos.oracleAccounts.getDecryptedAccountCredentials = origGetDecrypted;
+    }
+
+    const replaceRes = await apiRequest<{
+      account: OracleAccountSummary;
+      addedRegions?: string[];
+      removedRegions?: string[];
+    }>(baseUrl, `/api/accounts/${acc.id}/discover-regions`, {
+      method: 'POST',
+      jar,
+      body: {
+        apply: true,
+        replace: true,
+        stepUp: {
+          totpCode: wallet.nextCode(),
+          typedConfirmation: acc.label,
+        },
+      },
+    });
+    assert.equal(replaceRes.status, 200, replaceRes.rawText);
+    assert.equal(replaceRes.data.account.regions.includes(userAddedRegion), false);
+    assert.equal(replaceRes.data.account.regions.includes(concurrentRegion), false);
+    assert.ok(replaceRes.data.removedRegions?.includes(userAddedRegion));
+    assert.ok(replaceRes.data.removedRegions?.includes(concurrentRegion));
+    assert.ok(replaceRes.data.account.regions.includes('ap-singapore-1'));
+    assert.ok(replaceRes.data.account.regions.includes('ap-sydney-1'));
+    const replaceAudit = ctx.repos.audit
+      .list(50)
+      .entries.find(
+        (e) =>
+          e.operation === 'oci.account.regions_apply' &&
+          e.targetId === acc.id &&
+          (JSON.parse(e.detailsJson || '{}') as Record<string, unknown>)?.replaceMode === true,
+      );
+    assert.ok(replaceAudit, 'replaceMode: true must be recorded in audit log');
+  });
+});

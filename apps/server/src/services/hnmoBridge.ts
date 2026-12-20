@@ -43,6 +43,8 @@ export interface HnmoBridgeClientOptions {
   maxBackupDownloadBytes?: number;
   /** Maximum idle duration in ms between chunks when streaming a backup archive body (default: 120s). */
   backupBodyTimeoutMs?: number;
+  /** Maximum overall wall-clock duration in ms permitted for streaming a backup archive body (default: 30m). */
+  backupTotalTimeoutMs?: number;
   /** Maximum total duration in ms permitted for reading a backup HTTP error body (default: 5s). */
   backupErrorBodyTimeoutMs?: number;
 }
@@ -103,6 +105,7 @@ const SAFE_OPERATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_TIMEOUT_MS = 8_000;
 export const DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_BACKUP_BODY_TIMEOUT_MS = 120_000;
+export const DEFAULT_BACKUP_TOTAL_TIMEOUT_MS = 30 * 60 * 1_000;
 export const DEFAULT_BACKUP_ERROR_BODY_TIMEOUT_MS = 5_000;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
@@ -418,6 +421,7 @@ export class HnmoBridgeClient {
   private readonly allowedTailnetSuffix: string | null;
   private readonly maxBackupDownloadBytes: number;
   private readonly backupBodyTimeoutMs: number;
+  private readonly backupTotalTimeoutMs: number;
   private readonly backupErrorBodyTimeoutMs: number;
   private readonly mockStates = new Map<string, MockBridgeState>();
 
@@ -428,6 +432,7 @@ export class HnmoBridgeClient {
     this.allowedTailnetSuffix = options.allowedTailnetSuffix ?? null;
     this.maxBackupDownloadBytes = options.maxBackupDownloadBytes ?? DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES;
     this.backupBodyTimeoutMs = options.backupBodyTimeoutMs ?? DEFAULT_BACKUP_BODY_TIMEOUT_MS;
+    this.backupTotalTimeoutMs = options.backupTotalTimeoutMs ?? DEFAULT_BACKUP_TOTAL_TIMEOUT_MS;
     this.backupErrorBodyTimeoutMs =
       options.backupErrorBodyTimeoutMs ??
       Math.min(this.timeoutMs, DEFAULT_BACKUP_ERROR_BODY_TIMEOUT_MS);
@@ -1288,6 +1293,7 @@ export class HnmoBridgeClient {
     const contentType = response.headers.get('content-type') || 'application/zip';
     const maxBytes = this.maxBackupDownloadBytes;
     const bodyTimeoutMs = this.backupBodyTimeoutMs;
+    const totalTimeoutMs = this.backupTotalTimeoutMs;
 
     if (!response.body) {
       cleanupSignals();
@@ -1303,13 +1309,38 @@ export class HnmoBridgeClient {
     const reader = response.body.getReader();
     let settled = false;
     let totalBytes = 0;
+    let totalTimedOut = false;
+    let reading = false;
+    let readRequested = false;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let totalTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const releaseReader = () => {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader already released.
+      }
+    };
 
     const clearIdleTimer = () => {
       if (idleTimer !== null) {
         clearTimeout(idleTimer);
         idleTimer = null;
       }
+    };
+
+    const clearTotalTimer = () => {
+      if (totalTimer !== null) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    };
+
+    const finishTimers = () => {
+      clearIdleTimer();
+      clearTotalTimer();
+      cleanupSignals();
     };
 
     const armIdleTimer = () => {
@@ -1322,26 +1353,12 @@ export class HnmoBridgeClient {
       idleTimer.unref?.();
     };
 
-    const finishTimers = () => {
-      clearIdleTimer();
-      cleanupSignals();
-    };
-
-    const nodeStream = new Readable({
-      read() {},
-      destroy(err, cb) {
-        if (!settled) {
-          settled = true;
-          controller.abort();
-          void reader.cancel(err ?? undefined).catch(() => {});
-          finishTimers();
-        }
-        cb(err);
-      },
-    });
-
     const raceWithBodyTimeout = async <R>(promise: Promise<R>): Promise<R> => {
       return await new Promise<R>((resolve, reject) => {
+        if (totalTimedOut) {
+          reject(new Error(`Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`));
+          return;
+        }
         if (bodyTimedOut) {
           reject(new Error(`Backup download body idle-timed out after ${bodyTimeoutMs}ms.`));
           return;
@@ -1349,9 +1366,11 @@ export class HnmoBridgeClient {
         const onAbort = () => {
           reject(
             new Error(
-              bodyTimedOut
-                ? `Backup download body idle-timed out after ${bodyTimeoutMs}ms.`
-                : 'Backup download aborted.',
+              totalTimedOut
+                ? `Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`
+                : bodyTimedOut
+                  ? `Backup download body idle-timed out after ${bodyTimeoutMs}ms.`
+                  : 'Backup download aborted.',
             ),
           );
         };
@@ -1369,25 +1388,41 @@ export class HnmoBridgeClient {
       });
     };
 
-    void (async () => {
+    let nodeStream: Readable;
+
+    const pump = async (): Promise<void> => {
+      if (reading || !readRequested || settled) {
+        return;
+      }
+      reading = true;
       try {
-        while (!settled) {
+        while (readRequested && !settled) {
+          readRequested = false;
           armIdleTimer();
           const { value, done } = await raceWithBodyTimeout(reader.read());
           clearIdleTimer();
+          if (settled) {
+            releaseReader();
+            return;
+          }
           if (done) {
             settled = true;
             finishTimers();
+            releaseReader();
             nodeStream.push(null);
             return;
           }
-          if (!value || value.byteLength === 0) continue;
+          if (!value || value.byteLength === 0) {
+            readRequested = true;
+            continue;
+          }
           totalBytes += value.byteLength;
           if (totalBytes > maxBytes) {
             settled = true;
             controller.abort();
             void reader.cancel().catch(() => {});
             finishTimers();
+            releaseReader();
             nodeStream.destroy(
               new HnmoBridgeError(
                 'INVALID_RESPONSE',
@@ -1398,50 +1433,99 @@ export class HnmoBridgeClient {
             );
             return;
           }
-          const ok = nodeStream.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-          if (!ok && !settled) {
-            await new Promise<void>((resolve) => {
-              const onDrain = () => {
-                nodeStream.off('close', onClose);
-                resolve();
-              };
-              const onClose = () => {
-                nodeStream.off('drain', onDrain);
-                resolve();
-              };
-              nodeStream.once('drain', onDrain);
-              nodeStream.once('close', onClose);
-            });
+          const wantMore = nodeStream.push(
+            Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+          );
+          if (wantMore) {
+            readRequested = true;
           }
         }
       } catch (err) {
-        if (settled) return;
+        if (settled) {
+          releaseReader();
+          return;
+        }
         settled = true;
         finishTimers();
-        const streamErr = bodyTimedOut
+        releaseReader();
+        const streamErr = totalTimedOut
           ? new HnmoBridgeError(
               'BRIDGE_UNREACHABLE',
-              `Backup download body timed out after ${bodyTimeoutMs}ms.`,
+              `Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`,
               path,
               504,
             )
-          : err instanceof HnmoBridgeError
-            ? err
-            : new HnmoBridgeError(
+          : bodyTimedOut
+            ? new HnmoBridgeError(
                 'BRIDGE_UNREACHABLE',
-                err instanceof Error ? err.message : 'Backup download stream failed.',
+                `Backup download body timed out after ${bodyTimeoutMs}ms.`,
                 path,
-                502,
-              );
+                504,
+              )
+            : err instanceof HnmoBridgeError
+              ? err
+              : new HnmoBridgeError(
+                  'BRIDGE_UNREACHABLE',
+                  err instanceof Error ? err.message : 'Backup download stream failed.',
+                  path,
+                  502,
+                );
         nodeStream.destroy(streamErr);
       } finally {
-        try {
-          reader.releaseLock();
-        } catch {
-          // Reader already released.
+        reading = false;
+        if (settled) {
+          releaseReader();
         }
       }
-    })();
+    };
+
+    nodeStream = new Readable({
+      read() {
+        readRequested = true;
+        void pump();
+      },
+      destroy(err, cb) {
+        if (!settled) {
+          settled = true;
+          controller.abort();
+          finishTimers();
+          void reader
+            .cancel(err ?? undefined)
+            .catch(() => {})
+            .finally(() => {
+              if (!reading) {
+                releaseReader();
+              }
+            });
+        }
+        cb(err);
+      },
+    });
+
+    totalTimer = setTimeout(() => {
+      if (settled) return;
+      totalTimedOut = true;
+      settled = true;
+      controller.abort();
+      finishTimers();
+      void reader
+        .cancel(new Error(`Backup download exceeded overall deadline of ${totalTimeoutMs}ms`))
+        .catch(() => {})
+        .finally(() => {
+          if (!reading) {
+            releaseReader();
+          }
+        });
+      nodeStream.destroy(
+        new HnmoBridgeError(
+          'BRIDGE_UNREACHABLE',
+          `Backup download exceeded overall deadline of ${totalTimeoutMs}ms.`,
+          path,
+          504,
+        ),
+      );
+    }, totalTimeoutMs);
+    totalTimer.unref?.();
 
     return {
       fileName: cleanFile,
