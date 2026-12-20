@@ -2,11 +2,19 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
 using Dktx.Helper.Core;
 using Dktx.Helper.Tray;
+using Org.BouncyCastle.Crypto.Generators;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+using Org.BouncyCastle.Security;
 using Xunit;
 
 namespace Dktx.Helper.Tray.Tests;
@@ -377,6 +385,202 @@ public sealed class HelperTraySecurityTests : IDisposable
         var diskText = await File.ReadAllTextAsync(vaultPath);
         Assert.DoesNotContain("BEGIN RSA PRIVATE KEY", diskText, StringComparison.Ordinal);
         Assert.Single(vault.ListKeys());
+    }
+
+    [Fact]
+    public async Task LoopbackServer_DeleteSshKey_RequiresConsentAndRefusesWhenDenied()
+    {
+        var dataDir = Path.Combine(_tempRoot, "hvr-delete-consent-test");
+        Directory.CreateDirectory(dataDir);
+        var protector = new TestMockProtector();
+        var vault = new LocalKeyVault(Path.Combine(dataDir, "keys.vault.json"), protector);
+        using var rsa = RSA.Create(2048);
+        var imported = vault.ImportKey("del-target-key", rsa.ExportRSAPrivateKeyPem());
+
+        const string pairingToken = "pair-delete-test-token-123456";
+        var allowDeleteConsent = false;
+        HelperConsentKind? lastConsentKind = null;
+
+        await using var server = new LoopbackServer(
+            port: 0,
+            vault: vault,
+            getPairingToken: () => pairingToken,
+            getOriginPolicy: () => new OriginPolicyOptions
+            {
+                AllowedOrigins = ["http://localhost:3410"],
+                AllowLoopbackOrigins = false,
+                AllowTailscaleHttpsOrigins = false,
+                AllowMissingOrigin = false,
+            },
+            requestConsentAsync: (req, _) =>
+            {
+                lastConsentKind = req.Kind;
+                return Task.FromResult(allowDeleteConsent);
+            },
+            launchRdpAsync: (_, _, _) => Task.CompletedTask,
+            hostKeyVerifier: _ => false);
+
+        server.Start();
+        using var http = new HttpClient();
+        var deleteUrl = $"http://127.0.0.1:{server.ListeningPort}/keys/delete";
+
+        // 1. Denied consent -> 403 and key stays in vault
+        using (var deniedReq = new HttpRequestMessage(HttpMethod.Post, deleteUrl))
+        {
+            deniedReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            deniedReq.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", pairingToken);
+            deniedReq.Content = new StringContent(
+                JsonSerializer.Serialize(new { id = imported.Id }),
+                Encoding.UTF8,
+                "application/json");
+            using var res = await http.SendAsync(deniedReq);
+            Assert.Equal(HttpStatusCode.Forbidden, res.StatusCode);
+            Assert.Equal(HelperConsentKind.DeleteSshKey, lastConsentKind);
+            Assert.Single(vault.ListKeys());
+        }
+
+        // 2. Approved consent -> 200 and key removed from vault
+        allowDeleteConsent = true;
+        using (var okReq = new HttpRequestMessage(HttpMethod.Post, deleteUrl))
+        {
+            okReq.Headers.TryAddWithoutValidation("Origin", "http://localhost:3410");
+            okReq.Headers.TryAddWithoutValidation("X-Dktx-Pairing-Token", pairingToken);
+            okReq.Content = new StringContent(
+                JsonSerializer.Serialize(new { id = imported.Id }),
+                Encoding.UTF8,
+                "application/json");
+            using var res = await http.SendAsync(okReq);
+            Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+            Assert.Empty(vault.ListKeys());
+        }
+    }
+
+    [Fact]
+    public async Task LoopbackServer_SshWebSocket_RequiresSignedServerTicketAndRejectsBrowserTargets()
+    {
+        var dataDir = Path.Combine(_tempRoot, "hvr-ssh-ticket-test");
+        Directory.CreateDirectory(dataDir);
+        var protector = new TestMockProtector();
+        var vault = new LocalKeyVault(Path.Combine(dataDir, "keys.vault.json"), protector);
+        using var rsa = RSA.Create(2048);
+        var imported = vault.ImportKey("ws-test-key", rsa.ExportRSAPrivateKeyPem());
+
+        var gen = new Ed25519KeyPairGenerator();
+        gen.Init(new Ed25519KeyGenerationParameters(new SecureRandom()));
+        var kp = gen.GenerateKeyPair();
+        var priv = (Ed25519PrivateKeyParameters)kp.Private;
+        var rawPub = ((Ed25519PublicKeyParameters)kp.Public).GetEncoded();
+        var spkiDer = new byte[Ed25519Verifier.SpkiHeader.Length + 32];
+        Buffer.BlockCopy(Ed25519Verifier.SpkiHeader, 0, spkiDer, 0, Ed25519Verifier.SpkiHeader.Length);
+        Buffer.BlockCopy(rawPub, 0, spkiDer, Ed25519Verifier.SpkiHeader.Length, 32);
+        var keyId = Convert.ToHexStringLower(SHA256.HashData(spkiDer).AsSpan(0, 8));
+
+        const string pairingToken = "pair-ws-ticket-test-token-123456";
+        HelperConsentRequest? observedConsent = null;
+
+        await using var server = new LoopbackServer(
+            port: 0,
+            vault: vault,
+            getPairingToken: () => pairingToken,
+            getOriginPolicy: () => new OriginPolicyOptions
+            {
+                AllowedOrigins = ["http://localhost:3410"],
+                AllowLoopbackOrigins = false,
+                AllowTailscaleHttpsOrigins = false,
+                AllowMissingOrigin = false,
+            },
+            requestConsentAsync: (req, _) =>
+            {
+                observedConsent = req;
+                // Deny actual SSH dial after ticket verification so no real TCP connect occurs in test
+                return Task.FromResult(false);
+            },
+            launchRdpAsync: (_, _, _) => Task.CompletedTask,
+            hostKeyVerifier: _ => false,
+            trustedTicketPublicKeys: new Dictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                [keyId] = rawPub,
+            });
+
+        server.Start();
+
+        async Task<string> ConnectAndReadErrorAsync(object initPayload)
+        {
+            using var ws = new ClientWebSocket();
+            ws.Options.SetRequestHeader("Origin", "http://localhost:3410");
+            var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var nonce = Guid.NewGuid().ToString("N");
+            var sig = PairingSecurity.ComputeWsConnectSignatureHex(pairingToken, "/ws/ssh", ts, nonce);
+            var uri = new Uri($"ws://127.0.0.1:{server.ListeningPort}/ws/ssh?ts={ts}&nonce={nonce}&sig={sig}");
+            await ws.ConnectAsync(uri, CancellationToken.None);
+            var json = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(initPayload));
+            await ws.SendAsync(json, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+            var buf = new byte[4096];
+            var r = await ws.ReceiveAsync(buf, CancellationToken.None);
+            return Encoding.UTF8.GetString(buf, 0, r.Count);
+        }
+
+        // 1. Browser supplying host/port/username/instanceId without server ticket must be rejected
+        var browserTargetErr = await ConnectAndReadErrorAsync(new
+        {
+            instanceId = "inst-browser",
+            host = "100.64.0.99",
+            port = 22,
+            username = "root",
+            keyId = imported.Id,
+        });
+        Assert.Contains("must not be supplied by the browser", browserTargetErr, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(observedConsent);
+
+        // 2. Signed ticket with server-chosen host passes validation and reaches tray consent with server host
+        var nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var claims = new HelperSshTicketClaims
+        {
+            Version = 1,
+            Jti = "ws-jti-1",
+            KeyId = keyId,
+            SubjectUserId = "u-1",
+            LoginName = "operator1",
+            Role = "Operator",
+            InstanceId = "inst-srv-1",
+            DisplayName = "server-chosen-box",
+            Host = "100.64.10.77",
+            Port = 2222,
+            Username = "opc",
+            IssuedAtUnixSeconds = nowSec,
+            ExpiresAtUnixSeconds = nowSec + 60,
+        };
+        static string B64Url(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var payloadB64 = B64Url(JsonSerializer.SerializeToUtf8Bytes(claims));
+        var msg = Encoding.UTF8.GetBytes($"{HelperSshTicketValidator.TicketSignDomain}{payloadB64}");
+        var signer = new Ed25519Signer();
+        signer.Init(true, priv);
+        signer.BlockUpdate(msg, 0, msg.Length);
+        var ticket = $"{payloadB64}.{B64Url(signer.GenerateSignature())}";
+
+        var validErr = await ConnectAndReadErrorAsync(new
+        {
+            ticket,
+            keyId = imported.Id,
+            cols = 100,
+            rows = 30,
+        });
+        Assert.NotNull(observedConsent);
+        Assert.Equal("100.64.10.77", observedConsent!.Host);
+        Assert.Equal(2222, observedConsent.Port);
+        Assert.Equal("opc", observedConsent.Username);
+        Assert.Equal("inst-srv-1", observedConsent.InstanceId);
+        Assert.Contains("denied", validErr, StringComparison.OrdinalIgnoreCase);
+
+        // 3. Replaying the same ticket is blocked before consent
+        observedConsent = null;
+        var replayErr = await ConnectAndReadErrorAsync(new
+        {
+            ticket,
+            keyId = imported.Id,
+        });
+        Assert.Null(observedConsent);
+        Assert.Contains("already been used", replayErr, StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class StubHnmoProbeHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)

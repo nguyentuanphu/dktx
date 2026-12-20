@@ -18,6 +18,7 @@ import { SlidingRateLimiter } from './security/rateLimit.js';
 import { AlertEngine } from './services/alertEngine.js';
 import { HnmoBridgeClient } from './services/hnmoBridge.js';
 import { SafetyLockManager } from './services/safetyLock.js';
+import { HelperSshTicketService } from './services/helperTicket.js';
 import {
   attachSshTunnelWebSocket,
   SshTicketService,
@@ -131,6 +132,10 @@ export function createApp(
   );
 
   const sshTickets = new SshTicketService();
+  const helperSshTickets = new HelperSshTicketService({
+    kvConfig: repos.kvConfig,
+    publicKeySnapshotPath: path.join(config.dataDir, 'helper-ticket-public.json'),
+  });
   const loginLimiter = new SlidingRateLimiter();
   const stepUpLimiter = new SlidingRateLimiter();
 
@@ -143,6 +148,7 @@ export function createApp(
     safetyLocks,
     hnmoBridge,
     sshTickets,
+    helperSshTickets,
     loginLimiter,
     stepUpLimiter,
   };
@@ -181,6 +187,14 @@ export function createApp(
       ok: true,
       service: 'dktx-control-plane',
       timeUtc: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/helper-ticket-public-key', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      ...helperSshTickets.getPublicKeyInfo(),
     });
   });
 

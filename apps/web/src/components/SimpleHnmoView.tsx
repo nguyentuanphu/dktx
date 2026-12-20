@@ -262,11 +262,11 @@ export function SimpleHnmoView({
     try {
       if (pendingAction.kind === 'pair') {
         await api.pairHnmo(
+          selectedInstance.id,
           {
-            instanceId: selectedInstance.id,
             bridgeBaseUrl: pendingAction.bridgeBaseUrl,
-            code: pendingAction.code,
-            name: pendingAction.deviceName,
+            pairingCode: pendingAction.code,
+            deviceName: pendingAction.deviceName,
             enabled: true,
           },
           proof,
@@ -405,10 +405,29 @@ export function SimpleHnmoView({
                       {selectedLink.pairedRole ?? 'Operator'})
                     </div>
                   </div>
-                  <span className={`dktx-badge ${status?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
-                    {status?.healthy ? bi('🟢 Bình thường', '🟢 Online') : bi('Cần xem', 'Check')}
+                  <span className={`dktx-badge ${selectedLink.rePairRequired ? 'dktx-badge-warn' : status?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
+                    {selectedLink.rePairRequired
+                      ? bi('⚠ Cần ghép lại', '⚠ Re-pair')
+                      : status?.healthy
+                        ? bi('🟢 Bình thường', '🟢 Online')
+                        : bi('Cần xem', 'Check')}
                   </span>
                 </div>
+
+                {selectedLink.rePairRequired && (
+                  <div className="dktx-alert-banner dktx-alert-warning" role="alert">
+                    <div>
+                      <strong>{bi('Cần ghép nối lại thiết bị HNMO:', 'HNMO Re-pair Needed:')}</strong>{' '}
+                      <span>
+                        {selectedLink.rePairReason ||
+                          bi(
+                            'Liên kết cũ hoặc địa chỉ Bridge đã thay đổi. Vui lòng tạo mã ghép nối 1 lần mới ở mục bên dưới.',
+                            'Legacy link or Bridge URL changed. Generate a new one-time pairing code below.',
+                          )}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Host Window Pills */}
                 {(status?.maintenance || status?.weekendBoost || scheduled?.active) && (
@@ -702,7 +721,7 @@ export function SimpleHnmoView({
                 ? bi('🔑 Ghép nối lại / Đổi thiết bị HNMO', '🔑 Re-pair HNMO Device')
                 : bi('🔑 Ghép nối với HNMO (Mã 1 lần hoặc QR)', '🔑 Pair with HNMO (Code or QR)')
             }
-            defaultExpanded={!selectedLink}
+            defaultExpanded={!selectedLink || Boolean(selectedLink.rePairRequired)}
           >
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button

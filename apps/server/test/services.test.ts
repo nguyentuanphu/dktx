@@ -28,6 +28,7 @@ import {
   HnmoBridgeError,
 } from '../src/services/hnmoBridge.js';
 import { SafetyLockManager } from '../src/services/safetyLock.js';
+import { HelperSshTicketService } from '../src/services/helperTicket.js';
 import {
   attachSshTunnelWebSocket,
   SshTicketService,
@@ -1446,5 +1447,129 @@ test('fetchAndAuditTailscaleAcl queries tailnet ACL API with Bearer token and re
     );
   } finally {
     await new Promise<void>((resolve) => stubServer.close(() => resolve()));
+  }
+});
+
+test('SyncWorker suggests discovered OCI regions without silently mutating account.regions or homeRegion', async () => {
+  const { db, repos, config } = createTestRepos();
+  try {
+    const account = repos.oracleAccounts.createAccount({
+      label: 'Primary OCI Account',
+      tenancyOcid: 'ocid1.tenancy.oc1..regiontest001',
+      userOcid: 'ocid1.user.oc1..regiontest001',
+      homeRegion: 'ap-singapore-1',
+      regions: ['ap-singapore-1'],
+      keyFingerprint: 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99',
+      providerMode: 'sandbox_mock',
+    });
+
+    const alertEngine = new AlertEngine(repos, config, {
+      sendNotification: async () => ({ statusCode: 201, body: '', headers: {} }),
+    });
+    const hnmoBridge = new HnmoBridgeClient({ mockMode: true });
+    const worker = new SyncWorker(repos, alertEngine, hnmoBridge, repos.audit, 60_000, {
+      providerFactory: () => ({
+        async syncAccount() {
+          return {
+            compartments: [{ id: 'comp-root', name: 'root', lifecycleState: 'ACTIVE' }],
+            instances: [],
+            usage: {
+              periodStart: '2026-12-01T00:00:00.000Z',
+              periodEnd: '2026-12-21T00:00:00.000Z',
+              totalCostUsd: 0,
+              forecastMonthEndUsd: 0,
+              currency: 'USD',
+              ampereOcpuHoursUsed: 0,
+              ampereGbHoursUsed: 0,
+              amdMicroCountUsed: 0,
+              blockStorageGbUsed: 0,
+              volumeBackupsCountUsed: 0,
+              outboundEgressGbUsed: 0,
+              quota: DEFAULT_ALWAYS_FREE_QUOTA,
+              usageSource: 'sandbox_mock',
+            },
+            discoveredRegions: ['ap-singapore-1', 'ap-sydney-1'],
+            detectedHomeRegion: 'ap-sydney-1',
+          };
+        },
+      }),
+    });
+
+    const summary = await worker.syncAllEnabledAccounts();
+    assert.equal(summary.succeeded, 1);
+
+    const afterSync = repos.oracleAccounts.getAccountById(account.id)!;
+    assert.deepEqual(afterSync.regions, ['ap-singapore-1']);
+    assert.equal(afterSync.homeRegion, 'ap-singapore-1');
+
+    const storedSuggestion = JSON.parse(
+      repos.kvConfig.get(`region_suggestion:${account.id}`) ?? 'null',
+    ) as { missingRegions: string[]; suggestedHomeRegion: string | null } | null;
+    assert.ok(storedSuggestion);
+    assert.deepEqual(storedSuggestion.missingRegions, ['ap-sydney-1']);
+    assert.equal(storedSuggestion.suggestedHomeRegion, 'ap-sydney-1');
+
+    const alerts = repos.alerts.listAlerts({ unacknowledgedOnly: true });
+    assert.ok(alerts.some((a) => a.category === 'region_discovery' && a.oracleAccountId === account.id));
+  } finally {
+    db.close();
+  }
+});
+
+test('HelperSshTicketService issues Ed25519-signed tickets bound to private-mesh hosts and rejects tampering', () => {
+  const { db, repos } = createTestRepos();
+  try {
+    let fakeNow = 1_750_000_000_000;
+    const svc = new HelperSshTicketService({
+      kvConfig: repos.kvConfig,
+      ttlMs: 45_000,
+      nowMs: () => fakeNow,
+    });
+
+    assert.throws(
+      () =>
+        svc.issue({
+          userId: 'u-1',
+          loginName: 'admin',
+          role: 'Administrator',
+          instanceId: 'inst-pub',
+          displayName: 'public-box',
+          host: '198.51.100.12',
+          port: 22,
+          username: 'ubuntu',
+        }),
+      /non-private-mesh/,
+    );
+
+    const issued = svc.issue({
+      userId: 'u-1',
+      loginName: 'admin',
+      role: 'Administrator',
+      instanceId: 'inst-1',
+      displayName: 'hnmo-linux',
+      host: '100.64.0.22',
+      port: 22,
+      username: 'opc',
+    });
+    assert.match(issued.keyId, /^[0-9a-f]{16}$/);
+    const claims = svc.verify(issued.ticket);
+    assert.ok(claims);
+    assert.equal(claims.host, '100.64.0.22');
+    assert.equal(claims.username, 'opc');
+
+    // Tampered payload fails verification
+    const [p, s] = issued.ticket.split('.');
+    const alteredPayload = Buffer.from(
+      JSON.stringify({ ...claims, host: '100.64.0.99' }),
+      'utf8',
+    ).toString('base64url');
+    assert.equal(svc.verify(`${alteredPayload}.${s}`), null);
+    assert.ok(svc.verify(`${p}.${s}`));
+
+    // Expiry fails verification
+    fakeNow += 46_000;
+    assert.equal(svc.verify(issued.ticket), null);
+  } finally {
+    db.close();
   }
 });

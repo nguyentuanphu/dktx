@@ -3222,3 +3222,192 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
     }
   });
 });
+
+describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region Apply)', () => {
+  let tmpDir: string;
+  let ctx: DktxAppContext;
+  let baseUrl: string;
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-simple-sec-test-'));
+    ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      rpId: '127.0.0.1',
+      rpOrigin: 'http://127.0.0.1',
+      cookieSecure: false,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('requires 2FA for helper-ssh-ticket, ignores browser-supplied target, and audits applied region suggestions', async () => {
+    const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+    const jar = new CookieJar();
+    const bootRes = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      jar,
+      body: {
+        loginName: 'secadmin',
+        password: 'TestSecAdmin!2026',
+        setupToken,
+      },
+    });
+    assert.equal(bootRes.status, 201, bootRes.rawText);
+
+    const setupTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar,
+    });
+    assert.equal(setupTotp.status, 200);
+    const wallet = new TotpWallet(setupTotp.data.secret);
+    const verifyTotp = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar,
+      body: { code: wallet.nextCode() },
+    });
+    assert.equal(verifyTotp.status, 200);
+
+    const seedRes = await apiRequest(baseUrl, '/api/accounts/seed-sandbox', {
+      method: 'POST',
+      jar,
+      body: { stepUp: { totpCode: wallet.nextCode(), typedConfirmation: 'sandbox' } },
+    });
+    assert.equal(seedRes.status, 201, seedRes.rawText);
+
+    const dashRes = await apiRequest<DashboardSummary>(baseUrl, '/api/dashboard', { jar });
+    assert.equal(dashRes.status, 200);
+    const linuxInst = dashRes.data.instances.find((i) => i.osType === 'linux')!;
+    const acc = dashRes.data.accounts[0]!;
+
+    // 1. Public key endpoint exposes non-secret Ed25519 SPKI PEM + keyId
+    const pubKeyRes = await apiRequest<{ ok: boolean; keyId: string; publicKeyPem: string }>(
+      baseUrl,
+      '/api/helper-ticket-public-key',
+    );
+    assert.equal(pubKeyRes.status, 200);
+    assert.match(pubKeyRes.data.keyId, /^[0-9a-f]{16}$/);
+    assert.match(pubKeyRes.data.publicKeyPem, /BEGIN PUBLIC KEY/);
+
+    // 2. Helper SSH ticket refuses missing 2FA step-up
+    const noStepUp = await apiRequest(baseUrl, `/api/instances/${linuxInst.id}/helper-ssh-ticket`, {
+      method: 'POST',
+      jar,
+      body: { host: '198.51.100.99', port: 9999, username: 'attacker' },
+    });
+    assert.equal(noStepUp.status, 428);
+
+    const createRegRes = await apiRequest(baseUrl, '/api/users', {
+      method: 'POST',
+      jar,
+      body: {
+        loginName: 'regionadmin',
+        password: 'TestRegionAdmin!2026',
+        role: 'Administrator',
+        stepUp: { totpCode: wallet.nextCode() },
+      },
+    });
+    assert.equal(createRegRes.status, 201, createRegRes.rawText);
+    const regJar = new CookieJar();
+    const loginRegRes = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      jar: regJar,
+      body: {
+        loginName: 'regionadmin',
+        password: 'TestRegionAdmin!2026',
+        deviceLabel: 'regionadmin-agent',
+      },
+    });
+    assert.equal(loginRegRes.status, 200);
+    const setupRegTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar: regJar,
+    });
+    assert.equal(setupRegTotp.status, 200);
+    const regWallet = new TotpWallet(setupRegTotp.data.secret);
+    const verifyRegTotp = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar: regJar,
+      body: { code: regWallet.nextCode() },
+    });
+    assert.equal(verifyRegTotp.status, 200);
+    const regAdmin = { jar: regJar, wallet: regWallet };
+
+    // 3. Valid 2FA issues signed ticket with SERVER-CHOSEN host/port/username, ignoring spoofed body target
+    const ticketRes = await apiRequest<{
+      ticket: string;
+      keyId: string;
+      connectInfo: { instanceId: string; host: string; port: number; username: string };
+    }>(baseUrl, `/api/instances/${linuxInst.id}/helper-ssh-ticket`, {
+      method: 'POST',
+      jar: regAdmin.jar,
+      body: {
+        host: '198.51.100.99',
+        port: 9999,
+        username: 'attacker',
+        instanceId: 'other-id',
+        stepUp: { totpCode: regAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(ticketRes.status, 200, ticketRes.rawText);
+    assert.equal(ticketRes.data.keyId, pubKeyRes.data.keyId);
+    assert.equal(ticketRes.data.connectInfo.instanceId, linuxInst.id);
+    assert.notEqual(ticketRes.data.connectInfo.host, '198.51.100.99');
+    assert.equal(ticketRes.data.connectInfo.username, linuxInst.sshUsername);
+
+    const auditEntries = ctx.repos.audit.list(50).entries;
+    assert.ok(
+      auditEntries.some(
+        (e) => e.operation === 'instance:helper_ssh_ticket' && e.targetId === linuxInst.id,
+      ),
+    );
+
+    // 4. Region suggestion surfaced non-destructively until audited step-up apply clears it
+    ctx.repos.kvConfig.set(
+      `region_suggestion:${acc.id}`,
+      JSON.stringify({
+        suggestedRegions: [acc.homeRegion, 'ap-tokyo-1'],
+        suggestedHomeRegion: null,
+        missingRegions: ['ap-tokyo-1'],
+        detectedAt: new Date().toISOString(),
+      }),
+      false,
+    );
+    const listBefore = await apiRequest<{ accounts: OracleAccountSummary[] }>(baseUrl, '/api/accounts', { jar });
+    const accView = listBefore.data.accounts.find((a) => a.id === acc.id)!;
+    assert.deepEqual(accView.regionSuggestion?.missingRegions, ['ap-tokyo-1']);
+
+    const applyRes = await apiRequest<{ account: OracleAccountSummary }>(
+      baseUrl,
+      `/api/accounts/${acc.id}/discover-regions`,
+      {
+        method: 'POST',
+        jar: regAdmin.jar,
+        body: {
+          apply: true,
+          stepUp: {
+            totpCode: regAdmin.wallet.nextCode(),
+            typedConfirmation: acc.label,
+          },
+        },
+      },
+    );
+    assert.equal(applyRes.status, 200, applyRes.rawText);
+    assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), null);
+    assert.ok(
+      ctx.repos.audit
+        .list(50)
+        .entries.some((e) => e.operation === 'oci.account.regions_apply' && e.targetId === acc.id),
+    );
+  });
+});

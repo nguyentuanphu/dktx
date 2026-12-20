@@ -35,7 +35,8 @@ export interface SyncWorkerRepositories {
     | 'replaceVolumes'
   >;
   accountUsages: Pick<DktxRepositories['accountUsages'], 'upsertUsage'>;
-  alerts: Partial<Pick<DktxRepositories['alerts'], 'getAlertRules'>>;
+  alerts: Partial<Pick<DktxRepositories['alerts'], 'getAlertRules' | 'createAlert' | 'hasRecentUnackedAlert'>>;
+  kvConfig?: Partial<Pick<DktxRepositories['kvConfig'], 'get' | 'set' | 'delete'>>;
   hnmoLinks: Pick<
     DktxRepositories['hnmoLinks'],
     'getDecryptedCredentials' | 'getDecryptedHostToken' | 'updatePollResult'
@@ -175,13 +176,57 @@ export class SyncWorker {
         quota: account.quota,
       });
 
-      if (synced.discoveredRegions && synced.discoveredRegions.length > account.regions.length) {
-        this.repos.oracleAccounts.updateAccount?.(account.id, {
-          regions: synced.discoveredRegions,
-          ...(synced.detectedHomeRegion && synced.detectedHomeRegion !== account.homeRegion
-            ? { homeRegion: synced.detectedHomeRegion }
-            : {}),
-        });
+      const discoveredRegions = Array.from(
+        new Set(
+          (synced.discoveredRegions ?? [])
+            .map((r) => r.trim().toLowerCase())
+            .filter(Boolean),
+        ),
+      );
+      const missingRegions = discoveredRegions.filter((r) => !account.regions.includes(r));
+      const suggestedHomeRegion =
+        synced.detectedHomeRegion && synced.detectedHomeRegion !== account.homeRegion
+          ? synced.detectedHomeRegion
+          : null;
+
+      if (missingRegions.length > 0 || suggestedHomeRegion) {
+        const suggestionKey = `region_suggestion:${account.id}`;
+        const suggestion = {
+          suggestedRegions: Array.from(new Set([...account.regions, ...missingRegions])),
+          suggestedHomeRegion,
+          missingRegions,
+          detectedAt: new Date().toISOString(),
+        };
+        this.repos.kvConfig?.set?.(suggestionKey, JSON.stringify(suggestion), false);
+
+        const dedupeKey = `region-suggestion:${account.id}`;
+        const alreadyAlerted = this.repos.alerts.hasRecentUnackedAlert?.(dedupeKey, 360) ?? false;
+        if (!alreadyAlerted) {
+          this.repos.alerts.createAlert?.({
+            category: 'region_discovery',
+            severity: 'info',
+            oracleAccountId: account.id,
+            title: `OCI region suggestion for ${account.label}`,
+            message:
+              `Detected ${missingRegions.length > 0 ? `unmonitored region(s): ${missingRegions.join(', ')}` : 'a home region update'}${suggestedHomeRegion ? ` (home region: ${suggestedHomeRegion})` : ''}. Review and apply via POST /api/accounts/${account.id}/discover-regions with 2FA step-up.`,
+            dedupeKey,
+          });
+          this.auditLogger.log({
+            actorLoginName: 'system:sync-worker',
+            actorRole: 'Administrator',
+            sourceIp: '127.0.0.1',
+            operation: 'oci.account.regions_suggested',
+            targetType: 'oracle_account',
+            targetId: account.id,
+            outcome: 'success',
+            details: {
+              missingRegions,
+              suggestedHomeRegion,
+            },
+          });
+        }
+      } else {
+        this.repos.kvConfig?.delete?.(`region_suggestion:${account.id}`);
       }
 
       this.repos.oracleAccounts.upsertCompartments(account.id, synced.compartments);

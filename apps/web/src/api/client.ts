@@ -27,6 +27,7 @@ import {
   type HelperKeyMetadata,
   type HelperRdpLaunchRequest,
   type HelperSshConnectRequest,
+  type HelperSshTicketResponse,
   type HnmoControlStatus,
   type HnmoLinkSummary,
   type HvrUpdateStatus,
@@ -1009,6 +1010,20 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async createHelperSshTicket(
+      id: string,
+      stepUp: StepUpProof,
+    ): Promise<HelperSshTicketResponse> {
+      const { data } = await request<HelperSshTicketResponse>(
+        `/api/instances/${encodeURIComponent(id)}/helper-ssh-ticket`,
+        {
+          method: 'POST',
+          body: { stepUp },
+        },
+      );
+      return data;
+    },
+
     async rdpLaunchIntent(
       id: string,
       input: { fullScreen?: boolean },
@@ -1128,26 +1143,6 @@ export function createApiClient(options: ApiClientOptions = {}) {
       });
       const rec = asRecord(data);
       return (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary);
-    },
-
-    async pairHnmo(
-      input: {
-        instanceId?: string;
-        bridgeBaseUrl: string;
-        code: string;
-        name?: string;
-        enabled?: boolean;
-      },
-      stepUp?: StepUpProof,
-    ): Promise<{ link: HnmoLinkSummary; pairedDevice: unknown }> {
-      const targetUrl = input.instanceId
-        ? `/api/hnmo/${encodeURIComponent(input.instanceId)}/pair`
-        : '/api/hnmo/pair';
-      const { data } = await request<{ link: HnmoLinkSummary; pairedDevice: unknown }>(targetUrl, {
-        method: 'POST',
-        body: stepUp ? { ...input, stepUp } : input,
-      });
-      return data;
     },
 
     async getHnmoV2Status(instanceId: string): Promise<ControlV2StatusResponse> {
@@ -1511,15 +1506,9 @@ export function createHelperBridge(
     },
 
     getSshWsUrl(req: HelperSshConnectRequest): string {
-      assertPrivateTarget(req.host);
       const wsBase = normalizedBase.replace(/^http/, 'ws');
-      const qs = new URLSearchParams({
-        instanceId: req.instanceId,
-        displayName: req.displayName,
-        host: req.host,
-        port: String(req.port),
-        username: req.username,
-      });
+      const qs = new URLSearchParams();
+      if (req.ticket) qs.set('ticket', req.ticket);
       if (req.keyId) qs.set('keyId', req.keyId);
       if (req.cols) qs.set('cols', String(req.cols));
       if (req.rows) qs.set('rows', String(req.rows));

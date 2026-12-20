@@ -16,6 +16,8 @@ public enum HelperConsentKind
     Rdp,
     Ssh,
     ImportSshKey,
+    DeleteSshKey,
+    TrustServerTicketKey,
     AdminTunnel,
     SelfUpdate,
     EraseLocalData,
@@ -62,6 +64,9 @@ public sealed class LoopbackServer : IAsyncDisposable
     private readonly Func<FolderSecurityReport>? _getFolderSecurity;
     private readonly Func<FolderSecurityReport>? _fixFolderSecurity;
     private readonly Func<CancellationToken, Task<(bool Ok, string Message)>>? _eraseLocalDataAsync;
+    private readonly Func<string, string?, CancellationToken, Task<byte[]?>>? _resolveTicketPublicKeyAsync;
+    private readonly IReadOnlyDictionary<string, byte[]>? _trustedTicketPublicKeys;
+    private readonly HelperSshTicketValidator _ticketValidator = new();
     private readonly bool _allowLoopbackMeshForTests;
     private readonly Action<string>? _log;
     private readonly ConcurrentDictionary<string, SshPortForwardTunnel> _activeAdminTunnels = new(StringComparer.OrdinalIgnoreCase);
@@ -85,7 +90,9 @@ public sealed class LoopbackServer : IAsyncDisposable
         Func<string, CancellationToken, Task<(bool Ok, string Message, string? RestartVersion)>>? applyUpdateAsync = null,
         Func<FolderSecurityReport>? getFolderSecurity = null,
         Func<FolderSecurityReport>? fixFolderSecurity = null,
-        Func<CancellationToken, Task<(bool Ok, string Message)>>? eraseLocalDataAsync = null)
+        Func<CancellationToken, Task<(bool Ok, string Message)>>? eraseLocalDataAsync = null,
+        Func<string, string?, CancellationToken, Task<byte[]?>>? resolveTicketPublicKeyAsync = null,
+        IReadOnlyDictionary<string, byte[]>? trustedTicketPublicKeys = null)
     {
         if (port is < 0 or > 65535)
         {
@@ -107,6 +114,8 @@ public sealed class LoopbackServer : IAsyncDisposable
         _getFolderSecurity = getFolderSecurity;
         _fixFolderSecurity = fixFolderSecurity;
         _eraseLocalDataAsync = eraseLocalDataAsync;
+        _resolveTicketPublicKeyAsync = resolveTicketPublicKeyAsync;
+        _trustedTicketPublicKeys = trustedTicketPublicKeys;
     }
 
     public int ListeningPort { get; private set; }
@@ -657,7 +666,32 @@ public sealed class LoopbackServer : IAsyncDisposable
             return;
         }
 
-        var deleted = _vault.DeleteKey(payload.Id);
+        var cleanId = payload.Id.Trim();
+        var keyMeta = _vault.ListKeys().FirstOrDefault(k => string.Equals(k.Id, cleanId, StringComparison.Ordinal));
+        if (keyMeta is null)
+        {
+            await WriteJsonAsync(stream, 404, new { ok = false, error = "SSH key was not found in local vault." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var consent = await _requestConsentAsync(
+            new HelperConsentRequest(
+                HelperConsentKind.DeleteSshKey,
+                allowedOrigin ?? "local",
+                $"{keyMeta.Label} ({keyMeta.FingerprintSha256})",
+                "127.0.0.1",
+                ListeningPort,
+                Environment.UserName,
+                keyMeta.Id),
+            ct).ConfigureAwait(false);
+
+        if (!consent)
+        {
+            await WriteJsonAsync(stream, 403, new { ok = false, error = "User denied deleting local SSH key." }, allowedOrigin, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var deleted = _vault.DeleteKey(keyMeta.Id);
         await WriteJsonAsync(stream, deleted ? 200 : 404, new { ok = deleted }, allowedOrigin, ct).ConfigureAwait(false);
     }
 
@@ -880,46 +914,109 @@ public sealed class LoopbackServer : IAsyncDisposable
 
         using var ws = WebSocket.CreateFromStream(wsStream, isServer: true, subProtocol: selectedSubprotocol, keepAliveInterval: TimeSpan.FromSeconds(30));
 
-        var connectReq = ParseSshRequestFromQuery(req.Query);
+        if (req.Query.ContainsKey("host") ||
+            req.Query.ContainsKey("port") ||
+            req.Query.ContainsKey("username") ||
+            req.Query.ContainsKey("instanceId"))
+        {
+            await CloseWsWithErrorAsync(
+                ws,
+                "SSH target fields (host/port/username/instanceId) must not be supplied in URL query parameters; use a server-signed SSH ticket.",
+                ct).ConfigureAwait(false);
+            return;
+        }
+
+        string? rawTicket = req.Query.TryGetValue("ticket", out var qTicket) && !string.IsNullOrWhiteSpace(qTicket)
+            ? qTicket.Trim()
+            : null;
+        string? selectedKeyId = req.Query.TryGetValue("keyId", out var qKey) && !string.IsNullOrWhiteSpace(qKey)
+            ? qKey.Trim()
+            : null;
+        int cols = req.Query.TryGetValue("cols", out var rawCols) && int.TryParse(rawCols, out var qc) ? qc : 120;
+        int rows = req.Query.TryGetValue("rows", out var rawRows) && int.TryParse(rawRows, out var qr) ? qr : 36;
         string? ephemeralSecret = null;
 
-        if (connectReq is null)
+        var initFrame = await ReadFirstTextMessageAsync(ws, ct).ConfigureAwait(false);
+        if (initFrame is null)
         {
-            var initFrame = await ReadFirstTextMessageAsync(ws, ct).ConfigureAwait(false);
-            if (initFrame is null)
-            {
-                await CloseWsWithErrorAsync(ws, "Expected initial SSH connect JSON message.", ct).ConfigureAwait(false);
-                return;
-            }
-
-            try
-            {
-                var initPayload = JsonSerializer.Deserialize<SshWsInitMessage>(initFrame, JsonOptions);
-                if (initPayload is null)
-                {
-                    await CloseWsWithErrorAsync(ws, "Invalid SSH connect payload.", ct).ConfigureAwait(false);
-                    return;
-                }
-
-                connectReq = new HelperSshConnectRequest
-                {
-                    InstanceId = initPayload.InstanceId ?? string.Empty,
-                    DisplayName = initPayload.DisplayName ?? string.Empty,
-                    Host = initPayload.Host ?? string.Empty,
-                    Port = initPayload.Port is > 0 ? initPayload.Port.Value : 22,
-                    Username = initPayload.Username ?? string.Empty,
-                    KeyId = initPayload.KeyId,
-                    Cols = initPayload.Cols ?? 120,
-                    Rows = initPayload.Rows ?? 36,
-                };
-                ephemeralSecret = initPayload.Password;
-            }
-            catch (JsonException)
-            {
-                await CloseWsWithErrorAsync(ws, "Malformed SSH connect JSON message.", ct).ConfigureAwait(false);
-                return;
-            }
+            await CloseWsWithErrorAsync(ws, "Expected initial SSH connect JSON message with server ticket.", ct).ConfigureAwait(false);
+            return;
         }
+
+        try
+        {
+            var initPayload = JsonSerializer.Deserialize<SshWsInitMessage>(initFrame, JsonOptions);
+            if (initPayload is null)
+            {
+                await CloseWsWithErrorAsync(ws, "Invalid SSH connect payload.", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(initPayload.Host) ||
+                initPayload.Port.HasValue ||
+                !string.IsNullOrWhiteSpace(initPayload.Username) ||
+                !string.IsNullOrWhiteSpace(initPayload.InstanceId) ||
+                !string.IsNullOrWhiteSpace(initPayload.DisplayName))
+            {
+                await CloseWsWithErrorAsync(
+                    ws,
+                    "SSH target fields (host/port/username/instanceId) must not be supplied by the browser; use a server-signed SSH ticket.",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(initPayload.Ticket))
+            {
+                rawTicket = initPayload.Ticket.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(initPayload.KeyId))
+            {
+                selectedKeyId = initPayload.KeyId.Trim();
+            }
+
+            if (initPayload.Cols.HasValue)
+            {
+                cols = initPayload.Cols.Value;
+            }
+
+            if (initPayload.Rows.HasValue)
+            {
+                rows = initPayload.Rows.Value;
+            }
+
+            ephemeralSecret = initPayload.Password;
+        }
+        catch (JsonException)
+        {
+            await CloseWsWithErrorAsync(ws, "Malformed SSH connect JSON message.", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var ticketValidation = await _ticketValidator.ValidateAndConsumeAsync(
+            rawTicket,
+            (keyId, token) => ResolveTicketPublicKeyAsync(keyId, allowedOrigin, token),
+            _allowLoopbackMeshForTests,
+            ct).ConfigureAwait(false);
+
+        if (!ticketValidation.Valid || ticketValidation.Claims is null)
+        {
+            await CloseWsWithErrorAsync(ws, ticketValidation.Error ?? "Invalid server SSH ticket.", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var claims = ticketValidation.Claims;
+        var connectReq = new HelperSshConnectRequest
+        {
+            InstanceId = claims.InstanceId,
+            DisplayName = claims.DisplayName,
+            Host = claims.Host,
+            Port = claims.Port,
+            Username = claims.Username,
+            KeyId = selectedKeyId,
+            Cols = cols,
+            Rows = rows,
+        };
 
         var endpoint = TailscaleGuard.ValidateEndpoint(connectReq.Host, connectReq.Port, _allowLoopbackMeshForTests);
         if (!endpoint.Valid || endpoint.NormalizedHost is null)
@@ -1065,27 +1162,24 @@ public sealed class LoopbackServer : IAsyncDisposable
         return false;
     }
 
-    private static HelperSshConnectRequest? ParseSshRequestFromQuery(Dictionary<string, string> query)
+    private Task<byte[]?> ResolveTicketPublicKeyAsync(
+        string keyId,
+        string? allowedOrigin,
+        CancellationToken ct)
     {
-        if (!query.TryGetValue("host", out var host) || string.IsNullOrWhiteSpace(host))
+        if (_trustedTicketPublicKeys is not null &&
+            _trustedTicketPublicKeys.TryGetValue(keyId, out var preConfigured) &&
+            preConfigured.Length == 32)
         {
-            return null;
+            return Task.FromResult<byte[]?>(preConfigured);
         }
 
-        var port = query.TryGetValue("port", out var rawPort) && int.TryParse(rawPort, out var p) ? p : 22;
-        var cols = query.TryGetValue("cols", out var rawCols) && int.TryParse(rawCols, out var c) ? c : 120;
-        var rows = query.TryGetValue("rows", out var rawRows) && int.TryParse(rawRows, out var r) ? r : 36;
-        return new HelperSshConnectRequest
+        if (_resolveTicketPublicKeyAsync is not null)
         {
-            InstanceId = query.GetValueOrDefault("instanceId", string.Empty),
-            DisplayName = query.GetValueOrDefault("displayName", string.Empty),
-            Host = host,
-            Port = port,
-            Username = query.GetValueOrDefault("username", string.Empty),
-            KeyId = query.TryGetValue("keyId", out var k) && !string.IsNullOrWhiteSpace(k) ? k : null,
-            Cols = cols,
-            Rows = rows,
-        };
+            return _resolveTicketPublicKeyAsync(keyId, allowedOrigin, ct);
+        }
+
+        return Task.FromResult<byte[]?>(null);
     }
 
     private static async Task<string?> ReadFirstTextMessageAsync(WebSocket ws, CancellationToken ct)
@@ -1357,6 +1451,7 @@ public sealed class LoopbackServer : IAsyncDisposable
         [property: JsonPropertyName("password")] string? Password);
 
     private sealed record SshWsInitMessage(
+        [property: JsonPropertyName("ticket")] string? Ticket,
         [property: JsonPropertyName("instanceId")] string? InstanceId,
         [property: JsonPropertyName("displayName")] string? DisplayName,
         [property: JsonPropertyName("host")] string? Host,

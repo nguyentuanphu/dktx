@@ -489,22 +489,40 @@ export function SimpleRemoteConnect({
     setErr(null);
     setNotice(null);
     const token = helperPairingToken.trim();
-    if (helperPairedReady && token.length >= 16 && selectedHelperKeyId) {
-      await fetch(`http://127.0.0.1:${helperPort}/keys/delete`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Dktx-Pairing-Token': token,
-        },
-        body: JSON.stringify({ id: selectedHelperKeyId }),
-      }).catch(() => {});
-      setHelperKeys((prev) => prev.filter((k) => k.id !== selectedHelperKeyId));
-      setSelectedHelperKeyId('');
+    try {
+      if (helperPairedReady && token.length >= 16 && selectedHelperKeyId) {
+        const res = await fetch(`http://127.0.0.1:${helperPort}/keys/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Dktx-Pairing-Token': token,
+          },
+          body: JSON.stringify({ id: selectedHelperKeyId }),
+        });
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(
+            payload?.error ||
+              bi(
+                `HVR.exe từ chối hoặc không xóa được khóa (HTTP ${res.status}).`,
+                `HVR Helper refused or failed to delete key (HTTP ${res.status}).`,
+              ),
+          );
+        }
+        setHelperKeys((prev) => prev.filter((k) => k.id !== selectedHelperKeyId));
+        setSelectedHelperKeyId('');
+      }
+      await deleteImportedSshKey();
+      setImportedMeta(null);
+      setShowImportForm(false);
+      setNotice(bi('Đã xóa khóa SSH đã nhập khỏi thiết bị này.', 'Removed imported SSH key from this device.'));
+    } catch (error) {
+      setErr(
+        error instanceof Error
+          ? error
+          : new Error(bi('Không xóa được khóa SSH.', 'Failed to remove SSH key.')),
+      );
     }
-    await deleteImportedSshKey();
-    setImportedMeta(null);
-    setShowImportForm(false);
-    setNotice(bi('Đã xóa khóa SSH đã nhập khỏi thiết bị này.', 'Removed imported SSH key from this device.'));
   };
 
   const verifyHostKeyWithTofu = (info: SshHostKeyInfo): Promise<boolean> => {
@@ -628,6 +646,8 @@ export function SimpleRemoteConnect({
       // Linux Path A: If user chose existing key AND stored in Windows Helper DPAPI vault
       const token = helperPairingToken.trim();
       if (keySourceMode === 'existing' && helperPairedReady && token.length >= 16 && selectedHelperKeyId) {
+        // Server verifies 2FA step-up, audits, and signs a short-lived ticket with a server-chosen target.
+        const helperTicket = await api.createHelperSshTicket(instance.id, proof);
         const helperWsUrl = await buildSignedHelperWsUrl(helperPort, token);
         setStepUpOpen(false);
         sessionRef.current?.close();
@@ -645,19 +665,18 @@ export function SimpleRemoteConnect({
           const cols = termRef.current?.cols ?? 80;
           const rows = termRef.current?.rows ?? 24;
           termRef.current?.reset();
-          termRef.current?.writeln(`\x1b[36m[HVR DPAPI]\x1b[0m Connecting to ${sshUser}@${privateHost}…`);
+          termRef.current?.writeln(
+            `\x1b[36m[HVR DPAPI]\x1b[0m Connecting to ${helperTicket.connectInfo.username}@${helperTicket.connectInfo.host}…`,
+          );
 
           const ws = new WebSocket(helperWsUrl);
           ws.binaryType = 'arraybuffer';
           helperWsRef.current = ws;
           ws.onopen = () => {
+            // Target comes exclusively from the server-signed ticket — never from the browser.
             ws.send(
               JSON.stringify({
-                instanceId: instance.id,
-                displayName: instance.displayName,
-                host: privateHost,
-                port: sshPort,
-                username: sshUser,
+                ticket: helperTicket.ticket,
                 keyId: selectedHelperKeyId,
                 cols,
                 rows,
@@ -720,9 +739,10 @@ export function SimpleRemoteConnect({
 
         sessionRef.current = connectBrowserSsh2({
           wsUrl,
-          username: sshUser,
+          username: issued.connectInfo?.username ?? sshUser,
           cols,
           rows,
+          sandboxMode: issued.connectInfo?.sandboxMode === true,
           deviceIdentity: activeIdentity,
           onVerifyHostKey: verifyHostKeyWithTofu,
           onPublicKeyRejected: promptOneTimePassword,

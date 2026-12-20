@@ -16,6 +16,8 @@ export interface BrowserSsh2ConnectOptions {
   username: string;
   cols?: number;
   rows?: number;
+  /** Must come strictly from server `connectInfo.sandboxMode` (never sniffed from wire data). */
+  sandboxMode?: boolean;
   deviceIdentity: DeviceSshIdentity;
   /** Called during KEX after host signature is cryptographically verified; return false to abort. */
   onVerifyHostKey: (info: SshHostKeyInfo) => Promise<boolean>;
@@ -316,7 +318,7 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
     | 'channel_open'
     | 'pty_req'
     | 'shell_req'
-    | 'active' = 'banner';
+    | 'active' = opts.sandboxMode === true ? 'sandbox_plain' : 'banner';
 
   let rxBuf: Uint8Array<ArrayBuffer> = new Uint8Array(0);
   let serverBanner = '';
@@ -383,7 +385,7 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
     );
   };
 
-  const enqueuePacket = (payload: Uint8Array): void => {
+  const enqueuePacket = (payload: Uint8Array): Promise<void> => {
     sendQueue = sendQueue
       .then(async () => {
         if (closed || ws.readyState !== WS.OPEN) return;
@@ -442,6 +444,7 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
         ws.send(rawPacket);
       })
       .catch(fail);
+    return sendQueue;
   };
 
   const makeCipherState = async (
@@ -639,17 +642,17 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
         send: await makeCipherState(cipherC2S, macC2S, keyC, ivC, macKC),
         recv: await makeCipherState(cipherS2C, macS2C, keyS, ivS, macKS),
       };
-      // Preserve seqNum continuity across initial NEWKEYS per RFC 4253 §7.3
-      pendingNewKeysDerived.send.seqNum = sendState.seqNum + 1;
-      pendingNewKeysDerived.recv.seqNum = recvState.seqNum;
 
       stage = 'newkeys';
-      enqueuePacket(new Uint8Array([SSH_MSG_NEWKEYS]));
+      await enqueuePacket(new Uint8Array([SSH_MSG_NEWKEYS]));
       return;
     }
 
     if (stage === 'newkeys' && msgType === SSH_MSG_NEWKEYS) {
       if (!pendingNewKeysDerived) throw new Error('Missing derived keys for NEWKEYS');
+      // Preserve seqNum continuity after BOTH client & server SSH_MSG_NEWKEYS packets per RFC 4253 §7.3
+      pendingNewKeysDerived.send.seqNum = sendState.seqNum;
+      pendingNewKeysDerived.recv.seqNum = recvState.seqNum;
       sendState = pendingNewKeysDerived.send;
       recvState = pendingNewKeysDerived.recv;
       pendingNewKeysDerived = null;
@@ -823,19 +826,20 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
     }
 
     if (stage === 'banner') {
-      const textView = new TextDecoder().decode(rxBuf);
-      if (textView.includes('[dktx sandbox]')) {
-        stage = 'sandbox_plain';
-        opts.onStatus?.('Đang chạy phiên mô phỏng Sandbox an toàn.');
-        opts.onConnected?.();
-        opts.onData(textView);
-        rxBuf = new Uint8Array(0);
-        return;
+      const partialView = new TextDecoder().decode(rxBuf);
+      if (partialView.includes('[dktx sandbox]')) {
+        throw new Error('Rejected unexpected plaintext sandbox marker on real SSH2 connection.');
       }
+      let preambleLines = 0;
 
       while (true) {
         const lfIdx = rxBuf.indexOf(10); // '\n'
-        if (lfIdx < 0) return;
+        if (lfIdx < 0) {
+          if (rxBuf.byteLength > 4096) {
+            throw new Error('SSH server banner exceeded maximum length without SSH-2.0 identification.');
+          }
+          return;
+        }
         const lineBytes = rxBuf.subarray(0, lfIdx + 1);
         rxBuf = new Uint8Array(rxBuf.subarray(lfIdx + 1));
         const line = new TextDecoder().decode(lineBytes).replace(/\r?\n$/, '');
@@ -846,6 +850,10 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
           clientKexInitPayload = buildKexInit();
           enqueuePacket(clientKexInitPayload);
           break;
+        }
+        preambleLines += 1;
+        if (preambleLines > 16 || line.includes('[dktx sandbox]')) {
+          throw new Error(`Invalid SSH server identification line: "${line.slice(0, 64)}"`);
         }
       }
     }
@@ -946,6 +954,11 @@ export function connectBrowserSsh2(opts: BrowserSsh2ConnectOptions): BrowserSsh2
   };
 
   ws.onopen = () => {
+    if (opts.sandboxMode === true) {
+      opts.onStatus?.('Đang chạy phiên mô phỏng Sandbox an toàn.');
+      opts.onConnected?.();
+      return;
+    }
     opts.onStatus?.('Đang trao đổi khóa SSH2…');
     ws.send(new TextEncoder().encode(`${CLIENT_BANNER}\r\n`));
   };

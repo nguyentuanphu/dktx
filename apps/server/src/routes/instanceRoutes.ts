@@ -869,5 +869,78 @@ export function createInstanceRouter(services: AppServices): Router {
     }),
   );
 
+  router.post(
+    '/:id/helper-ssh-ticket',
+    requireAuth(services),
+    requireRole(services, 'instance:ssh'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const id = getParam(req, 'id');
+      const instance = services.repos.instances.getInstanceById(id);
+      if (!instance) {
+        res.status(404).json({ error: 'Instance not found.' });
+        return;
+      }
+
+      if (!services.helperSshTickets) {
+        res.status(503).json({ error: 'Helper SSH ticket signer is not configured.' });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'instance:ssh',
+        targetType: 'instance',
+        targetId: instance.id,
+        targetName: instance.displayName,
+      });
+      if (!stepUpOk) return;
+
+      const host = selectPrivateMeshHost(instance);
+      if (!host) {
+        res.status(422).json({
+          error:
+            'Refusing Helper SSH ticket: instance has no private-mesh Tailscale or WireGuard host configured.',
+        });
+        return;
+      }
+
+      const issued = services.helperSshTickets.issue({
+        userId: auth.user.id,
+        loginName: auth.user.loginName,
+        role: auth.user.role,
+        instanceId: instance.id,
+        displayName: instance.displayName,
+        host,
+        port: instance.sshPort,
+        username: instance.sshUsername,
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'instance:helper_ssh_ticket',
+        targetType: 'instance',
+        targetId: instance.id,
+        outcome: 'success',
+        details: {
+          host,
+          port: instance.sshPort,
+          username: instance.sshUsername,
+          keyId: issued.keyId,
+          jti: issued.jti,
+        },
+      });
+
+      res.json({
+        ticket: issued.ticket,
+        keyId: issued.keyId,
+        expiresAt: issued.expiresAt,
+        connectInfo: issued.connectInfo,
+      });
+    }),
+  );
+
   return router;
 }

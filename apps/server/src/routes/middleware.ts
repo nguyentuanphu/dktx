@@ -29,6 +29,7 @@ import type { SlidingRateLimiter } from '../security/rateLimit.js';
 import type { AlertEngine } from '../services/alertEngine.js';
 import type { HnmoBridgeClient } from '../services/hnmoBridge.js';
 import type { SafetyLockManager } from '../services/safetyLock.js';
+import type { HelperSshTicketService } from '../services/helperTicket.js';
 import type { SshTicketService } from '../services/sshTunnel.js';
 import type { SyncWorker } from '../services/syncWorker.js';
 
@@ -43,6 +44,7 @@ export interface AppServices {
   safetyLocks: SafetyLockManager;
   hnmoBridge: HnmoBridgeClient;
   sshTickets: SshTicketService;
+  helperSshTickets?: HelperSshTicketService;
   loginLimiter: SlidingRateLimiter;
   stepUpLimiter: SlidingRateLimiter;
 }

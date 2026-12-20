@@ -9,10 +9,12 @@ import {
   type DashboardSummary,
   type OciApiRegionEntry,
   type OracleAccountCreateInput,
+  type OracleAccountSummary,
   type OracleAccountUpdateInput,
   type OracleFreeTierQuota,
   type OraclePrivilegeMode,
   type OracleProviderMode,
+  type OracleRegionSuggestion,
 } from '@dktx/shared';
 import { evaluateFreeTierUsage } from '../oci/freeTier.js';
 import { createOciProvider } from '../oci/provider.js';
@@ -77,6 +79,44 @@ function sanitizeRegions(rawRegions: unknown, homeRegion: string): string[] {
   return Array.from(new Set(list));
 }
 
+function buildAccountView(
+  services: AppServices,
+  account: OracleAccountSummary,
+): OracleAccountSummary {
+  const sanitized = sanitizeAccountSummary(account);
+  const rawSuggestion = services.repos.kvConfig?.get(`region_suggestion:${account.id}`);
+  if (!rawSuggestion) {
+    return sanitized;
+  }
+  try {
+    const parsed = JSON.parse(rawSuggestion) as OracleRegionSuggestion;
+    const missing = Array.isArray(parsed.missingRegions)
+      ? parsed.missingRegions.filter((r) => !account.regions.includes(r))
+      : [];
+    const suggestedHome =
+      parsed.suggestedHomeRegion && parsed.suggestedHomeRegion !== account.homeRegion
+        ? parsed.suggestedHomeRegion
+        : null;
+    if (missing.length === 0 && !suggestedHome) {
+      services.repos.kvConfig?.delete(`region_suggestion:${account.id}`);
+      return sanitized;
+    }
+    return {
+      ...sanitized,
+      regionSuggestion: {
+        suggestedRegions: Array.isArray(parsed.suggestedRegions)
+          ? parsed.suggestedRegions
+          : account.regions,
+        suggestedHomeRegion: suggestedHome,
+        missingRegions: missing,
+        detectedAt: parsed.detectedAt || new Date().toISOString(),
+      },
+    };
+  } catch {
+    return sanitized;
+  }
+}
+
 function buildEmptyUsageReport(
   accountId: string,
   accountLabel: string,
@@ -123,7 +163,7 @@ export function createAccountRouter(services: AppServices): Router {
     asyncRoute((_req, res) => {
       const accounts = services.repos.oracleAccounts
         .listAccounts()
-        .map(sanitizeAccountSummary);
+        .map((acc) => buildAccountView(services, acc));
       const instances = services.repos.instances
         .listInstances()
         .map(sanitizeInstance);
@@ -191,7 +231,7 @@ export function createAccountRouter(services: AppServices): Router {
       res.json({
         accounts: services.repos.oracleAccounts
           .listAccounts()
-          .map(sanitizeAccountSummary),
+          .map((acc) => buildAccountView(services, acc)),
       });
     }),
   );
@@ -271,8 +311,25 @@ export function createAccountRouter(services: AppServices): Router {
           homeRegion: discovered.homeRegion,
           regions: sanitizeRegions(discovered.monitoredRegions, discovered.homeRegion),
         });
+        services.repos.kvConfig.delete(`region_suggestion:${existing.id}`);
         if (saved) {
           updatedAccount = sanitizeAccountSummary(saved);
+          services.repos.audit.log({
+            actorUserId: auth.user.id,
+            actorLoginName: auth.user.loginName,
+            actorRole: auth.user.role,
+            sourceIp: auth.sourceIp,
+            operation: 'oci.account.regions_apply',
+            targetType: 'oracle_account',
+            targetId: existing.id,
+            outcome: 'success',
+            details: {
+              previousHomeRegion: existing.homeRegion,
+              homeRegion: saved.homeRegion,
+              previousRegions: existing.regions,
+              regions: saved.regions,
+            },
+          });
         }
       }
 

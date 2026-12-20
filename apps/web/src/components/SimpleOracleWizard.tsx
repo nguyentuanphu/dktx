@@ -528,6 +528,20 @@ export function SimpleOracleWizard({
                     </div>
                   </CollapsibleBlock>
 
+                  {acct.regionSuggestion && (acct.regionSuggestion.missingRegions.length > 0 || acct.regionSuggestion.suggestedHomeRegion) && (
+                    <div className="dktx-alert-banner dktx-alert-info" role="status">
+                      <span>
+                        {bi('Gợi ý khu vực Oracle mới: ', 'Suggested OCI region update: ')}
+                        {acct.regionSuggestion.missingRegions.length > 0
+                          ? acct.regionSuggestion.missingRegions.join(', ')
+                          : acct.regionSuggestion.suggestedHomeRegion}
+                        {isAdmin
+                          ? bi(' — bấm "Tự quét vùng đã bật" (2FA) để áp dụng.', ' — click "Detect regions" (2FA) to apply.')
+                          : ''}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="sm-btn-grid-2">
                     {canSync && (
                       <button
