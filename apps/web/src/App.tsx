@@ -5,6 +5,7 @@ import {
   createHelperBridge,
   type AppTab,
 } from './api/client';
+import { SimpleModeProvider, useSimpleMode } from './context/SimpleModeContext';
 import { SafetyLockBanner } from './components/SafetyLockBanner';
 import { AccountsPage } from './pages/AccountsPage';
 import { AlertsPage } from './pages/AlertsPage';
@@ -18,6 +19,7 @@ import { SetupGuidePage } from './pages/SetupGuidePage';
 interface RouteState {
   tab: AppTab;
   instanceId: string | null;
+  subView?: string;
 }
 
 const VALID_TABS: readonly AppTab[] = ['dashboard', 'accounts', 'hnmo', 'alerts', 'security', 'guide'];
@@ -31,9 +33,10 @@ function parseRouteFromHash(rawHash: string): RouteState {
   if (instanceMatch) {
     return { tab: 'dashboard', instanceId: decodeURIComponent(instanceMatch[1]) };
   }
-  const candidate = cleaned.split('/')[0] as AppTab;
+  const [rawTab, rawSub] = cleaned.split('/');
+  const candidate = rawTab as AppTab;
   if (VALID_TABS.includes(candidate)) {
-    return { tab: candidate, instanceId: null };
+    return { tab: candidate, instanceId: null, subView: rawSub };
   }
   return { tab: 'dashboard', instanceId: null };
 }
@@ -42,26 +45,47 @@ function buildHashForRoute(route: RouteState): string {
   if (route.instanceId) {
     return `#/instances/${encodeURIComponent(route.instanceId)}`;
   }
+  if (route.subView) {
+    return `#/${route.tab}/${encodeURIComponent(route.subView)}`;
+  }
   return `#/${route.tab}`;
 }
 
 interface NavItem {
   id: AppTab;
-  label: string;
-  shortLabel: string;
+  labelVi: string;
+  labelEn: string;
+  shortVi: string;
+  shortEn: string;
   icon: string;
 }
 
-const NAV_ITEMS: readonly NavItem[] = [
-  { id: 'dashboard', label: 'Fleet Dashboard', shortLabel: 'Fleet', icon: '◈' },
-  { id: 'accounts', label: 'Oracle Accounts', shortLabel: 'Accounts', icon: '☁' },
-  { id: 'hnmo', label: 'HNMO Game Fleet', shortLabel: 'HNMO', icon: '⚔' },
-  { id: 'alerts', label: 'Alerts & Push', shortLabel: 'Alerts', icon: '🔔' },
-  { id: 'security', label: 'Audit & Security', shortLabel: 'Security', icon: '🛡' },
-  { id: 'guide', label: 'Setup & Guide', shortLabel: 'Setup', icon: '✨' },
+const SIMPLE_NAV_ITEMS: readonly NavItem[] = [
+  { id: 'dashboard', labelVi: 'Máy của tôi', labelEn: 'My machines', shortVi: 'Máy của tôi', shortEn: 'Machines', icon: '🖥' },
+  { id: 'hnmo', labelVi: 'HNMO', labelEn: 'HNMO', shortVi: 'HNMO', shortEn: 'HNMO', icon: '⚔' },
+  { id: 'guide', labelVi: 'Thiết lập', labelEn: 'Setup', shortVi: 'Thiết lập', shortEn: 'Setup', icon: '✨' },
+  { id: 'alerts', labelVi: 'Kiểm tra lỗi', labelEn: 'Troubleshooting', shortVi: 'Kiểm tra lỗi', shortEn: 'Check', icon: '🔔' },
+];
+
+const ADVANCED_NAV_ITEMS: readonly NavItem[] = [
+  { id: 'dashboard', labelVi: 'Tổng quan Máy chủ', labelEn: 'Fleet Dashboard', shortVi: 'Máy chủ', shortEn: 'Fleet', icon: '◈' },
+  { id: 'accounts', labelVi: 'Tài khoản Oracle', labelEn: 'Oracle Accounts', shortVi: 'Oracle', shortEn: 'Accounts', icon: '☁' },
+  { id: 'hnmo', labelVi: 'Cụm Game HNMO', labelEn: 'HNMO Game Fleet', shortVi: 'HNMO', shortEn: 'HNMO', icon: '⚔' },
+  { id: 'alerts', labelVi: 'Cảnh báo & Push', labelEn: 'Alerts & Push', shortVi: 'Cảnh báo', shortEn: 'Alerts', icon: '🔔' },
+  { id: 'security', labelVi: 'Bảo mật & Nhật ký', labelEn: 'Audit & Security', shortVi: 'Bảo mật', shortEn: 'Security', icon: '🛡' },
+  { id: 'guide', labelVi: 'Thiết lập & Hướng dẫn', labelEn: 'Setup & Guide', shortVi: 'Thiết lập', shortEn: 'Setup', icon: '✨' },
 ];
 
 export function App() {
+  return (
+    <SimpleModeProvider>
+      <AppShell />
+    </SimpleModeProvider>
+  );
+}
+
+function AppShell() {
+  const { lang, toggleLang, simpleMode, toggleSimpleMode, bi } = useSimpleMode();
   const [authChecked, setAuthChecked] = useState(false);
   const [bootstrapRequired, setBootstrapRequired] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -157,8 +181,8 @@ export function App() {
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, []);
 
-  const navigateToTab = useCallback((tab: AppTab) => {
-    const next: RouteState = { tab, instanceId: null };
+  const navigateToTab = useCallback((tab: AppTab, subView?: string) => {
+    const next: RouteState = { tab, instanceId: null, subView };
     setRoute(next);
     setDrawerOpen(false);
     if (typeof window !== 'undefined') {
@@ -220,9 +244,11 @@ export function App() {
     return (
       <main className="dktx-login-wrap">
         <div className="dktx-card" style={{ maxWidth: 360, width: '100%', textAlign: 'center' }}>
-          <div style={{ fontWeight: 600, fontSize: 15 }}>Connecting to dktx Control Plane…</div>
+          <div style={{ fontWeight: 700, fontSize: 15 }}>
+            {bi('Đang kết nối với HVR…', 'Connecting to HVR Control Plane…')}
+          </div>
           <div className="dktx-hint" style={{ marginTop: 6 }}>
-            Verifying private session and security state
+            {bi('Đang kiểm tra phiên đăng nhập an toàn', 'Verifying private session and security state')}
           </div>
         </div>
       </main>
@@ -233,13 +259,20 @@ export function App() {
     return (
       <main className="dktx-login-wrap">
         <div className="dktx-card" style={{ maxWidth: 420, width: '100%' }}>
-          <div className="dktx-alert-banner dktx-alert-error">{authError}</div>
+          <div className="dktx-alert-banner dktx-alert-error">
+            {simpleMode
+              ? bi(
+                  'Chưa chạm tới máy điều khiển HVR. Hãy kiểm tra HVR đang chạy hoặc bật mạng riêng Tailscale.',
+                  'Could not reach HVR control plane. Check HVR is running or turn on Tailscale.',
+                )
+              : authError}
+          </div>
           <button
             type="button"
-            className="dktx-btn dktx-btn-primary"
+            className="sm-btn sm-btn-primary"
             onClick={() => void refreshAuth()}
           >
-            Retry Connection
+            {bi('Thử kết nối lại', 'Retry Connection')}
           </button>
         </div>
       </main>
@@ -257,6 +290,7 @@ export function App() {
 
   const twoFactorMissing = !user.totpEnabled && user.passkeyCount === 0;
   const hnmoCount = instances.filter((i) => i.hnmoLinked).length;
+  const navItems = simpleMode ? SIMPLE_NAV_ITEMS : ADVANCED_NAV_ITEMS;
 
   const renderBadge = (tabId: AppTab) => {
     if (tabId === 'alerts' && activeAlertsCount > 0) {
@@ -285,13 +319,17 @@ export function App() {
           <div className="dktx-brand">
             <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
             <div>
-              <div className="dktx-brand-title">HNMO VPS Remote</div>
-              <div className="dktx-brand-sub">HVR · OCI &amp; HNMO Console</div>
+              <div className="dktx-brand-title">{bi('Quản lý Máy chủ', 'HNMO VPS Remote')}</div>
+              <div className="dktx-brand-sub">
+                {simpleMode
+                  ? bi('Chế độ Dễ dùng · HVR', 'Simple Mode · HVR')
+                  : bi('Đang bật Nâng cao · HVR', 'Advanced Mode · HVR')}
+              </div>
             </div>
           </div>
 
           <nav className="dktx-nav-list">
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const isActive = !route.instanceId && route.tab === item.id;
               return (
                 <button
@@ -304,7 +342,7 @@ export function App() {
                     <span className="dktx-nav-icon" aria-hidden="true">
                       {item.icon}
                     </span>
-                    <span>{item.label}</span>
+                    <span>{lang === 'vi' ? item.labelVi : item.labelEn}</span>
                   </span>
                   {renderBadge(item.id)}
                 </button>
@@ -314,12 +352,33 @@ export function App() {
         </div>
 
         <div className="dktx-sidebar-footer">
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="sm-chip-btn"
+              style={{ flex: 1 }}
+              onClick={toggleLang}
+              aria-label={bi('Đổi ngôn ngữ', 'Switch language')}
+            >
+              {lang === 'vi' ? '🌐 VI' : '🌐 EN'}
+            </button>
+            <button
+              type="button"
+              className={`sm-chip-btn${!simpleMode ? ' active' : ''}`}
+              style={{ flex: 2 }}
+              onClick={toggleSimpleMode}
+            >
+              {simpleMode
+                ? bi('Nâng cao', 'Advanced')
+                : bi('Về Dễ dùng', 'Simple Mode')}
+            </button>
+          </div>
           <div className="dktx-user-card">
             <div className="dktx-user-name">{user.loginName}</div>
             <div className="dktx-user-meta">
               <span className="dktx-badge dktx-badge-info">{user.role}</span>
               <span style={{ color: twoFactorMissing ? '#fbbf24' : '#6ee7b7' }}>
-                {twoFactorMissing ? '2FA needed' : '2FA active'}
+                {twoFactorMissing ? bi('Cần bật 2FA', '2FA needed') : bi('2FA đã bật', '2FA active')}
               </span>
             </div>
           </div>
@@ -330,35 +389,48 @@ export function App() {
             disabled={signingOut}
             onClick={() => void handleLogout()}
           >
-            {signingOut ? 'Signing out…' : 'Sign out'}
+            {signingOut ? bi('Đang đăng xuất…', 'Signing out…') : bi('Đăng xuất', 'Sign out')}
           </button>
         </div>
       </aside>
 
       <div className="dktx-main-wrap">
         <header className="dktx-mobile-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" style={{ width: 28, height: 28, borderRadius: 8 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 14, fontWeight: 800, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {bi('Quản lý Máy chủ', 'Server Manager')}
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {simpleMode ? bi('Chế độ Dễ dùng', 'Simple Mode') : bi('Đang bật Nâng cao', 'Advanced')}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <button
               type="button"
-              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-              aria-label="Toggle navigation menu"
+              className="sm-chip-btn"
+              onClick={toggleLang}
+              aria-label={bi('Đổi ngôn ngữ', 'Switch language')}
+            >
+              {lang.toUpperCase()}
+            </button>
+            <button
+              type="button"
+              className={`sm-chip-btn${!simpleMode ? ' active' : ''}`}
+              onClick={toggleSimpleMode}
+            >
+              {simpleMode ? bi('Nâng cao', 'Adv') : bi('Dễ dùng', 'Simple')}
+            </button>
+            <button
+              type="button"
+              className="sm-chip-btn"
+              aria-label={bi('Mở menu', 'Menu')}
               onClick={() => setDrawerOpen((prev) => !prev)}
             >
               ☰
-            </button>
-            <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" style={{ width: 26, height: 26, borderRadius: 6 }} />
-            <strong style={{ fontSize: 15 }}>HNMO VPS Remote (HVR)</strong>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className="dktx-badge dktx-badge-info">{user.role}</span>
-            <button
-              type="button"
-              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-              disabled={signingOut}
-              onClick={() => void handleLogout()}
-            >
-              Sign out
             </button>
           </div>
         </header>
@@ -367,7 +439,11 @@ export function App() {
           {updateBanner?.updateAvailable && route.tab !== 'guide' && (
             <div className="dktx-alert-banner dktx-alert-info" role="status">
               <span>
-                <strong>HNMO VPS Remote (HVR) v{updateBanner.latestVersion}</strong> is ready (Ed25519 verified, current v{updateBanner.currentVersion}).
+                <strong>HVR v{updateBanner.latestVersion}</strong>{' '}
+                {bi(
+                  `đã sẵn sàng (bản hiện tại v${updateBanner.currentVersion}).`,
+                  `is ready (current v${updateBanner.currentVersion}).`,
+                )}
               </span>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
@@ -375,14 +451,14 @@ export function App() {
                   className="dktx-btn dktx-btn-primary dktx-btn-sm"
                   onClick={() => navigateToTab('guide')}
                 >
-                  Open Auto-Update →
+                  {bi('Cập nhật ngay →', 'Update now →')}
                 </button>
                 <button
                   type="button"
                   className="dktx-btn dktx-btn-ghost dktx-btn-sm"
                   onClick={() => setUpdateBanner(null)}
                 >
-                  Dismiss
+                  {bi('Ẩn', 'Dismiss')}
                 </button>
               </div>
             </div>
@@ -391,15 +467,17 @@ export function App() {
           {twoFactorMissing && route.tab !== 'security' && (
             <div className="dktx-alert-banner dktx-alert-warning" role="status">
               <span>
-                Step-up 2FA is not enrolled on this account yet. Enroll TOTP or a Passkey to authorize
-                power, snapshot, SSH, and safety-lock changes.
+                {bi(
+                  'Bước bảo mật: bật mã 2 lớp (2FA) để dùng các nút bật/tắt máy, sao lưu và vào máy từ xa.',
+                  'Security step: enable 2FA (TOTP or Passkey) to unlock power, backup, and remote connect.',
+                )}
               </span>
               <button
                 type="button"
                 className="dktx-btn dktx-btn-warning dktx-btn-sm"
                 onClick={() => navigateToTab('security')}
               >
-                Enroll 2FA now
+                {bi('Bật 2FA ngay', 'Enable 2FA')}
               </button>
             </div>
           )}
@@ -415,6 +493,7 @@ export function App() {
               user={user}
               instanceId={route.instanceId}
               onBack={() => navigateToTab(route.tab)}
+              onNavigate={navigateToTab}
               helperBridge={helperBridge}
             />
           ) : route.tab === 'dashboard' ? (
@@ -424,7 +503,14 @@ export function App() {
               onNavigate={navigateToTab}
             />
           ) : route.tab === 'accounts' ? (
-            <AccountsPage user={user} onChanged={() => void refreshFleet()} />
+            <AccountsPage
+              user={user}
+              initialSubView={
+                route.subView === 'add' || route.subView === 'control' ? route.subView : 'list'
+              }
+              onChanged={() => void refreshFleet()}
+              onNavigate={navigateToTab}
+            />
           ) : route.tab === 'hnmo' ? (
             <HnmoPage
               user={user}
@@ -433,7 +519,7 @@ export function App() {
               onNavigate={navigateToTab}
             />
           ) : route.tab === 'alerts' ? (
-            <AlertsPage user={user} />
+            <AlertsPage user={user} onNavigate={navigateToTab} />
           ) : route.tab === 'guide' ? (
             <SetupGuidePage
               user={user}
@@ -451,8 +537,11 @@ export function App() {
           )}
         </main>
 
-        <nav className="dktx-bottom-nav" aria-label="Mobile navigation">
-          {NAV_ITEMS.map((item) => {
+        <nav
+          className={`dktx-bottom-nav ${simpleMode ? 'sm-nav-4' : 'sm-nav-6'}`}
+          aria-label="Mobile navigation"
+        >
+          {navItems.map((item) => {
             const isActive = !route.instanceId && route.tab === item.id;
             return (
               <button
@@ -464,7 +553,7 @@ export function App() {
                 <span aria-hidden="true" style={{ fontSize: 16 }}>
                   {item.icon}
                 </span>
-                <span>{item.shortLabel}</span>
+                <span>{lang === 'vi' ? item.shortVi : item.shortEn}</span>
                 {item.id === 'alerts' && activeAlertsCount > 0 && (
                   <span className="dktx-bottom-badge">
                     {activeAlertsCount > 99 ? '99+' : activeAlertsCount}

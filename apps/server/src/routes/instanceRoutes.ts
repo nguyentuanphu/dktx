@@ -362,6 +362,19 @@ export function createInstanceRouter(services: AppServices): Router {
         return;
       }
 
+      const reqBody = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        reqBody.host !== undefined ||
+        reqBody.port !== undefined ||
+        reqBody.targetHost !== undefined ||
+        reqBody.targetPort !== undefined
+      ) {
+        res.status(400).json({
+          error: 'SSH tunnel refuses free-form host or port targets.',
+        });
+        return;
+      }
+
       const ok = await verifyStepUp(services, req, res, {
         action: 'instance:power',
         targetType: 'instance',
@@ -685,6 +698,19 @@ export function createInstanceRouter(services: AppServices): Router {
         return;
       }
 
+      const reqBody = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        reqBody.host !== undefined ||
+        reqBody.port !== undefined ||
+        reqBody.targetHost !== undefined ||
+        reqBody.targetPort !== undefined
+      ) {
+        res.status(400).json({
+          error: 'SSH tunnel refuses free-form host or port targets.',
+        });
+        return;
+      }
+
       const ok = await verifyStepUp(services, req, res, {
         action: 'instance:ssh',
         targetType: 'instance',
@@ -749,7 +775,7 @@ export function createInstanceRouter(services: AppServices): Router {
     '/:id/rdp-launch-intent',
     requireAuth(services),
     requireRole(services, 'instance:rdp'),
-    asyncRoute((req, res) => {
+    asyncRoute(async (req, res) => {
       const auth = (req as RequestWithAuth).auth!;
       const id = getParam(req, 'id');
       const instance = services.repos.instances.getInstanceById(id);
@@ -757,6 +783,14 @@ export function createInstanceRouter(services: AppServices): Router {
         res.status(404).json({ error: 'Instance not found.' });
         return;
       }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'instance:rdp',
+        targetType: 'instance',
+        targetId: instance.id,
+        targetName: instance.displayName,
+      });
+      if (!stepUpOk) return;
 
       const host = selectPrivateMeshHost(instance);
       if (!host) {
@@ -801,6 +835,23 @@ export function createInstanceRouter(services: AppServices): Router {
         fullScreen: String(Boolean(intent.fullScreen)),
       });
       const dktxUri = `dktx://rdp?${qs.toString()}`;
+      const rdpAddress = intent.port === 3389 ? intent.host : `${intent.host}:${intent.port}`;
+      const rdpUri =
+        `rdp://full%20address=s:${encodeURIComponent(rdpAddress)}` +
+        `&username=s:${encodeURIComponent(intent.username)}` +
+        `&prompt%20for%20credentials=i:1` +
+        `&screen%20mode%20id=i:${intent.fullScreen ? 2 : 1}`;
+      // Credential-less .rdp file for Microsoft Windows App over Tailscale (zero password/secrets).
+      const rdpFileContent = [
+        `full address:s:${rdpAddress}`,
+        `username:s:${intent.username}`,
+        `screen mode id:i:${intent.fullScreen ? 2 : 1}`,
+        'prompt for credentials:i:1',
+        'authentication level:i:2',
+        'enablecredsspsupport:i:1',
+        'audiomode:i:0',
+        '',
+      ].join('\r\n');
 
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -814,7 +865,177 @@ export function createInstanceRouter(services: AppServices): Router {
         details: { host: intent.host, port: intent.port },
       });
 
-      res.json({ intent, dktxUri });
+      res.json({ intent, dktxUri, rdpUri, rdpFileContent });
+    }),
+  );
+
+  router.post(
+    '/:id/helper-ssh-ticket',
+    requireAuth(services),
+    requireRole(services, 'instance:ssh'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const id = getParam(req, 'id');
+      const instance = services.repos.instances.getInstanceById(id);
+      if (!instance) {
+        res.status(404).json({ error: 'Instance not found.' });
+        return;
+      }
+
+      if (!services.helperSshTickets) {
+        res.status(503).json({ error: 'Helper SSH ticket signer is not configured.' });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'instance:ssh',
+        targetType: 'instance',
+        targetId: instance.id,
+        targetName: instance.displayName,
+      });
+      if (!stepUpOk) return;
+
+      const host = selectPrivateMeshHost(instance);
+      if (!host) {
+        res.status(422).json({
+          error:
+            'Refusing Helper SSH ticket: instance has no private-mesh Tailscale or WireGuard host configured.',
+        });
+        return;
+      }
+
+      const issued = services.helperSshTickets.issue({
+        purpose: 'ssh',
+        userId: auth.user.id,
+        loginName: auth.user.loginName,
+        role: auth.user.role,
+        instanceId: instance.id,
+        displayName: instance.displayName,
+        host,
+        port: instance.sshPort,
+        username: instance.sshUsername,
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'instance:helper_ssh_ticket',
+        targetType: 'instance',
+        targetId: instance.id,
+        outcome: 'success',
+        details: {
+          host,
+          port: instance.sshPort,
+          username: instance.sshUsername,
+          keyId: issued.keyId,
+          jti: issued.jti,
+        },
+      });
+
+      res.json({
+        ticket: issued.ticket,
+        keyId: issued.keyId,
+        expiresAt: issued.expiresAt,
+        connectInfo: issued.connectInfo,
+      });
+    }),
+  );
+
+  router.post(
+    '/:id/helper-admin-tunnel-ticket',
+    requireAuth(services),
+    requireRole(services, 'instance:ssh'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const id = getParam(req, 'id');
+      const instance = services.repos.instances.getInstanceById(id);
+      if (!instance) {
+        res.status(404).json({ error: 'Instance not found.' });
+        return;
+      }
+
+      if (!services.helperSshTickets) {
+        res.status(503).json({ error: 'Helper ticket signer is not configured.' });
+        return;
+      }
+
+      const stepUpOk = await verifyStepUp(services, req, res, {
+        action: 'instance:ssh',
+        targetType: 'instance',
+        targetId: instance.id,
+        targetName: instance.displayName,
+      });
+      if (!stepUpOk) return;
+
+      const host = selectPrivateMeshHost(instance);
+      if (!host) {
+        res.status(422).json({
+          error:
+            'Refusing Helper admin tunnel ticket: instance has no private-mesh Tailscale or WireGuard host configured.',
+        });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { remoteAdminPort?: unknown };
+      const linkedStatus = services.repos.hnmoLinks.getLinkByInstanceId(instance.id)?.lastStatus;
+      const allowedPorts = new Set<number>([8095, 8096, 8097, 8098]);
+      for (const r of linkedStatus?.realms ?? []) {
+        if (typeof r.adminPort === 'number' && Number.isInteger(r.adminPort) && r.adminPort >= 1024 && r.adminPort <= 65535) {
+          allowedPorts.add(r.adminPort);
+        }
+      }
+
+      const requestedPort =
+        body.remoteAdminPort === undefined || body.remoteAdminPort === null
+          ? 8095
+          : Number(body.remoteAdminPort);
+      if (!Number.isInteger(requestedPort) || !allowedPorts.has(requestedPort)) {
+        res.status(400).json({
+          error: `Requested remoteAdminPort is not an allowed HNMO AdminPanel loopback port for this instance.`,
+        });
+        return;
+      }
+
+      const issued = services.helperSshTickets.issue({
+        purpose: 'admin_tunnel',
+        userId: auth.user.id,
+        loginName: auth.user.loginName,
+        role: auth.user.role,
+        instanceId: instance.id,
+        displayName: instance.displayName,
+        host,
+        port: instance.sshPort,
+        username: instance.sshUsername,
+        remoteAdminPort: requestedPort,
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'instance:helper_admin_tunnel_ticket',
+        targetType: 'instance',
+        targetId: instance.id,
+        outcome: 'success',
+        details: {
+          host,
+          port: instance.sshPort,
+          username: instance.sshUsername,
+          remoteAdminPort: requestedPort,
+          keyId: issued.keyId,
+          jti: issued.jti,
+        },
+      });
+
+      res.json({
+        ticket: issued.ticket,
+        keyId: issued.keyId,
+        expiresAt: issued.expiresAt,
+        connectInfo: issued.connectInfo,
+      });
     }),
   );
 

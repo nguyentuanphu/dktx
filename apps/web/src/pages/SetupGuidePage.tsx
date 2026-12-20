@@ -25,14 +25,16 @@ import {
   type LocalHnmoDetection,
 } from '../api/client';
 import { SafeSecretInput } from '../components/SafeSecretInput';
+import { SimpleSetupView } from '../components/SimpleSetupView';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import { buildOciIamPolicySnippets } from '../utils/dashboardFilters';
 
 export interface SetupGuidePageProps {
   user: UserProfile;
   instances?: VpsInstance[];
   helperBridge: HelperBridge;
-  onNavigate: (tab: AppTab) => void;
+  onNavigate: (tab: AppTab, subView?: string) => void;
   onFleetChanged?: () => void;
 }
 
@@ -84,6 +86,16 @@ type PendingWizardDialog =
       description: string;
       confirmLabel: string;
       requiredTargetName: string;
+    }
+  | {
+      kind: 'open_admin_tunnel';
+      instanceId: string;
+      displayName: string;
+      endpointHost: string;
+      remoteAdminPort: number;
+      title: string;
+      description: string;
+      confirmLabel: string;
     };
 
 function statusBadge(done: boolean, doneLabel = 'Ready', pendingLabel = 'To do') {
@@ -106,6 +118,7 @@ export function SetupGuidePage({
   onNavigate,
   onFleetChanged,
 }: SetupGuidePageProps) {
+  const { simpleMode } = useSimpleMode();
   const isAdmin = canPerform(user.role, 'oci:account_write');
   const canApplyMatches = canPerform(user.role, 'oci:account_write');
   const canPair = canPerform(user.role, 'devices:manage');
@@ -362,49 +375,29 @@ export function SetupGuidePage({
     });
   };
 
-  const handleOpenAdminTunnel = async (ep: DiscoveredHnmoEndpoint) => {
+  const handleOpenAdminTunnel = (ep: DiscoveredHnmoEndpoint) => {
     const matchingInst = instances.find(
       (i) => i.tailscaleIp === ep.host || i.tailscaleHostname === ep.host || i.privateIp === ep.host,
     );
-    const defaultUser = matchingInst?.sshUsername || 'ubuntu';
-    const username =
-      matchingInst?.sshUsername ||
-      window.prompt(
-        `SSH username for "${ep.peerName}" (${ep.host}) to forward localhost:${ep.port}:`,
-        defaultUser,
-      )?.trim() ||
-      '';
-    if (!username) return;
-
-    const key = `${ep.host}:${ep.port}`;
-    setTunnelBusyKey(key);
-    try {
-      const res = await helperBridge.openAdminTunnel({
-        instanceId: matchingInst?.id,
-        displayName: matchingInst?.displayName ?? ep.peerName,
-        host: ep.host,
-        sshPort: matchingInst?.sshPort ?? 22,
-        username,
-        keyId: helperStatus?.keys?.[0]?.id,
-        remoteAdminPort: ep.port,
-      });
-      setTunnelUrls((prev) => ({ ...prev, [key]: res.localUrl }));
-      window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+    if (!matchingInst) {
       setBanner({
-        kind: 'success',
-        text: `HNMO Admin Panel tunnel ready at ${res.localUrl} (forwarding to ${ep.peerName} 127.0.0.1:${ep.port}).`,
+        kind: 'info',
+        text: `Link or match "${ep.peerName}" (${ep.host}) to a VPS instance in Step 2 above before opening an authorized HVR SSH tunnel.`,
       });
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        text:
-          err instanceof Error
-            ? `${err.message} Make sure HVR.exe is running and paired with this browser origin (${currentBrowserOrigin}).`
-            : 'Failed to open SSH tunnel via Windows Helper.',
-      });
-    } finally {
-      setTunnelBusyKey(null);
+      return;
     }
+
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'open_admin_tunnel',
+      instanceId: matchingInst.id,
+      displayName: matchingInst.displayName,
+      endpointHost: ep.host,
+      remoteAdminPort: ep.port,
+      title: `Open HNMO Admin Panel Tunnel (${matchingInst.displayName})`,
+      description: `Verify 2FA to issue a single-use server-signed tunnel ticket for ${matchingInst.displayName} (remote 127.0.0.1:${ep.port}).`,
+      confirmLabel: 'Authorize & Open Tunnel',
+    });
   };
 
   const handleUseBridgeInHnmoTab = (bridgeUrl: string) => {
@@ -510,6 +503,28 @@ export function SetupGuidePage({
             ? 'Removed stored Tailscale read-only API token.'
             : 'Saved Mode T Tailscale ACL identity & audit configuration.',
         });
+      } else if (pendingDialog.kind === 'open_admin_tunnel') {
+        const key = `${pendingDialog.endpointHost}:${pendingDialog.remoteAdminPort}`;
+        setTunnelBusyKey(key);
+        try {
+          const ticketRes = await api.createHelperAdminTunnelTicket(
+            pendingDialog.instanceId,
+            { remoteAdminPort: pendingDialog.remoteAdminPort },
+            proof,
+          );
+          const res = await helperBridge.openAdminTunnel({
+            ticket: ticketRes.ticket,
+            keyId: helperStatus?.keys?.[0]?.id,
+          });
+          setTunnelUrls((prev) => ({ ...prev, [key]: res.localUrl }));
+          window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+          setBanner({
+            kind: 'success',
+            text: `HNMO Admin Panel tunnel ready at ${res.localUrl} (forwarding to ${pendingDialog.displayName} 127.0.0.1:${pendingDialog.remoteAdminPort}).`,
+          });
+        } finally {
+          setTunnelBusyKey(null);
+        }
       }
       setPendingDialog(null);
     } catch (err) {
@@ -529,8 +544,55 @@ export function SetupGuidePage({
   );
   const completedCore = [step1Done, step2Done, step3Done].filter(Boolean).length;
 
+  const openSeedSandboxPrompt = () => {
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'seed_sandbox',
+      title: 'Load 2 Demo Mock Oracle Accounts',
+      description:
+        'Safely creates 2 simulated Oracle accounts (Linux in Singapore & Windows in Sydney, Always Free quotas, idle alerts). Zero connection to real Oracle Cloud.',
+      confirmLabel: 'Create Demo Fleet',
+      requiredTargetName: 'sandbox',
+    });
+  };
+
+  const openPairHelperPrompt = () => {
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'pair_helper',
+      deviceName: helperStatus?.deviceName || 'Windows-PC',
+      roleCap: 'Operator',
+      title: 'Pair HVR Windows App (HVR.exe)',
+      description:
+        'Generates a one-time pairing code for HVR.exe tray menu -> Pairing Token & Origins.',
+      confirmLabel: 'Generate Pairing Code',
+    });
+  };
+
   return (
-    <div className="dktx-grid" style={{ gap: 18 }}>
+    <>
+      {simpleMode ? (
+        <SimpleSetupView
+          user={user}
+          instances={instances}
+          setupStatus={setupStatus}
+          helperStatus={helperStatus}
+          discovery={discovery}
+          discovering={discovering}
+          banner={banner}
+          pairingResult={pairingResult}
+          step1Done={step1Done}
+          step2Done={step2Done}
+          step3Done={step3Done}
+          onScanNetwork={() => runDiscovery(false)}
+          onApplyMatches={handleApplyMatches}
+          onSeedSandbox={openSeedSandboxPrompt}
+          onPairHelper={openPairHelperPrompt}
+          onDismissBanner={() => setBanner(null)}
+          onNavigate={onNavigate}
+        />
+      ) : (
+        <div className="dktx-grid" style={{ gap: 18 }}>
       <div className="dktx-page-header" style={{ marginBottom: 0 }}>
         <div>
           <h1 className="dktx-page-title">HNMO VPS Remote (HVR) — Auto-Setup &amp; Beginner Guide</h1>
@@ -1510,6 +1572,8 @@ export function SetupGuidePage({
           </details>
         </div>
       </section>
+        </div>
+      )}
 
       <StepUpDialog
         open={Boolean(pendingDialog)}
@@ -1536,6 +1600,6 @@ export function SetupGuidePage({
         }}
         onConfirm={handleStepUpConfirm}
       />
-    </div>
+    </>
   );
 }

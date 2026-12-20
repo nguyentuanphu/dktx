@@ -2,6 +2,7 @@ import {
   DEFAULT_ALWAYS_FREE_QUOTA,
   isRfc1918Ipv4,
   isTailscaleIpv4,
+  mergeOciRegionCatalog,
   type AccountUsageReport,
   type OracleFreeTierQuota,
   type VpsInstance,
@@ -55,20 +56,9 @@ export interface FleetTotals {
   atIdleRisk: number;
 }
 
-export const COMMON_OCI_REGIONS: readonly string[] = [
-  'ap-singapore-1',
-  'ap-tokyo-1',
-  'ap-osaka-1',
-  'ap-seoul-1',
-  'us-ashburn-1',
-  'us-phoenix-1',
-  'us-sanjose-1',
-  'eu-frankfurt-1',
-  'uk-london-1',
-  'eu-amsterdam-1',
-  'ca-toronto-1',
-  'ap-sydney-1',
-];
+export const COMMON_OCI_REGIONS: readonly string[] = mergeOciRegionCatalog().map(
+  (entry) => entry.id,
+);
 
 const STATE_SORT_PRIORITY: Record<VpsLifecycleState, number> = {
   RUNNING: 1,
@@ -448,4 +438,82 @@ export function buildOciIamPolicySnippets(groupName = 'dktx-control-plane'): {
   ].join('\n');
 
   return { readOnly, operator };
+}
+
+export interface BillableCostSummary {
+  isFree: boolean;
+  label: string;
+  headline: string;
+  reason: string | null;
+}
+
+/**
+ * Labels tracked monthly cost as charges outside Always Free (with a one-line
+ * reason derived from the fleet) and shows "$0 – trong gói miễn phí" when free.
+ */
+export function buildBillableCostSummary(
+  input: {
+    combinedMonthlyCostUsd: number;
+    currency: string;
+    instances: readonly Pick<
+      VpsInstance,
+      'osType' | 'windowsLicenseNotice' | 'isAlwaysFreeCandidate'
+    >[];
+    accountUsages?: readonly AccountUsageReport[];
+  },
+  lang: 'vi' | 'en',
+): BillableCostSummary {
+  const vi = lang === 'vi';
+  const totalCost = Number.isFinite(input.combinedMonthlyCostUsd)
+    ? input.combinedMonthlyCostUsd
+    : 0;
+  const currency = input.currency || 'USD';
+  const label = vi
+    ? 'Chi phí ngoài gói miễn phí tháng này'
+    : 'Cost outside Free Tier (this month)';
+
+  if (totalCost <= 0.01) {
+    return {
+      isFree: true,
+      label,
+      headline: vi ? '$0 – trong gói miễn phí' : '$0 – within Free Tier',
+      reason: null,
+    };
+  }
+
+  const hasWindowsLicense = input.instances.some(
+    (inst) => Boolean(inst.windowsLicenseNotice) || inst.osType === 'windows',
+  );
+  const hasPaidShape = input.instances.some(
+    (inst) => !inst.isAlwaysFreeCandidate && !inst.windowsLicenseNotice && inst.osType !== 'windows',
+  );
+  const quotaExceeded = (input.accountUsages ?? []).some((u) =>
+    buildAccountQuotaMetrics(u).some((m) => m.severity === 'exceeded'),
+  );
+
+  let reason: string;
+  if (hasWindowsLicense && (hasPaidShape || quotaExceeded)) {
+    reason = vi
+      ? 'Bản quyền Windows & tài nguyên ngoài gói miễn phí'
+      : 'Windows license & usage outside Free Tier';
+  } else if (hasWindowsLicense) {
+    reason = vi
+      ? 'Bản quyền Windows không nằm trong gói miễn phí'
+      : 'Windows OS license is outside Always Free';
+  } else if (quotaExceeded) {
+    reason = vi
+      ? 'Vượt hạn mức tài nguyên Gói Miễn phí'
+      : 'Usage exceeded Always Free quota';
+  } else {
+    reason = vi
+      ? 'Máy hoặc tài nguyên ngoài Gói Miễn phí'
+      : 'Paid machine shape or non-free add-ons';
+  }
+
+  return {
+    isFree: false,
+    label,
+    headline: `⚠ ${formatCurrency(totalCost, currency)}`,
+    reason,
+  };
 }

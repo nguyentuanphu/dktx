@@ -49,6 +49,13 @@ export interface OracleCompartment {
   lifecycleState: string;
 }
 
+export interface OracleRegionSuggestion {
+  suggestedRegions: string[];
+  suggestedHomeRegion: string | null;
+  missingRegions: string[];
+  detectedAt: string;
+}
+
 export interface OracleAccountSummary {
   id: string;
   label: string;
@@ -56,6 +63,7 @@ export interface OracleAccountSummary {
   userOcidMasked: string;
   homeRegion: string;
   regions: string[];
+  regionSuggestion?: OracleRegionSuggestion | null;
   keyFingerprint: string;
   hasPrivateKey: boolean;
   privilegeMode: OraclePrivilegeMode;
@@ -405,7 +413,8 @@ export type AlertCategory =
   | 'backup_failed'
   | 'cert_expiring'
   | 'hnmo_realm_down'
-  | 'hnmo_crash_loop';
+  | 'hnmo_crash_loop'
+  | 'region_discovery';
 
 export interface AlertItem {
   id: string;
@@ -845,8 +854,41 @@ export interface HelperSshConnectRequest {
   port: number;
   username: string;
   keyId?: string;
+  ticket?: string;
   cols?: number;
   rows?: number;
+}
+
+export interface HelperSshTicketClaims {
+  v: 1;
+  jti: string;
+  keyId: string;
+  purpose?: 'ssh' | 'admin_tunnel';
+  sub: string;
+  loginName: string;
+  role: Role;
+  instanceId: string;
+  displayName: string;
+  host: string;
+  port: number;
+  username: string;
+  remoteAdminPort?: number;
+  iat: number;
+  exp: number;
+}
+
+export interface HelperSshTicketResponse {
+  ticket: string;
+  keyId: string;
+  expiresAt: string;
+  connectInfo: {
+    instanceId: string;
+    displayName: string;
+    host: string;
+    port: number;
+    username: string;
+    remoteAdminPort?: number;
+  };
 }
 
 export interface HvrUpdateStatus {

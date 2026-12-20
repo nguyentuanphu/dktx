@@ -2,14 +2,19 @@ import { randomBytes } from 'node:crypto';
 import { Router } from 'express';
 import {
   canPerform,
+  groupOciRegionsForSelect,
   hasRole,
+  mergeOciRegionCatalog,
   type AccountUsageReport,
   type DashboardSummary,
+  type OciApiRegionEntry,
   type OracleAccountCreateInput,
+  type OracleAccountSummary,
   type OracleAccountUpdateInput,
   type OracleFreeTierQuota,
   type OraclePrivilegeMode,
   type OracleProviderMode,
+  type OracleRegionSuggestion,
 } from '@dktx/shared';
 import { evaluateFreeTierUsage } from '../oci/freeTier.js';
 import { createOciProvider } from '../oci/provider.js';
@@ -28,6 +33,19 @@ import {
 } from './middleware.js';
 
 const REGION_RE = /^[a-z0-9-]+$/i;
+const discoveredApiRegionsCache = new Map<string, OciApiRegionEntry>();
+
+function recordDiscoveredRegions(items: readonly OciApiRegionEntry[] | undefined): void {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    const name = String(item?.name ?? '').trim().toLowerCase();
+    if (!name || !REGION_RE.test(name)) continue;
+    discoveredApiRegionsCache.set(name, {
+      key: item?.key ? String(item.key).trim().toUpperCase() : undefined,
+      name,
+    });
+  }
+}
 
 function sanitizeQuotaPatch(raw: unknown): Partial<OracleFreeTierQuota> | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -59,6 +77,43 @@ function sanitizeRegions(rawRegions: unknown, homeRegion: string): string[] {
     list.unshift(homeRegion);
   }
   return Array.from(new Set(list));
+}
+
+function buildAccountView(
+  services: AppServices,
+  account: OracleAccountSummary,
+): OracleAccountSummary {
+  const sanitized = sanitizeAccountSummary(account);
+  const rawSuggestion = services.repos.kvConfig?.get(`region_suggestion:${account.id}`);
+  if (!rawSuggestion) {
+    return sanitized;
+  }
+  try {
+    const parsed = JSON.parse(rawSuggestion) as OracleRegionSuggestion;
+    const missing = Array.isArray(parsed.missingRegions)
+      ? parsed.missingRegions.filter((r) => !account.regions.includes(r))
+      : [];
+    const suggestedHome =
+      parsed.suggestedHomeRegion && parsed.suggestedHomeRegion !== account.homeRegion
+        ? parsed.suggestedHomeRegion
+        : null;
+    if (missing.length === 0 && !suggestedHome) {
+      return sanitized;
+    }
+    return {
+      ...sanitized,
+      regionSuggestion: {
+        suggestedRegions: Array.isArray(parsed.suggestedRegions)
+          ? parsed.suggestedRegions
+          : account.regions,
+        suggestedHomeRegion: suggestedHome,
+        missingRegions: missing,
+        detectedAt: parsed.detectedAt || new Date().toISOString(),
+      },
+    };
+  } catch {
+    return sanitized;
+  }
 }
 
 function buildEmptyUsageReport(
@@ -107,7 +162,7 @@ export function createAccountRouter(services: AppServices): Router {
     asyncRoute((_req, res) => {
       const accounts = services.repos.oracleAccounts
         .listAccounts()
-        .map(sanitizeAccountSummary);
+        .map((acc) => buildAccountView(services, acc));
       const instances = services.repos.instances
         .listInstances()
         .map(sanitizeInstance);
@@ -175,7 +230,147 @@ export function createAccountRouter(services: AppServices): Router {
       res.json({
         accounts: services.repos.oracleAccounts
           .listAccounts()
-          .map(sanitizeAccountSummary),
+          .map((acc) => buildAccountView(services, acc)),
+      });
+    }),
+  );
+
+  router.get(
+    '/accounts/regions',
+    requireAuth(services),
+    requireRole(services, 'fleet:read'),
+    asyncRoute((_req, res) => {
+      const apiList = Array.from(discoveredApiRegionsCache.values());
+      const catalog = mergeOciRegionCatalog(apiList);
+      const grouped = groupOciRegionsForSelect(apiList);
+      res.json({
+        ...grouped,
+        catalog,
+        apiDiscoveredCount: apiList.length,
+      });
+    }),
+  );
+
+  router.post(
+    '/accounts/:id/discover-regions',
+    requireAuth(services),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      if (!hasRole(auth.user.role, 'Operator')) {
+        res.status(403).json({
+          error: 'Operator role or higher required to discover Oracle subscribed regions.',
+        });
+        return;
+      }
+
+      const id = getParam(req, 'id');
+      const existing = services.repos.oracleAccounts.getAccountById(id);
+      const creds = services.repos.oracleAccounts.getDecryptedAccountCredentials(id);
+      if (!existing || !creds) {
+        res.status(404).json({ error: 'Oracle account not found.' });
+        return;
+      }
+      if (creds.providerMode === 'oci' && !creds.privateKeyPem) {
+        res.status(400).json({ error: 'Account has no OCI private key configured.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { apply?: unknown; replace?: unknown };
+      const replaceMode = body.replace === true;
+      const provider = createOciProvider(creds.providerMode);
+      const discovered = await provider.discoverRegions(
+        {
+          tenancyOcid: creds.tenancyOcid,
+          userOcid: creds.userOcid,
+          keyFingerprint: creds.keyFingerprint,
+          privateKeyPem: creds.privateKeyPem ?? '',
+        },
+        creds.homeRegion,
+        replaceMode ? [] : existing.regions,
+      );
+
+      recordDiscoveredRegions(
+        discovered.catalog.map((c) => ({ key: c.code, name: c.id })),
+      );
+
+      let updatedAccount = sanitizeAccountSummary(existing);
+      let addedRegions: string[] = [];
+      let removedRegions: string[] = [];
+      if (body.apply === true) {
+        if (!canPerform(auth.user.role, 'oci:account_write')) {
+          res.status(403).json({ error: 'Administrator role required to update monitored regions.' });
+          return;
+        }
+        const ok = await verifyStepUp(services, req, res, {
+          action: 'oci:account_write',
+          targetType: 'oracle_account',
+          targetId: existing.id,
+          targetName: existing.label,
+        });
+        if (!ok) return;
+
+        // Re-read the account immediately before writing so regions added while
+        // awaiting OCI discovery or 2FA step-up are never silently overwritten.
+        const latest = services.repos.oracleAccounts.getAccountById(existing.id);
+        if (!latest) {
+          res.status(404).json({ error: 'Oracle account not found.' });
+          return;
+        }
+
+        // In OCI, each tenancy has one authoritative homeRegion (isHomeRegion=true); update it
+        // in both merge and replace modes when OCI reports it so suggestedHomeRegion fixes mistyped
+        // initial setup, otherwise preserve latest.homeRegion.
+        const authoritativeHome = discovered.subscribedRegions.some((s) => s.isHomeRegion);
+        const nextHomeRegion = authoritativeHome ? discovered.homeRegion : latest.homeRegion;
+        const readySubscribed = discovered.subscribedRegions
+          .filter((s) => s.status === 'READY' || !s.status)
+          .map((s) => s.regionName);
+        const discoveredPool =
+          readySubscribed.length > 0 ? readySubscribed : discovered.monitoredRegions;
+        const discoveredRegions = sanitizeRegions(discoveredPool, nextHomeRegion);
+        const nextRegions = replaceMode
+          ? discoveredRegions
+          : sanitizeRegions([...latest.regions, ...discoveredRegions], nextHomeRegion);
+        addedRegions = nextRegions.filter((r) => !latest.regions.includes(r));
+        removedRegions = latest.regions.filter((r) => !nextRegions.includes(r));
+
+        const saved = services.repos.oracleAccounts.updateAccount(latest.id, {
+          homeRegion: nextHomeRegion,
+          regions: nextRegions,
+        });
+        services.repos.kvConfig.delete(`region_suggestion:${latest.id}`);
+        if (saved) {
+          updatedAccount = sanitizeAccountSummary(saved);
+          services.repos.audit.log({
+            actorUserId: auth.user.id,
+            actorLoginName: auth.user.loginName,
+            actorRole: auth.user.role,
+            sourceIp: auth.sourceIp,
+            operation: 'oci.account.regions_apply',
+            targetType: 'oracle_account',
+            targetId: latest.id,
+            outcome: 'success',
+            details: {
+              previousHomeRegion: latest.homeRegion,
+              homeRegion: saved.homeRegion,
+              previousRegions: latest.regions,
+              regions: saved.regions,
+              addedRegions,
+              removedRegions,
+              replaceMode,
+            },
+          });
+        }
+      }
+
+      const apiList = Array.from(discoveredApiRegionsCache.values());
+      const grouped = groupOciRegionsForSelect(apiList);
+      res.json({
+        ...discovered,
+        ...grouped,
+        addedRegions,
+        removedRegions,
+        account: updatedAccount,
       });
     }),
   );
@@ -197,16 +392,19 @@ export function createAccountRouter(services: AppServices): Router {
       const seedSpecs: Array<{
         label: string;
         homeRegion: string;
+        regions: string[];
         privilegeMode: OraclePrivilegeMode;
       }> = [
         {
           label: 'Sandbox Personal Linux',
           homeRegion: 'ap-singapore-1',
+          regions: ['ap-singapore-1', 'ap-sydney-1'],
           privilegeMode: 'read_only',
         },
         {
           label: 'Sandbox Work Ops',
           homeRegion: 'us-ashburn-1',
+          regions: ['us-ashburn-1'],
           privilegeMode: 'operator',
         },
       ];
@@ -219,7 +417,7 @@ export function createAccountRouter(services: AppServices): Router {
           tenancyOcid: `ocid1.tenancy.oc1..mock${suffix}`,
           userOcid: `ocid1.user.oc1..mock${suffix}`,
           homeRegion: spec.homeRegion,
-          regions: [spec.homeRegion],
+          regions: spec.regions,
           keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
           privilegeMode: spec.privilegeMode,
           providerMode: 'sandbox_mock',

@@ -14,7 +14,9 @@ import {
 } from '@dktx/shared';
 import { ApiError, api, type AccountsPageProps } from '../api/client';
 import { SafeSecretInput } from '../components/SafeSecretInput';
+import { SimpleOracleWizard } from '../components/SimpleOracleWizard';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import {
   buildOciIamPolicySnippets,
   COMMON_OCI_REGIONS,
@@ -264,7 +266,8 @@ function QuotaEditorFields({
  * Multi-account Oracle Cloud Tenancy manager with encrypted write-only key handling,
  * quota templates, minimum OCI IAM policy helper, and Step-Up 2FA protection.
  */
-export function AccountsPage({ user, onChanged }: AccountsPageProps) {
+export function AccountsPage({ user, initialSubView = 'list', onChanged, onNavigate }: AccountsPageProps) {
+  const { simpleMode } = useSimpleMode();
   const [accounts, setAccounts] = useState<OracleAccountSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -336,6 +339,19 @@ export function AccountsPage({ user, onChanged }: AccountsPageProps) {
   useEffect(() => {
     void loadAccounts();
   }, [loadAccounts]);
+
+  if (simpleMode) {
+    return (
+      <SimpleOracleWizard
+        key={initialSubView}
+        user={user}
+        initialSubView={initialSubView}
+        onChanged={onChanged}
+        onDoneNavigateHome={() => onNavigate?.('dashboard')}
+        onBackToSetup={() => onNavigate?.('guide')}
+      />
+    );
+  }
 
   const handleCopyPolicy = async (kind: 'readOnly' | 'operator', text: string) => {
     try {

@@ -106,4 +106,7 @@ public sealed record HelperAdminTunnelRequest
 
     [JsonPropertyName("remoteAdminPort")]
     public int RemoteAdminPort { get; init; } = 8095;
+
+    [JsonPropertyName("ticket")]
+    public string? Ticket { get; init; }
 }

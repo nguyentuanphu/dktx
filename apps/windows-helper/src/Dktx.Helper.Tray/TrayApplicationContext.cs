@@ -64,7 +64,8 @@ public sealed class TrayApplicationContext : ApplicationContext
             applyUpdateAsync: ApplyUpdateInternalAsync,
             getFolderSecurity: () => _config.AuditDataDirectory(),
             fixFolderSecurity: () => _config.EnforceUserOnlyDirectoryPermissions(),
-            eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternal, ct));
+            eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternal, ct),
+            resolveTicketPublicKeyAsync: ResolveServerTicketPublicKeyAsync);
         _server.Start();
 
         _trayIcon = CreateTrayIcon();
@@ -461,6 +462,108 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             return (false, $"Failed to erase local HVR data / Không thể xóa dữ liệu cục bộ: {ex.Message}");
         }
+    }
+
+    private async Task<byte[]?> ResolveServerTicketPublicKeyAsync(
+        string keyId,
+        string? requestOrigin,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(keyId))
+        {
+            return null;
+        }
+
+        var pinned = _config.GetPinnedTicketPublicKey(keyId);
+        if (pinned is not null)
+        {
+            return pinned;
+        }
+
+        // Fast-path for local Control Plane spawned/managed by HVR on this Windows user profile.
+        try
+        {
+            var localPubPath = Path.Combine(_config.ManagedServerDataDirectory, "helper-ticket-public.json");
+            if (File.Exists(localPubPath))
+            {
+                var info = new FileInfo(localPubPath);
+                if ((info.Attributes & FileAttributes.ReparsePoint) == 0)
+                {
+                    var localJson = await File.ReadAllTextAsync(localPubPath, Encoding.UTF8, ct).ConfigureAwait(false);
+                    using var doc = System.Text.Json.JsonDocument.Parse(localJson);
+                    var fileKeyId = doc.RootElement.TryGetProperty("keyId", out var kEl) ? kEl.GetString() : null;
+                    var filePem = doc.RootElement.TryGetProperty("publicKeyPem", out var pEl) ? pEl.GetString() : null;
+                    if (string.Equals(fileKeyId, keyId, StringComparison.Ordinal) &&
+                        !string.IsNullOrWhiteSpace(filePem) &&
+                        _config.TryPinTicketPublicKey(keyId, filePem, out var localRaw))
+                    {
+                        return localRaw;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to direct Control Plane HTTP fetch below.
+        }
+
+        // Fetch strictly from the user-configured DashboardUrl (never an arbitrary browser-supplied URL).
+        var dashUrl = _config.GetDashboardUrl();
+        if (!Uri.TryCreate(dashUrl, UriKind.Absolute, out var dashUri))
+        {
+            return null;
+        }
+
+        var isLoopbackDash = TailscaleGuard.IsLoopbackHost(dashUri.Host);
+        if (!isLoopbackDash && !TailscaleGuard.IsPrivateMeshHost(dashUri.Host))
+        {
+            return null;
+        }
+
+        var fetchBase = $"{dashUri.Scheme}://{dashUri.Authority}";
+        using var noRedirectClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(5),
+        };
+        using var res = await noRedirectClient.GetAsync($"{fetchBase}/api/helper-ticket-public-key", ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode)
+        {
+            return null;
+        }
+
+        var body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var payload = System.Text.Json.JsonDocument.Parse(body);
+        var remoteKeyId = payload.RootElement.TryGetProperty("keyId", out var rkEl) ? rkEl.GetString() : null;
+        var remotePem = payload.RootElement.TryGetProperty("publicKeyPem", out var rpEl) ? rpEl.GetString() : null;
+        if (!string.Equals(remoteKeyId, keyId, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(remotePem) ||
+            !Ed25519Verifier.TryParseSpkiPem(remotePem, out var rawKey, out var computedKeyId) ||
+            !string.Equals(computedKeyId, keyId, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (!isLoopbackDash)
+        {
+            var fp = "SHA256:" + Convert.ToBase64String(SHA256.HashData(rawKey)).TrimEnd('=');
+            var dashPort = dashUri.Port > 0 ? dashUri.Port : (string.Equals(dashUri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ? 443 : 80);
+            var approved = await RequestConsentOnUiThreadAsync(
+                new HelperConsentRequest(
+                    HelperConsentKind.TrustServerTicketKey,
+                    requestOrigin ?? "local",
+                    $"Control Plane Signing Key ({keyId})",
+                    dashUri.Host,
+                    dashPort,
+                    fp,
+                    keyId),
+                ct).ConfigureAwait(false);
+            if (!approved)
+            {
+                return null;
+            }
+        }
+
+        return _config.TryPinTicketPublicKey(keyId, remotePem, out var pinnedRaw) ? pinnedRaw : null;
     }
 
     private Task<bool> RequestConsentOnUiThreadAsync(HelperConsentRequest request, CancellationToken ct) =>

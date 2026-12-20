@@ -8,13 +8,11 @@ import {
   type StepUpProof,
   type UserProfile,
 } from '@dktx/shared';
-import { ApiError, api } from '../api/client';
+import { ApiError, api, type AlertsPageProps } from '../api/client';
+import { SimpleAlertsView } from '../components/SimpleAlertsView';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
-
-export interface AlertsPageProps {
-  user: UserProfile;
-}
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -42,7 +40,8 @@ function severityBadgeClass(severity: AlertSeverity): string {
 /**
  * Alerts center, threshold rule editor, and PWA Web Push (VAPID) notification controls.
  */
-export function AlertsPage({ user }: AlertsPageProps) {
+export function AlertsPage({ user, onNavigate }: AlertsPageProps) {
+  const { simpleMode } = useSimpleMode();
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [includeAcknowledged, setIncludeAcknowledged] = useState(true);
   const [severityFilter, setSeverityFilter] = useState<'all' | AlertSeverity>('all');
@@ -277,6 +276,29 @@ export function AlertsPage({ user }: AlertsPageProps) {
       setPushBusy(false);
     }
   };
+
+  if (simpleMode) {
+    return (
+      <SimpleAlertsView
+        alerts={alerts}
+        loading={loadingAlerts}
+        error={error}
+        pushSupported={pushSupported}
+        pushEnabled={Boolean(pushEndpoint) && notifPermission === 'granted'}
+        pushBusy={pushBusy}
+        canAck={canAck}
+        ackingId={ackingId}
+        banner={banner}
+        onRefresh={loadData}
+        onAck={handleAcknowledge}
+        onEnablePush={handleEnablePush}
+        onDisablePush={handleDisablePush}
+        onSendTestPush={handleSendTestPush}
+        onDismissBanner={() => setBanner(null)}
+        onNavigate={onNavigate}
+      />
+    );
+  }
 
   return (
     <div className="dktx-grid" style={{ gap: 18 }}>

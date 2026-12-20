@@ -1001,20 +1001,64 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     });
     assert.equal(replayCode, 4401);
 
-    // RDP launch intent succeeds for private-mesh host
+    // Free-form host or port overrides on SSH ticket must be refused (400)
+    const sshOverrideRejected = await apiRequest(baseUrl, `/api/instances/${opsLinux.id}/ssh-ticket`, {
+      method: 'POST',
+      jar: op2.jar,
+      body: {
+        host: '198.51.100.1',
+        port: 2222,
+      },
+    });
+    assert.equal(sshOverrideRejected.status, 400);
+
+    // Chain rdpAdmin from sshAdmin so sshAdminTotp/rdpAdmin keep fresh TOTP budget for safetyadmin
+    const rdpAdmin = await enrollUserWithTotp(
+      sshAdminJar,
+      sshAdminTotp,
+      'rdpadmin',
+      'TestRdpAdmin!2026',
+      'Administrator',
+    );
+    sshAdminJar = rdpAdmin.jar;
+    sshAdminTotp = rdpAdmin.wallet;
+    const op3 = await enrollUserWithTotp(
+      sshAdminJar,
+      sshAdminTotp,
+      'operator3',
+      'TestOperator3!2026',
+      'Operator',
+    );
+
+    // RDP launch intent requires 2FA step-up (Phase A -> 428 STEP_UP_REQUIRED)
+    const rdpNoStepUp = await apiRequest(
+      baseUrl,
+      `/api/instances/${opsWin.id}/rdp-launch-intent`,
+      { method: 'POST', jar: op3.jar, body: { fullScreen: true } },
+    );
+    assert.equal(rdpNoStepUp.status, 428);
+    assert.equal((rdpNoStepUp.data as { code?: string }).code, 'STEP_UP_REQUIRED');
+
+    // RDP launch intent succeeds with 2FA step-up and emits credential-less rdpUri / .rdp file
     const rdpOk = await apiRequest<{
       intent: { host: string; port: number; username: string };
       dktxUri: string;
+      rdpUri: string;
+      rdpFileContent: string;
     }>(baseUrl, `/api/instances/${opsWin.id}/rdp-launch-intent`, {
       method: 'POST',
-      jar: op2.jar,
-      body: { fullScreen: true },
+      jar: op3.jar,
+      body: { fullScreen: true, stepUp: { totpCode: op3.wallet.nextCode() } },
     });
     assert.equal(rdpOk.status, 200);
     assert.equal(rdpOk.data.intent.host, '100.64.10.12');
     assert.match(rdpOk.data.dktxUri, /^dktx:\/\/rdp\?/);
+    assert.match(rdpOk.data.rdpUri, /^rdp:\/\/full%20address=s:100\.64\.10\.12/);
+    assert.match(rdpOk.data.rdpFileContent, /full address:s:100\.64\.10\.12/);
+    assert.match(rdpOk.data.rdpFileContent, /prompt for credentials:i:1/);
+    assert.ok(!rdpOk.data.rdpFileContent.toLowerCase().includes('password'));
 
-    // Instance with NO private-mesh IP must reject RDP launch intent
+    // Instance with NO private-mesh IP must reject RDP launch intent even with valid 2FA step-up
     const publicOnlyInst = ctx.repos.instances.upsertInstance({
       oracleAccountId: operatorAccountId,
       compartmentId: opsWin.compartmentId,
@@ -1034,7 +1078,11 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     const rdpRejected = await apiRequest(
       baseUrl,
       `/api/instances/${publicOnlyInst.id}/rdp-launch-intent`,
-      { method: 'POST', jar: op2.jar, body: {} },
+      {
+        method: 'POST',
+        jar: op3.jar,
+        body: { stepUp: { totpCode: op3.wallet.nextCode() } },
+      },
     );
     assert.equal(rdpRejected.status, 422);
   });
@@ -3172,5 +3220,429 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       await isoCtx.close();
       rmSync(isoDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region Apply)', () => {
+  let tmpDir: string;
+  let ctx: DktxAppContext;
+  let baseUrl: string;
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-simple-sec-test-'));
+    ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      rpId: '127.0.0.1',
+      rpOrigin: 'http://127.0.0.1',
+      cookieSecure: false,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('requires 2FA for helper-ssh-ticket, ignores browser-supplied target, and audits applied region suggestions', async () => {
+    const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+    const jar = new CookieJar();
+    const bootRes = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      jar,
+      body: {
+        loginName: 'secadmin',
+        password: 'TestSecAdmin!2026',
+        setupToken,
+      },
+    });
+    assert.equal(bootRes.status, 201, bootRes.rawText);
+
+    const setupTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar,
+    });
+    assert.equal(setupTotp.status, 200);
+    const wallet = new TotpWallet(setupTotp.data.secret);
+    const verifyTotp = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar,
+      body: { code: wallet.nextCode() },
+    });
+    assert.equal(verifyTotp.status, 200);
+
+    const seedRes = await apiRequest(baseUrl, '/api/accounts/seed-sandbox', {
+      method: 'POST',
+      jar,
+      body: { stepUp: { totpCode: wallet.nextCode(), typedConfirmation: 'sandbox' } },
+    });
+    assert.equal(seedRes.status, 201, seedRes.rawText);
+
+    const dashRes = await apiRequest<DashboardSummary>(baseUrl, '/api/dashboard', { jar });
+    assert.equal(dashRes.status, 200);
+    const linuxInst = dashRes.data.instances.find((i) => i.osType === 'linux')!;
+    const acc = dashRes.data.accounts[0]!;
+
+    // 1. Public key endpoint exposes non-secret Ed25519 SPKI PEM + keyId
+    const pubKeyRes = await apiRequest<{ ok: boolean; keyId: string; publicKeyPem: string }>(
+      baseUrl,
+      '/api/helper-ticket-public-key',
+    );
+    assert.equal(pubKeyRes.status, 200);
+    assert.match(pubKeyRes.data.keyId, /^[0-9a-f]{16}$/);
+    assert.match(pubKeyRes.data.publicKeyPem, /BEGIN PUBLIC KEY/);
+
+    // 2. Helper SSH ticket refuses missing 2FA step-up
+    const noStepUp = await apiRequest(baseUrl, `/api/instances/${linuxInst.id}/helper-ssh-ticket`, {
+      method: 'POST',
+      jar,
+      body: { host: '198.51.100.99', port: 9999, username: 'attacker' },
+    });
+    assert.equal(noStepUp.status, 428);
+
+    const createRegRes = await apiRequest(baseUrl, '/api/users', {
+      method: 'POST',
+      jar,
+      body: {
+        loginName: 'regionadmin',
+        password: 'TestRegionAdmin!2026',
+        role: 'Administrator',
+        stepUp: { totpCode: wallet.nextCode() },
+      },
+    });
+    assert.equal(createRegRes.status, 201, createRegRes.rawText);
+    const regJar = new CookieJar();
+    const loginRegRes = await apiRequest(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      jar: regJar,
+      body: {
+        loginName: 'regionadmin',
+        password: 'TestRegionAdmin!2026',
+        deviceLabel: 'regionadmin-agent',
+      },
+    });
+    assert.equal(loginRegRes.status, 200);
+    const setupRegTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar: regJar,
+    });
+    assert.equal(setupRegTotp.status, 200);
+    const regWallet = new TotpWallet(setupRegTotp.data.secret);
+    const verifyRegTotp = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar: regJar,
+      body: { code: regWallet.nextCode() },
+    });
+    assert.equal(verifyRegTotp.status, 200);
+    const regAdmin = { jar: regJar, wallet: regWallet };
+
+    const createTunnelRes = await apiRequest(baseUrl, '/api/users', {
+      method: 'POST',
+      jar: regAdmin.jar,
+      body: {
+        loginName: 'tunneladmin',
+        password: 'TestTunnelAdmin!2026',
+        role: 'Administrator',
+        stepUp: { totpCode: regAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(createTunnelRes.status, 201, createTunnelRes.rawText);
+    const tunJar = new CookieJar();
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          jar: tunJar,
+          body: {
+            loginName: 'tunneladmin',
+            password: 'TestTunnelAdmin!2026',
+            deviceLabel: 'tunneladmin-agent',
+          },
+        })
+      ).status,
+      200,
+    );
+    const setupTunTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar: tunJar,
+    });
+    const tunWallet = new TotpWallet(setupTunTotp.data.secret);
+    assert.equal(
+      (
+        await apiRequest(baseUrl, '/api/auth/totp/verify', {
+          method: 'POST',
+          jar: tunJar,
+          body: { code: tunWallet.nextCode() },
+        })
+      ).status,
+      200,
+    );
+    const tunnelAdmin = { jar: tunJar, wallet: tunWallet };
+
+    // 3. Valid 2FA issues signed ticket with SERVER-CHOSEN host/port/username, ignoring spoofed body target
+    const ticketRes = await apiRequest<{
+      ticket: string;
+      keyId: string;
+      connectInfo: { instanceId: string; host: string; port: number; username: string };
+    }>(baseUrl, `/api/instances/${linuxInst.id}/helper-ssh-ticket`, {
+      method: 'POST',
+      jar: tunnelAdmin.jar,
+      body: {
+        host: '198.51.100.99',
+        port: 9999,
+        username: 'attacker',
+        instanceId: 'other-id',
+        stepUp: { totpCode: tunnelAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(ticketRes.status, 200, ticketRes.rawText);
+    assert.equal(ticketRes.data.keyId, pubKeyRes.data.keyId);
+    assert.equal(ticketRes.data.connectInfo.instanceId, linuxInst.id);
+    assert.notEqual(ticketRes.data.connectInfo.host, '198.51.100.99');
+    assert.equal(ticketRes.data.connectInfo.username, linuxInst.sshUsername);
+
+    // 3b. Admin-tunnel ticket ALSO requires server 2FA step-up, binds server-chosen host & port, and audits
+    const tunnelTicketRes = await apiRequest<{
+      ticket: string;
+      keyId: string;
+      connectInfo: { instanceId: string; host: string; port: number; username: string; remoteAdminPort: number };
+    }>(baseUrl, `/api/instances/${linuxInst.id}/helper-admin-tunnel-ticket`, {
+      method: 'POST',
+      jar: tunnelAdmin.jar,
+      body: {
+        host: '198.51.100.99',
+        sshPort: 9999,
+        username: 'attacker',
+        remoteAdminPort: 8098,
+        stepUp: { totpCode: tunnelAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(tunnelTicketRes.status, 200, tunnelTicketRes.rawText);
+    assert.equal(tunnelTicketRes.data.connectInfo.remoteAdminPort, 8098);
+    assert.notEqual(tunnelTicketRes.data.connectInfo.host, '198.51.100.99');
+    assert.ok(ctx.helperSshTickets?.verify(tunnelTicketRes.data.ticket, 'admin_tunnel'));
+    assert.equal(ctx.helperSshTickets?.verify(tunnelTicketRes.data.ticket, 'ssh'), null);
+
+    const auditEntries = ctx.repos.audit.list(50).entries;
+    assert.ok(
+      auditEntries.some(
+        (e) => e.operation === 'instance:helper_ssh_ticket' && e.targetId === linuxInst.id,
+      ),
+    );
+    assert.ok(
+      auditEntries.some(
+        (e) => e.operation === 'instance:helper_admin_tunnel_ticket' && e.targetId === linuxInst.id,
+      ),
+    );
+
+    // 4. Region suggestion stays intact on plain GET reads and apply merges with user-added regions
+    const suggestionJson = JSON.stringify({
+      suggestedRegions: [acc.homeRegion, 'ap-tokyo-1'],
+      suggestedHomeRegion: null,
+      missingRegions: ['ap-tokyo-1'],
+      detectedAt: new Date().toISOString(),
+    });
+    ctx.repos.kvConfig.set(`region_suggestion:${acc.id}`, suggestionJson, false);
+
+    // Also add an already-monitored stale suggestion case to prove GET /api/accounts NEVER deletes kvConfig
+    const userAddedRegion = 'us-phoenix-1';
+    ctx.repos.oracleAccounts.updateAccount(acc.id, {
+      regions: Array.from(new Set([...acc.regions, userAddedRegion])),
+    });
+    const listBefore = await apiRequest<{ accounts: OracleAccountSummary[] }>(baseUrl, '/api/accounts', { jar });
+    const accView = listBefore.data.accounts.find((a) => a.id === acc.id)!;
+    assert.deepEqual(accView.regionSuggestion?.missingRegions, ['ap-tokyo-1']);
+    assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), suggestionJson);
+
+    // Even when a suggestion has zero missing regions left, plain GET read must NOT delete kvConfig
+    const emptyMissingJson = JSON.stringify({
+      suggestedRegions: acc.regions,
+      suggestedHomeRegion: null,
+      missingRegions: [],
+      detectedAt: new Date().toISOString(),
+    });
+    ctx.repos.kvConfig.set(`region_suggestion:${acc.id}`, emptyMissingJson, false);
+    await apiRequest<{ accounts: OracleAccountSummary[] }>(baseUrl, '/api/accounts', { jar });
+    assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), emptyMissingJson);
+
+    const applyRes = await apiRequest<{ account: OracleAccountSummary; removedRegions?: string[] }>(
+      baseUrl,
+      `/api/accounts/${acc.id}/discover-regions`,
+      {
+        method: 'POST',
+        jar: regAdmin.jar,
+        body: {
+          apply: true,
+          stepUp: {
+            totpCode: regAdmin.wallet.nextCode(),
+            typedConfirmation: acc.label,
+          },
+        },
+      },
+    );
+    assert.equal(applyRes.status, 200, applyRes.rawText);
+    assert.ok(applyRes.data.account.regions.includes(userAddedRegion), 'user-added region must be preserved on apply');
+    assert.deepEqual(applyRes.data.removedRegions, []);
+    assert.equal(ctx.repos.kvConfig.get(`region_suggestion:${acc.id}`), null);
+    assert.ok(
+      ctx.repos.audit
+        .list(50)
+        .entries.some((e) => e.operation === 'oci.account.regions_apply' && e.targetId === acc.id),
+    );
+  });
+});
+
+describe('Region Apply Concurrency & Replace Mode', () => {
+  let tmpDir: string;
+  let ctx: DktxAppContext;
+  let baseUrl: string;
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-region-apply-test-'));
+    ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      rpId: '127.0.0.1',
+      rpOrigin: 'http://127.0.0.1',
+      cookieSecure: false,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await ctx.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('re-reads concurrent region additions before applying and drops extra regions when replace: true', async () => {
+    const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+    const jar = new CookieJar();
+    const bootRes = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+      method: 'POST',
+      jar,
+      body: {
+        loginName: 'regionreplaceadmin',
+        password: 'TestRegionReplace!2026',
+        setupToken,
+      },
+    });
+    assert.equal(bootRes.status, 201, bootRes.rawText);
+
+    const setupTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+      method: 'POST',
+      jar,
+    });
+    assert.equal(setupTotp.status, 200);
+    const wallet = new TotpWallet(setupTotp.data.secret);
+    const verifyTotp = await apiRequest(baseUrl, '/api/auth/totp/verify', {
+      method: 'POST',
+      jar,
+      body: { code: wallet.nextCode() },
+    });
+    assert.equal(verifyTotp.status, 200);
+
+    const userAddedRegion = 'us-phoenix-1';
+    const concurrentRegion = 'eu-milan-1';
+    const acc = ctx.repos.oracleAccounts.createAccount({
+      label: 'Concurrency Test Account',
+      tenancyOcid: 'ocid1.tenancy.oc1..mockconcurrent1',
+      userOcid: 'ocid1.user.oc1..mockconcurrent1',
+      homeRegion: 'ap-singapore-1',
+      regions: ['ap-singapore-1', userAddedRegion],
+      keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
+      privilegeMode: 'operator',
+      providerMode: 'sandbox_mock',
+    });
+
+    const origGetDecrypted = ctx.repos.oracleAccounts.getDecryptedAccountCredentials.bind(
+      ctx.repos.oracleAccounts,
+    );
+    let injectedConcurrent = false;
+    ctx.repos.oracleAccounts.getDecryptedAccountCredentials = (accountId: string) => {
+      const result = origGetDecrypted(accountId);
+      if (accountId === acc.id && !injectedConcurrent) {
+        injectedConcurrent = true;
+        const current = ctx.repos.oracleAccounts.getAccountById(acc.id)!;
+        ctx.repos.oracleAccounts.updateAccount(acc.id, {
+          regions: Array.from(new Set([...current.regions, concurrentRegion])),
+        });
+      }
+      return result;
+    };
+
+    try {
+      const mergeRaceRes = await apiRequest<{
+        account: OracleAccountSummary;
+        addedRegions?: string[];
+        removedRegions?: string[];
+      }>(baseUrl, `/api/accounts/${acc.id}/discover-regions`, {
+        method: 'POST',
+        jar,
+        body: {
+          apply: true,
+          stepUp: {
+            totpCode: wallet.nextCode(),
+            typedConfirmation: acc.label,
+          },
+        },
+      });
+      assert.equal(mergeRaceRes.status, 200, mergeRaceRes.rawText);
+      assert.equal(injectedConcurrent, true);
+      assert.ok(
+        mergeRaceRes.data.account.regions.includes(concurrentRegion),
+        'region added concurrently between initial read and write must survive merge apply',
+      );
+      assert.ok(mergeRaceRes.data.account.regions.includes(userAddedRegion));
+      assert.ok(mergeRaceRes.data.account.regions.includes('ap-sydney-1'));
+      assert.deepEqual(mergeRaceRes.data.removedRegions, []);
+    } finally {
+      ctx.repos.oracleAccounts.getDecryptedAccountCredentials = origGetDecrypted;
+    }
+
+    const replaceRes = await apiRequest<{
+      account: OracleAccountSummary;
+      addedRegions?: string[];
+      removedRegions?: string[];
+    }>(baseUrl, `/api/accounts/${acc.id}/discover-regions`, {
+      method: 'POST',
+      jar,
+      body: {
+        apply: true,
+        replace: true,
+        stepUp: {
+          totpCode: wallet.nextCode(),
+          typedConfirmation: acc.label,
+        },
+      },
+    });
+    assert.equal(replaceRes.status, 200, replaceRes.rawText);
+    assert.equal(replaceRes.data.account.regions.includes(userAddedRegion), false);
+    assert.equal(replaceRes.data.account.regions.includes(concurrentRegion), false);
+    assert.ok(replaceRes.data.removedRegions?.includes(userAddedRegion));
+    assert.ok(replaceRes.data.removedRegions?.includes(concurrentRegion));
+    assert.ok(replaceRes.data.account.regions.includes('ap-singapore-1'));
+    assert.ok(replaceRes.data.account.regions.includes('ap-sydney-1'));
+    const replaceAudit = ctx.repos.audit
+      .list(50)
+      .entries.find(
+        (e) =>
+          e.operation === 'oci.account.regions_apply' &&
+          e.targetId === acc.id &&
+          (JSON.parse(e.detailsJson || '{}') as Record<string, unknown>)?.replaceMode === true,
+      );
+    assert.ok(replaceAudit, 'replaceMode: true must be recorded in audit log');
   });
 });

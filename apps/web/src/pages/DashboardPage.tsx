@@ -12,6 +12,8 @@ import {
 } from '@dktx/shared';
 import { ApiError, api, type AppTab, type DashboardPageProps } from '../api/client';
 import { AccountCostBarChart } from '../components/Charts';
+import { SimpleDashboardView } from '../components/SimpleDashboardView';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import {
   buildAccountQuotaMetrics,
   computeFleetTotals,
@@ -137,6 +139,7 @@ function MetricProgressBar({
  * and cross-account Linux/Windows VPS fleet filtering.
  */
 export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPageProps) {
+  const { simpleMode } = useSimpleMode();
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -305,9 +308,25 @@ export function DashboardPage({ user, onOpenInstance, onNavigate }: DashboardPag
     setAtIdleRiskOnly(false);
   };
 
-  const navigateTab = (tab: AppTab) => {
-    onNavigate(tab);
+  const navigateTab = (tab: AppTab, subView?: string) => {
+    onNavigate(tab, subView);
   };
+
+  if (simpleMode) {
+    return (
+      <SimpleDashboardView
+        user={user}
+        dashboard={dashboard}
+        loading={loading}
+        syncingAll={syncingAll}
+        error={error}
+        onRefresh={() => loadDashboard(false)}
+        onSyncAll={handleSyncAll}
+        onOpenInstance={onOpenInstance}
+        onNavigate={navigateTab}
+      />
+    );
+  }
 
   if (loading && !dashboard) {
     return (

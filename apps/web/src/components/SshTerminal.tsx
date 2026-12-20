@@ -400,7 +400,7 @@ export function SshTerminal({
     }
   };
 
-  const handleConnectHelper = async () => {
+  const handleConnectHelper = () => {
     setError(null);
     setStatusMessage(null);
     setRawTunnelBannerHint(false);
@@ -410,16 +410,6 @@ export function SshTerminal({
       return;
     }
 
-    const cleanHost = sshHost.trim();
-    if (!cleanHost || !isPrivateMeshHost(cleanHost, true)) {
-      setError('Refusing SSH connection: target host must be a Tailscale (100.64.0.0/10 or *.ts.net) or private mesh IP.');
-      return;
-    }
-    const cleanUser = sshUsername.trim();
-    if (!cleanUser) {
-      setError('SSH username is required.');
-      return;
-    }
     const token = activePairingToken.trim();
     if (token.length < 16) {
       setError('Enter the Windows Helper pairing token (min 16 characters) from your tray app before connecting.');
@@ -430,12 +420,28 @@ export function SshTerminal({
       return;
     }
 
-    disconnectSocket();
-    setConnState('connecting');
+    setStepUpError(null);
+    setRequiresTypedTarget(false);
     setMode('helper');
     modeRef.current = 'helper';
+    setStepUpOpen(true);
+  };
+
+  const executeHelperConnectWithStepUp = async (proof: StepUpProof) => {
+    setStepUpBusy(true);
+    setStepUpError(null);
+    setError(null);
 
     try {
+      const helperTicket = await api.createHelperSshTicket(instance.id, proof);
+      const token = activePairingToken.trim();
+      setStepUpOpen(false);
+
+      disconnectSocket();
+      setConnState('connecting');
+      setMode('helper');
+      modeRef.current = 'helper';
+
       fitAddonRef.current?.fit();
       const cols = termRef.current?.cols ?? 120;
       const rows = termRef.current?.rows ?? 36;
@@ -446,7 +452,7 @@ export function SshTerminal({
       const wsUrl = `ws://127.0.0.1:${activePort}${wsPath}?ts=${ts}&nonce=${encodeURIComponent(nonce)}&sig=${encodeURIComponent(sig)}`;
 
       termRef.current?.writeln(
-        `\r\n\x1b[36m[helper]\x1b[0m Connecting via Windows Helper (127.0.0.1:${activePort}) to ${cleanUser}@${cleanHost}:${sshPort}...`,
+        `\r\n\x1b[36m[helper]\x1b[0m Connecting via Windows Helper (127.0.0.1:${activePort}) to ${helperTicket.connectInfo.username}@${helperTicket.connectInfo.host}:${helperTicket.connectInfo.port}...`,
       );
 
       const ws = new WebSocket(wsUrl);
@@ -460,11 +466,7 @@ export function SshTerminal({
         if (wsRef.current !== ws) return;
         ws.send(
           JSON.stringify({
-            instanceId: instance.id,
-            displayName: instance.displayName,
-            host: cleanHost,
-            port: sshPort,
-            username: cleanUser,
+            ticket: helperTicket.ticket,
             keyId: selectedKeyId || undefined,
             cols,
             rows,
@@ -472,7 +474,9 @@ export function SshTerminal({
           }),
         );
         setConnState('connected_helper');
-        setStatusMessage(`Windows Helper PTY active (${cleanUser}@${cleanHost}:${sshPort}).`);
+        setStatusMessage(
+          `Windows Helper PTY active (${helperTicket.connectInfo.username}@${helperTicket.connectInfo.host}:${helperTicket.connectInfo.port}).`,
+        );
         termRef.current?.focus();
       };
 
@@ -496,8 +500,16 @@ export function SshTerminal({
         termRef.current?.writeln(`\r\n\x1b[90m[helper closed: code ${event.code}${reason}]\x1b[0m`);
       };
     } catch (err) {
-      setConnState('error');
-      setError(err instanceof Error ? err.message : 'Failed to initiate Windows Helper SSH session.');
+      if (
+        err instanceof ApiError &&
+        (err.requiresTypedConfirmation || /typed|confirm/i.test(err.message))
+      ) {
+        setRequiresTypedTarget(true);
+      }
+      setConnState('disconnected');
+      setStepUpError(err instanceof Error ? err.message : 'Failed to issue Windows Helper SSH ticket.');
+    } finally {
+      setStepUpBusy(false);
     }
   };
 
@@ -916,6 +928,8 @@ export function SshTerminal({
               onClick={() => {
                 setStepUpError(null);
                 setRequiresTypedTarget(false);
+                setMode('server');
+                modeRef.current = 'server';
                 setStepUpOpen(true);
               }}
             >
@@ -965,8 +979,16 @@ export function SshTerminal({
 
       <StepUpDialog
         open={stepUpOpen}
-        title={`Authorize Server SSH Ticket for "${instance.displayName}"`}
-        description="Verify 2FA to issue a single-use 30-second private-mesh SSH tunnel ticket."
+        title={
+          mode === 'helper'
+            ? `Authorize Windows Helper SSH Ticket for "${instance.displayName}"`
+            : `Authorize Server SSH Ticket for "${instance.displayName}"`
+        }
+        description={
+          mode === 'helper'
+            ? 'Verify 2FA to issue a single-use signed ticket with server-selected host for Windows Helper.'
+            : 'Verify 2FA to issue a single-use 30-second private-mesh SSH tunnel ticket.'
+        }
         confirmLabel="Issue Ticket & Connect"
         requiredTargetName={requiresTypedTarget ? instance.displayName : undefined}
         totpEnabled={user.totpEnabled}
@@ -979,7 +1001,9 @@ export function SshTerminal({
             setStepUpError(null);
           }
         }}
-        onConfirm={handleConnectServerTunnel}
+        onConfirm={(proof) =>
+          mode === 'helper' ? executeHelperConnectWithStepUp(proof) : handleConnectServerTunnel(proof)
+        }
       />
     </section>
   );

@@ -2,11 +2,14 @@ import { useEffect, useId, useState, type FormEvent } from 'react';
 import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 import { normalizeTargetMatch, type StepUpProof } from '@dktx/shared';
 import { api } from '../api/client';
+import { useSimpleMode } from '../context/SimpleModeContext';
+import { translatePlainError } from '../utils/plainErrors';
 
 export interface StepUpDialogProps {
   open: boolean;
   title: string;
   description?: string;
+  impactWarning?: string | null;
   confirmLabel?: string;
   /** When set, the user must type this exact target/machine name before Submit activates. */
   requiredTargetName?: string | null;
@@ -26,7 +29,8 @@ export function StepUpDialog({
   open,
   title,
   description,
-  confirmLabel = 'Verify & Execute',
+  impactWarning,
+  confirmLabel,
   requiredTargetName,
   totpEnabled = true,
   passkeyCount,
@@ -35,6 +39,7 @@ export function StepUpDialog({
   onCancel,
   onConfirm,
 }: StepUpDialogProps) {
+  const { lang, simpleMode, bi } = useSimpleMode();
   const titleId = useId();
   const targetInputId = useId();
   const totpInputId = useId();
@@ -158,15 +163,26 @@ export function StepUpDialog({
           </button>
         </div>
 
+        {impactWarning && (
+          <div className="sm-impact-box" role="note" style={{ fontWeight: 600 }}>
+            ⚠ {impactWarning}
+          </div>
+        )}
+
         {noMethodsEnrolled && (
           <div className="dktx-alert-banner dktx-alert-warning" role="alert">
-            No 2FA method is enrolled on your account. Configure TOTP or a Passkey in Audit &amp; Security first.
+            {bi(
+              'Bạn chưa bật bảo mật 2 lớp (2FA). Hãy bật TOTP hoặc Passkey trong mục Bảo mật trước.',
+              'No 2FA method is enrolled on your account. Configure TOTP or a Passkey in Security first.',
+            )}
           </div>
         )}
 
         {visibleError && (
           <div className="dktx-alert-banner dktx-alert-error" role="alert">
-            <span>{visibleError}</span>
+            <span>
+              {simpleMode ? translatePlainError(visibleError, lang).title : visibleError}
+            </span>
           </div>
         )}
 
@@ -174,10 +190,11 @@ export function StepUpDialog({
           {needsTargetConfirm && (
             <div className="dktx-target-confirm-box">
               <label htmlFor={targetInputId} className="dktx-label" style={{ color: '#fecaca' }}>
-                Type exact target name to confirm
+                {bi('Gõ lại đúng tên máy để xác nhận', 'Type exact target name to confirm')}
               </label>
               <div className="dktx-hint" style={{ color: '#fca5a5' }}>
-                Required target: <code className="dktx-code">{trimmedRequiredTarget}</code>
+                {bi('Tên cần gõ:', 'Required name:')}{' '}
+                <code className="dktx-code">{trimmedRequiredTarget}</code>
               </div>
               <input
                 id={targetInputId}
@@ -197,7 +214,7 @@ export function StepUpDialog({
           {totpEnabled !== false && (
             <div className="dktx-field">
               <label htmlFor={totpInputId} className="dktx-label">
-                Authenticator 6-digit TOTP code
+                {bi('Mã bảo mật 2 lớp (6 số trên điện thoại)', 'Authenticator 6-digit 2FA code')}
               </label>
               <input
                 id={totpInputId}
@@ -218,7 +235,11 @@ export function StepUpDialog({
 
           {webauthnAvailable && (
             <>
-              {totpEnabled !== false && <div className="dktx-divider">or verify with passkey</div>}
+              {totpEnabled !== false && (
+                <div className="dktx-divider">
+                  {bi('hoặc xác nhận bằng vân tay / Passkey', 'or verify with passkey')}
+                </div>
+              )}
               <button
                 type="button"
                 className="dktx-btn dktx-btn-secondary"
@@ -226,11 +247,14 @@ export function StepUpDialog({
                 onClick={() => void handlePasskeyVerify()}
               >
                 <span aria-hidden="true">&#128273;</span>
-                <span>Verify with Passkey (WebAuthn)</span>
+                <span>{bi('Xác nhận bằng Passkey / Vân tay', 'Verify with Passkey (WebAuthn)')}</span>
               </button>
               {needsTargetConfirm && !targetMatches && (
                 <div className="dktx-hint">
-                  Enter the exact target name above before activating TOTP or Passkey verification.
+                  {bi(
+                    'Hãy gõ đúng tên máy ở trên trước khi nhập mã xác nhận.',
+                    'Enter the exact target name above before activating 2FA verification.',
+                  )}
                 </div>
               )}
             </>
@@ -239,18 +263,20 @@ export function StepUpDialog({
           <div className="dktx-modal-footer">
             <button
               type="button"
-              className="dktx-btn dktx-btn-ghost"
+              className="sm-btn"
               onClick={onCancel}
               disabled={isBusy}
             >
-              Cancel
+              {bi('Hủy bỏ', 'Cancel')}
             </button>
             <button
               type="submit"
-              className="dktx-btn dktx-btn-primary"
+              className="sm-btn sm-btn-primary"
               disabled={!canSubmitTotp}
             >
-              {isBusy ? 'Verifying…' : confirmLabel}
+              {isBusy
+                ? bi('Đang xác nhận…', 'Verifying…')
+                : confirmLabel ?? bi('Xác nhận thực hiện', 'Verify & Execute')}
             </button>
           </div>
         </form>

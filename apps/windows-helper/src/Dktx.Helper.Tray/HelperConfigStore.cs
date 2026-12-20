@@ -386,6 +386,54 @@ public sealed class HelperConfigStore
         }
     }
 
+    public byte[]? GetPinnedTicketPublicKey(string keyId)
+    {
+        if (string.IsNullOrWhiteSpace(keyId))
+        {
+            return null;
+        }
+
+        lock (_sync)
+        {
+            if (!_settings.PinnedTicketKeys.TryGetValue(keyId.Trim(), out var pem))
+            {
+                return null;
+            }
+
+            if (Ed25519Verifier.TryParseSpkiPem(pem, out var rawKey, out var parsedKeyId) &&
+                string.Equals(parsedKeyId, keyId.Trim(), StringComparison.Ordinal))
+            {
+                return rawKey;
+            }
+
+            return null;
+        }
+    }
+
+    public bool TryPinTicketPublicKey(string expectedKeyId, string spkiPublicKeyPem, out byte[] rawKey)
+    {
+        rawKey = [];
+        if (string.IsNullOrWhiteSpace(expectedKeyId) ||
+            !Ed25519Verifier.TryParseSpkiPem(spkiPublicKeyPem, out rawKey, out var computedKeyId) ||
+            !string.Equals(computedKeyId, expectedKeyId.Trim(), StringComparison.Ordinal))
+        {
+            rawKey = [];
+            return false;
+        }
+
+        lock (_sync)
+        {
+            var nextMap = new Dictionary<string, string>(_settings.PinnedTicketKeys, StringComparer.Ordinal)
+            {
+                [computedKeyId] = spkiPublicKeyPem.Trim(),
+            };
+            _settings = _settings with { PinnedTicketKeys = nextMap };
+            SaveSettingsLocked();
+        }
+
+        return true;
+    }
+
     public FolderSecurityReport AuditDataDirectory() =>
         UserOnlyDirectorySecurity.AuditDirectory(DataDirectory);
 
@@ -665,5 +713,8 @@ public sealed class HelperConfigStore
 
         [JsonPropertyName("protectedPairingTokenBase64")]
         public string? ProtectedPairingTokenBase64 { get; init; }
+
+        [JsonPropertyName("pinnedTicketKeys")]
+        public Dictionary<string, string> PinnedTicketKeys { get; init; } = new(StringComparer.Ordinal);
     }
 }

@@ -12,21 +12,29 @@ import {
   type AlertRuleConfig,
   type AuditLogEntry,
   type AutoDiscoveryReport,
+  type ControlV2BackupsResponse,
+  type ControlV2OperationResponse,
+  type ControlV2PlayersResponse,
+  type ControlV2StatusResponse,
   type DashboardSummary,
+  type DiscoveredAccountRegionsResponse,
   type DiscoveredHnmoEndpoint,
   type DiscoveredTailscalePeer,
   type GeneratedOciKeySummary,
   type GoogleAuthConfigSummary,
   type GoogleAuthConfigUpdateInput,
+  type GroupedOciRegions,
   type HelperKeyMetadata,
   type HelperRdpLaunchRequest,
   type HelperSshConnectRequest,
+  type HelperSshTicketResponse,
   type HnmoControlStatus,
   type HnmoLinkSummary,
   type HvrUpdateStatus,
   type InstanceMetricPoint,
   type InstancePowerAction,
   type LocalStorageSecurityStatus,
+  type OciSdkRegionEntry,
   type OracleAccountCreateInput,
   type OracleAccountSummary,
   type OracleAccountUpdateInput,
@@ -52,18 +60,21 @@ export type AppTab = 'dashboard' | 'accounts' | 'hnmo' | 'alerts' | 'security' |
 export interface DashboardPageProps {
   user: UserProfile;
   onOpenInstance: (instanceId: string) => void;
-  onNavigate: (tab: AppTab) => void;
+  onNavigate: (tab: AppTab, subView?: string) => void;
 }
 
 export interface AccountsPageProps {
   user: UserProfile;
+  initialSubView?: 'list' | 'add' | 'control';
   onChanged?: () => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 export interface InstanceDetailPageProps {
   user: UserProfile;
   instanceId: string;
   onBack: () => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
   helperBridge: HelperBridge;
 }
 
@@ -74,6 +85,7 @@ export interface HnmoPageProps {
 
 export interface AlertsPageProps {
   user: UserProfile;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 export interface AuditSecurityPageProps {
@@ -164,13 +176,8 @@ export interface LocalHnmoDetection {
 }
 
 export interface HelperAdminTunnelRequest {
-  instanceId?: string;
-  displayName?: string;
-  host: string;
-  sshPort?: number;
-  username: string;
+  ticket: string;
   keyId?: string;
-  remoteAdminPort?: number;
   password?: string;
 }
 
@@ -866,6 +873,26 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async getOciRegions(): Promise<GroupedOciRegions & { catalog: OciSdkRegionEntry[]; apiDiscoveredCount: number }> {
+      const { data } = await request<GroupedOciRegions & { catalog: OciSdkRegionEntry[]; apiDiscoveredCount: number }>(
+        '/api/accounts/regions',
+      );
+      return data;
+    },
+
+    async discoverAccountRegions(
+      id: string,
+      opts?: { apply?: boolean; stepUp?: StepUpProof },
+    ): Promise<DiscoveredAccountRegionsResponse & GroupedOciRegions & { account: OracleAccountSummary }> {
+      const { data } = await request<
+        DiscoveredAccountRegionsResponse & GroupedOciRegions & { account: OracleAccountSummary }
+      >(`/api/accounts/${encodeURIComponent(id)}/discover-regions`, {
+        method: 'POST',
+        body: opts ?? {},
+      });
+      return data;
+    },
+
     // Instances, Telemetry, Power, Snapshots, Diagnostics, SSH
     async listInstances(): Promise<VpsInstance[]> {
       const { data } = await request<unknown>('/api/instances');
@@ -946,14 +973,86 @@ export function createApiClient(options: ApiClientOptions = {}) {
     async createSshTicket(
       id: string,
       stepUp: StepUpProof,
-    ): Promise<{ ticket: string; wsPath: string; expiresAt: string }> {
-      const { data } = await request<{ ticket: string; wsPath: string; expiresAt: string }>(
-        `/api/instances/${encodeURIComponent(id)}/ssh-ticket`,
+    ): Promise<{
+      ticket: string;
+      wsPath: string;
+      expiresAt: string;
+      connectInfo?: {
+        instanceId: string;
+        displayName: string;
+        host: string;
+        port: number;
+        username: string;
+        sandboxMode: boolean;
+      };
+    }> {
+      const { data } = await request<{
+        ticket: string;
+        wsPath: string;
+        expiresAt: string;
+        connectInfo?: {
+          instanceId: string;
+          displayName: string;
+          host: string;
+          port: number;
+          username: string;
+          sandboxMode: boolean;
+        };
+      }>(`/api/instances/${encodeURIComponent(id)}/ssh-ticket`, {
+        method: 'POST',
+        body: { stepUp },
+      });
+      return data;
+    },
+
+    async createHelperSshTicket(
+      id: string,
+      stepUp: StepUpProof,
+    ): Promise<HelperSshTicketResponse> {
+      const { data } = await request<HelperSshTicketResponse>(
+        `/api/instances/${encodeURIComponent(id)}/helper-ssh-ticket`,
         {
           method: 'POST',
           body: { stepUp },
         },
       );
+      return data;
+    },
+
+    async createHelperAdminTunnelTicket(
+      id: string,
+      input: { remoteAdminPort?: number },
+      stepUp: StepUpProof,
+    ): Promise<HelperSshTicketResponse> {
+      const { data } = await request<HelperSshTicketResponse>(
+        `/api/instances/${encodeURIComponent(id)}/helper-admin-tunnel-ticket`,
+        {
+          method: 'POST',
+          body: { ...input, stepUp },
+        },
+      );
+      return data;
+    },
+
+    async rdpLaunchIntent(
+      id: string,
+      input: { fullScreen?: boolean },
+      stepUp: StepUpProof,
+    ): Promise<{
+      intent: HelperRdpLaunchRequest;
+      dktxUri: string;
+      rdpUri: string;
+      rdpFileContent: string;
+    }> {
+      const { data } = await request<{
+        intent: HelperRdpLaunchRequest;
+        dktxUri: string;
+        rdpUri: string;
+        rdpFileContent: string;
+      }>(`/api/instances/${encodeURIComponent(id)}/rdp-launch-intent`, {
+        method: 'POST',
+        body: { ...input, stepUp },
+      });
       return data;
     },
 
@@ -1054,6 +1153,61 @@ export function createApiClient(options: ApiClientOptions = {}) {
       });
       const rec = asRecord(data);
       return (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary);
+    },
+
+    async getHnmoV2Status(instanceId: string): Promise<ControlV2StatusResponse> {
+      const { data } = await request<ControlV2StatusResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/status`,
+      );
+      return data;
+    },
+
+    async listHnmoPlayers(instanceId: string, realm?: string): Promise<ControlV2PlayersResponse> {
+      const query = realm ? buildQuery({ realm }) : '';
+      const { data } = await request<ControlV2PlayersResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/players${query}`,
+      );
+      return data;
+    },
+
+    async listHnmoBackups(instanceId: string): Promise<ControlV2BackupsResponse> {
+      const { data } = await request<ControlV2BackupsResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/backups`,
+      );
+      return data;
+    },
+
+    async downloadHnmoBackup(
+      instanceId: string,
+      fileName: string,
+      stepUp: StepUpProof,
+    ): Promise<Blob> {
+      const resp = await fetch(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(fileName)}/download`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-DKTX-CSRF': '1',
+          },
+          body: JSON.stringify({ stepUp }),
+        },
+      );
+      if (!resp.ok) {
+        throw new ApiError(resp.status, `Backup download failed (${resp.status}).`);
+      }
+      return resp.blob();
+    },
+
+    async getHnmoOperationStatus(
+      instanceId: string,
+      operationId: string,
+    ): Promise<ControlV2OperationResponse> {
+      const { data } = await request<ControlV2OperationResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/operations/${encodeURIComponent(operationId)}`,
+      );
+      return data;
     },
 
     async pollHnmo(instanceId: string): Promise<HnmoLinkSummary> {
@@ -1362,15 +1516,9 @@ export function createHelperBridge(
     },
 
     getSshWsUrl(req: HelperSshConnectRequest): string {
-      assertPrivateTarget(req.host);
       const wsBase = normalizedBase.replace(/^http/, 'ws');
-      const qs = new URLSearchParams({
-        instanceId: req.instanceId,
-        displayName: req.displayName,
-        host: req.host,
-        port: String(req.port),
-        username: req.username,
-      });
+      const qs = new URLSearchParams();
+      if (req.ticket) qs.set('ticket', req.ticket);
       if (req.keyId) qs.set('keyId', req.keyId);
       if (req.cols) qs.set('cols', String(req.cols));
       if (req.rows) qs.set('rows', String(req.rows));
@@ -1403,7 +1551,6 @@ export function createHelperBridge(
     },
 
     async openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse> {
-      assertPrivateTarget(req.host);
       return helperFetch<HelperAdminTunnelResponse>(
         '/api/admin-tunnel',
         {

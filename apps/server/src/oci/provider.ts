@@ -1,16 +1,19 @@
 import crypto from 'node:crypto';
-import type {
-  AccountUsageReport,
-  InstanceMetricPoint,
-  InstancePowerAction,
-  OracleCompartment,
-  OracleFreeTierQuota,
-  OracleProviderMode,
-  VolumeBackupSummary,
-  VolumeSummary,
-  VpsInstance,
-  VpsLifecycleState,
-  VpsOsType,
+import {
+  mergeOciRegionCatalog,
+  type AccountUsageReport,
+  type DiscoveredAccountRegionsResponse,
+  type InstanceMetricPoint,
+  type InstancePowerAction,
+  type OciRegionSubscriptionDto,
+  type OracleCompartment,
+  type OracleFreeTierQuota,
+  type OracleProviderMode,
+  type VolumeBackupSummary,
+  type VolumeSummary,
+  type VpsInstance,
+  type VpsLifecycleState,
+  type VpsOsType,
 } from '@dktx/shared';
 import {
   OciApiError,
@@ -19,6 +22,7 @@ import {
   type OciCompartmentDto,
   type OciInstanceDto,
   type OciMetricDataDto,
+  type OciRegionApiDto,
   type OciTenancyDto,
 } from './client.js';
 import { evaluateIdleReclamationRisk } from './freeTier.js';
@@ -30,6 +34,9 @@ export interface OciSyncedData {
     Omit<VpsInstance, 'id' | 'oracleAccountId' | 'accountLabel' | 'hnmoLinked' | 'lastSeenAt'>
   >;
   usage: Omit<AccountUsageReport, 'accountId' | 'accountLabel'>;
+  discoveredRegions?: string[];
+  detectedHomeRegion?: string;
+  discoveredApiRegions?: OciRegionApiDto[];
 }
 
 export interface IOciProvider {
@@ -37,6 +44,11 @@ export interface IOciProvider {
     creds: OciSigningCredentials,
     region: string,
   ): Promise<{ ok: boolean; tenancyName?: string; compartmentCount?: number; message: string }>;
+  discoverRegions(
+    creds: OciSigningCredentials,
+    homeRegion: string,
+    currentMonitoredRegions?: string[],
+  ): Promise<DiscoveredAccountRegionsResponse>;
   syncAccount(
     creds: OciSigningCredentials,
     account: {
@@ -295,6 +307,61 @@ export class RealOciProvider implements IOciProvider {
     }
   }
 
+  async discoverRegions(
+    creds: OciSigningCredentials,
+    homeRegion: string,
+    currentMonitoredRegions: string[] = [],
+  ): Promise<DiscoveredAccountRegionsResponse> {
+    const cleanHome = homeRegion.trim().toLowerCase() || 'ap-singapore-1';
+    const [regionsRes, subsRes] = await Promise.allSettled([
+      this.client.listRegions(creds, cleanHome),
+      this.client.listRegionSubscriptions(creds, cleanHome, creds.tenancyOcid),
+    ]);
+
+    const apiRegions = regionsRes.status === 'fulfilled' ? regionsRes.value : [];
+    const rawSubs = subsRes.status === 'fulfilled' ? subsRes.value : [];
+    const subscribedRegions: OciRegionSubscriptionDto[] = rawSubs
+      .map((s) => ({
+        regionKey: s.regionKey,
+        regionName: String(s.regionName ?? '').trim().toLowerCase(),
+        status: String(s.status ?? 'READY').toUpperCase(),
+        isHomeRegion: Boolean(s.isHomeRegion),
+      }))
+      .filter((s) => Boolean(s.regionName));
+
+    const detectedHome =
+      subscribedRegions.find((s) => s.isHomeRegion)?.regionName || cleanHome;
+    const readySubs = subscribedRegions
+      .filter((s) => s.status === 'READY' || !s.status)
+      .map((s) => s.regionName);
+
+    const existing = currentMonitoredRegions
+      .map((r) => r.trim().toLowerCase())
+      .filter(Boolean);
+    const shouldAutoExpand = existing.length <= 1;
+    const combined = Array.from(
+      new Set([
+        detectedHome,
+        ...existing,
+        ...(shouldAutoExpand ? readySubs : []),
+      ]),
+    );
+
+    const apiRegionInputs = [
+      ...apiRegions,
+      ...subscribedRegions.map((s) => ({ key: s.regionKey, name: s.regionName })),
+    ];
+
+    return {
+      homeRegion: detectedHome,
+      subscribedRegions,
+      monitoredRegions: combined.length > 0 ? combined : [detectedHome],
+      defaultMonitoredApplied: shouldAutoExpand && readySubs.length > 1,
+      source: apiRegions.length > 0 || subscribedRegions.length > 0 ? 'oci_identity_api' : 'sdk_catalog',
+      catalog: mergeOciRegionCatalog(apiRegionInputs),
+    };
+  }
+
   async syncAccount(
     creds: OciSigningCredentials,
     account: {
@@ -312,7 +379,24 @@ export class RealOciProvider implements IOciProvider {
     const compartments = normalizeCompartments(tenancy, rawCompartments);
     const activeCompartments = compartments.filter((c) => c.lifecycleState === 'ACTIVE');
 
-    const regions = account.regions.length > 0 ? account.regions : [account.homeRegion];
+    let regions = account.regions.length > 0 ? [...account.regions] : [account.homeRegion];
+    let detectedHomeRegion: string | undefined;
+    let discoveredRegions: string[] | undefined;
+    let discoveredApiRegions: OciRegionApiDto[] | undefined;
+
+    if (regions.length <= 1) {
+      try {
+        const discovered = await this.discoverRegions(creds, account.homeRegion, regions);
+        detectedHomeRegion = discovered.homeRegion;
+        discoveredApiRegions = discovered.catalog.map((c) => ({ key: c.code, name: c.id }));
+        if (discovered.monitoredRegions.length > regions.length) {
+          regions = discovered.monitoredRegions;
+          discoveredRegions = discovered.monitoredRegions;
+        }
+      } catch {
+        // Non-fatal: continue syncing configured region even if regionSubscriptions is restricted.
+      }
+    }
     const now = new Date();
     const sevenDaysAgo = new Date(now.getTime() - 7 * 86_400_000);
     const imageCache = new Map<string, { osType: VpsOsType; osName: string; sshUsername: string }>();
@@ -603,6 +687,9 @@ export class RealOciProvider implements IOciProvider {
     return {
       compartments,
       instances,
+      discoveredRegions,
+      detectedHomeRegion,
+      discoveredApiRegions,
       usage: {
         periodStart: bounds.monthStart.toISOString(),
         periodEnd: now.toISOString(),
@@ -885,6 +972,42 @@ export class SandboxMockOciProvider implements IOciProvider {
     };
   }
 
+  async discoverRegions(
+    _creds: OciSigningCredentials,
+    homeRegion: string,
+    currentMonitoredRegions: string[] = [],
+  ): Promise<DiscoveredAccountRegionsResponse> {
+    const cleanHome = homeRegion.trim().toLowerCase() || 'ap-singapore-1';
+    const existing = currentMonitoredRegions
+      .map((r) => r.trim().toLowerCase())
+      .filter(Boolean);
+    const mockSecondary =
+      cleanHome === 'ap-singapore-1'
+        ? ['ap-sydney-1']
+        : cleanHome === 'ap-sydney-1'
+          ? ['ap-singapore-1']
+          : [];
+    const subscribedNames = Array.from(new Set([cleanHome, ...existing, ...mockSecondary]));
+    const subscribedRegions: OciRegionSubscriptionDto[] = subscribedNames.map((name) => ({
+      regionName: name,
+      status: 'READY',
+      isHomeRegion: name === cleanHome,
+    }));
+    const shouldAutoExpand = existing.length <= 1;
+    const monitoredRegions = shouldAutoExpand
+      ? subscribedNames
+      : Array.from(new Set([cleanHome, ...existing]));
+
+    return {
+      homeRegion: cleanHome,
+      subscribedRegions,
+      monitoredRegions,
+      defaultMonitoredApplied: shouldAutoExpand && subscribedNames.length > 1,
+      source: 'sdk_catalog',
+      catalog: mergeOciRegionCatalog(),
+    };
+  }
+
   async syncAccount(
     creds: OciSigningCredentials,
     account: {
@@ -898,9 +1021,14 @@ export class SandboxMockOciProvider implements IOciProvider {
     const primaryRegion = account.regions[0] ?? account.homeRegion;
     const state = this.getOrSeedAccount(creds.tenancyOcid, primaryRegion);
 
-    const instances = state.instances.map((inst) => ({
+    const instances = state.instances.map((inst, idx) => ({
       ...inst,
-      region: account.regions.includes(inst.region) ? inst.region : primaryRegion,
+      region:
+        account.regions.length > 1
+          ? account.regions[idx % account.regions.length]!
+          : account.regions.includes(inst.region)
+            ? inst.region
+            : primaryRegion,
       volumes: inst.volumes.map((v) => ({ ...v })),
       latestMetric: inst.latestMetric ? { ...inst.latestMetric } : null,
       idleRisk: inst.idleRisk ? { ...inst.idleRisk } : null,

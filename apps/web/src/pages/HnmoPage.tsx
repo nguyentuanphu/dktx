@@ -20,14 +20,16 @@ import {
   type LocalHnmoDetection,
 } from '../api/client';
 import { SafeSecretInput } from '../components/SafeSecretInput';
+import { SimpleHnmoView } from '../components/SimpleHnmoView';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
 
 export interface HnmoPageProps {
   user: UserProfile;
   instances: VpsInstance[];
   helperBridge?: HelperBridge;
-  onNavigate?: (tab: AppTab) => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 type PendingHnmoDialog =
@@ -60,6 +62,15 @@ type PendingHnmoDialog =
       description: string;
       confirmLabel: string;
       requiredTargetName: string;
+    }
+  | {
+      kind: 'admin_tunnel';
+      instanceId: string;
+      displayName: string;
+      remoteAdminPort: number;
+      title: string;
+      description: string;
+      confirmLabel: string;
     };
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -143,6 +154,7 @@ function ServicePill({
  * HNMO Phase 3 Private Game Fleet Console aligned with Bridge `/api/control/*` endpoints.
  */
 export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPageProps) {
+  const { simpleMode } = useSimpleMode();
   const [links, setLinks] = useState<HnmoLinkSummary[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -422,7 +434,7 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
     }
   };
 
-  const handleOpenTunnelAdminPanel = async (opts: {
+  const handleOpenTunnelAdminPanel = (opts: {
     host: string;
     remoteAdminPort?: number;
     displayName: string;
@@ -438,44 +450,25 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
       return;
     }
 
-    const username =
-      opts.sshUsername ||
-      window.prompt(
-        `SSH username on "${opts.displayName}" (${opts.host}) for HNMO Admin Panel tunnel:`,
-        'ubuntu',
-      )?.trim() ||
-      '';
-    if (!username) return;
-
-    setTunnelBusy(true);
-    setBanner(null);
-    try {
-      const helperStatus = await helperBridge.getStatus().catch(() => null);
-      const res = await helperBridge.openAdminTunnel({
-        instanceId: opts.instanceId,
-        displayName: opts.displayName,
-        host: opts.host,
-        sshPort: opts.sshPort ?? 22,
-        username,
-        keyId: helperStatus?.keys?.[0]?.id,
-        remoteAdminPort: opts.remoteAdminPort ?? 8095,
-      });
-      window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+    if (!opts.instanceId) {
       setBanner({
-        kind: 'success',
-        text: `Opened HNMO Admin Panel via HVR SSH Tunnel at ${res.localUrl}.`,
+        kind: 'warning',
+        text: 'Select a paired VPS instance first so HVR Control Plane can issue a target-bound admin tunnel ticket.',
       });
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        text:
-          err instanceof Error
-            ? `${err.message} Ensure HVR.exe is running & paired in Setup & Guide.`
-            : 'Failed to launch HVR SSH Tunnel.',
-      });
-    } finally {
-      setTunnelBusy(false);
+      return;
     }
+
+    const remoteAdminPort = opts.remoteAdminPort ?? 8095;
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'admin_tunnel',
+      instanceId: opts.instanceId,
+      displayName: opts.displayName,
+      remoteAdminPort,
+      title: `Open HNMO Admin Panel Tunnel (${opts.displayName})`,
+      description: `Verify 2FA to issue a server-signed SSH port-forward ticket to remote 127.0.0.1:${remoteAdminPort}.`,
+      confirmLabel: 'Authorize & Open Tunnel',
+    });
   };
 
   const handlePollNow = async () => {
@@ -662,6 +655,30 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
         }
         setLinks((prev) => prev.filter((l) => l.instanceId !== pendingDialog.instanceId));
         setBanner({ kind: 'info', text: 'Removed HNMO Bridge link from instance.' });
+      } else if (pendingDialog.kind === 'admin_tunnel') {
+        if (!helperBridge) {
+          throw new Error('Windows Helper (HVR.exe) bridge is unavailable.');
+        }
+        setTunnelBusy(true);
+        try {
+          const ticketRes = await api.createHelperAdminTunnelTicket(
+            pendingDialog.instanceId,
+            { remoteAdminPort: pendingDialog.remoteAdminPort },
+            proof,
+          );
+          const helperStatus = await helperBridge.getStatus().catch(() => null);
+          const res = await helperBridge.openAdminTunnel({
+            ticket: ticketRes.ticket,
+            keyId: helperStatus?.keys?.[0]?.id,
+          });
+          window.open(res.localUrl, '_blank', 'noopener,noreferrer');
+          setBanner({
+            kind: 'success',
+            text: `Opened HNMO Admin Panel via HVR SSH Tunnel at ${res.localUrl}.`,
+          });
+        } finally {
+          setTunnelBusy(false);
+        }
       } else {
         const res = await api.controlHnmo(
           pendingDialog.instanceId,
@@ -702,6 +719,26 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
       setStepUpBusy(false);
     }
   };
+
+  if (simpleMode) {
+    return (
+      <SimpleHnmoView
+        user={user}
+        instances={instances}
+        links={links}
+        selectedInstanceId={selectedInstanceId}
+        onSelectInstance={setSelectedInstanceId}
+        discovery={discovery}
+        localHnmo={localHnmo}
+        tailnetSuffix={tailnetSuffix}
+        prefilledBridgeUrl={prefilledBridgeUrl}
+        discovering={discovering}
+        onScanNetwork={handleAutoDetect}
+        onRefreshLinks={loadLinks}
+        onNavigate={onNavigate}
+      />
+    );
+  }
 
   return (
     <div className="dktx-grid" style={{ gap: 18 }}>
@@ -1896,7 +1933,7 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
         title={pendingDialog?.title ?? ''}
         description={pendingDialog?.description}
         confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Execute'}
-        requiredTargetName={pendingDialog?.requiredTargetName}
+        requiredTargetName={'requiredTargetName' in (pendingDialog ?? {}) ? (pendingDialog as { requiredTargetName?: string }).requiredTargetName : undefined}
         totpEnabled={user.totpEnabled}
         passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
