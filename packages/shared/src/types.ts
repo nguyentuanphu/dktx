@@ -808,6 +808,8 @@ export interface HnmoLinkSummary {
   bridgeBaseUrl: string;
   hasHostToken: boolean;
   hasPairedDevice?: boolean;
+  rePairRequired?: boolean;
+  rePairReason?: string | null;
   pairedDeviceId?: string | null;
   pairedDeviceName?: string | null;
   pairedRole?: ControlV2DeviceRole | null;
