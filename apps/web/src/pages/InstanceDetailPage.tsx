@@ -18,12 +18,15 @@ import {
   ApiError,
   api,
   createHelperBridge,
+  type AppTab,
   type HelperBridge,
   type TlsCheckResult,
 } from '../api/client';
 import { NetworkThroughputChart, ResourceUtilizationChart } from '../components/Charts';
+import { SimpleInstanceDetailView } from '../components/SimpleInstanceDetailView';
 import { SshTerminal } from '../components/SshTerminal';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import {
   formatBytesPerSec,
   formatPercent,
@@ -35,6 +38,7 @@ export interface InstanceDetailPageProps {
   user: UserProfile;
   instanceId: string;
   onBack: () => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
   helperBridge?: HelperBridge;
 }
 
@@ -159,8 +163,10 @@ export function InstanceDetailPage({
   user,
   instanceId,
   onBack,
+  onNavigate,
   helperBridge,
 }: InstanceDetailPageProps) {
+  const { simpleMode } = useSimpleMode();
   const bridge = useMemo(() => helperBridge ?? createHelperBridge(), [helperBridge]);
 
   const [instance, setInstance] = useState<VpsInstance | null>(null);
@@ -637,6 +643,31 @@ export function InstanceDetailPage({
       : bootVolumes.length === 0
         ? 'No boot volume attached to this instance.'
         : undefined;
+
+  if (simpleMode) {
+    return (
+      <SimpleInstanceDetailView
+        user={user}
+        instance={instance}
+        account={account}
+        backups={backups}
+        onBack={onBack}
+        onRefresh={loadAll}
+        onNavigate={onNavigate}
+        connectSlot={
+          <SshTerminal
+            instance={instance}
+            user={user}
+            helperBridge={bridge}
+            helperPort={helperPort}
+            onHelperPortChange={setHelperPort}
+            helperPairingToken={helperPairingToken}
+            onHelperPairingTokenChange={setHelperPairingToken}
+          />
+        }
+      />
+    );
+  }
 
   return (
     <div className="dktx-grid" style={{ gap: 18 }}>

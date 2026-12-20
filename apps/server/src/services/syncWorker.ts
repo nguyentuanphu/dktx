@@ -26,7 +26,7 @@ export interface SyncWorkerRepositories {
     | 'getDecryptedAccountCredentials'
     | 'updateSyncStatus'
     | 'upsertCompartments'
-  >;
+  > & Partial<Pick<DktxRepositories['oracleAccounts'], 'updateAccount'>>;
   instances: Pick<
     DktxRepositories['instances'],
     | 'upsertInstance'
@@ -173,6 +173,15 @@ export class SyncWorker {
         regions: account.regions,
         quota: account.quota,
       });
+
+      if (synced.discoveredRegions && synced.discoveredRegions.length > account.regions.length) {
+        this.repos.oracleAccounts.updateAccount?.(account.id, {
+          regions: synced.discoveredRegions,
+          ...(synced.detectedHomeRegion && synced.detectedHomeRegion !== account.homeRegion
+            ? { homeRegion: synced.detectedHomeRegion }
+            : {}),
+        });
+      }
 
       this.repos.oracleAccounts.upsertCompartments(account.id, synced.compartments);
 

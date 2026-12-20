@@ -2,9 +2,12 @@ import { randomBytes } from 'node:crypto';
 import { Router } from 'express';
 import {
   canPerform,
+  groupOciRegionsForSelect,
   hasRole,
+  mergeOciRegionCatalog,
   type AccountUsageReport,
   type DashboardSummary,
+  type OciApiRegionEntry,
   type OracleAccountCreateInput,
   type OracleAccountUpdateInput,
   type OracleFreeTierQuota,
@@ -28,6 +31,19 @@ import {
 } from './middleware.js';
 
 const REGION_RE = /^[a-z0-9-]+$/i;
+const discoveredApiRegionsCache = new Map<string, OciApiRegionEntry>();
+
+function recordDiscoveredRegions(items: readonly OciApiRegionEntry[] | undefined): void {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    const name = String(item?.name ?? '').trim().toLowerCase();
+    if (!name || !REGION_RE.test(name)) continue;
+    discoveredApiRegionsCache.set(name, {
+      key: item?.key ? String(item.key).trim().toUpperCase() : undefined,
+      name,
+    });
+  }
+}
 
 function sanitizeQuotaPatch(raw: unknown): Partial<OracleFreeTierQuota> | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -180,6 +196,96 @@ export function createAccountRouter(services: AppServices): Router {
     }),
   );
 
+  router.get(
+    '/accounts/regions',
+    requireAuth(services),
+    requireRole(services, 'fleet:read'),
+    asyncRoute((_req, res) => {
+      const apiList = Array.from(discoveredApiRegionsCache.values());
+      const catalog = mergeOciRegionCatalog(apiList);
+      const grouped = groupOciRegionsForSelect(apiList);
+      res.json({
+        ...grouped,
+        catalog,
+        apiDiscoveredCount: apiList.length,
+      });
+    }),
+  );
+
+  router.post(
+    '/accounts/:id/discover-regions',
+    requireAuth(services),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      if (!hasRole(auth.user.role, 'Operator')) {
+        res.status(403).json({
+          error: 'Operator role or higher required to discover Oracle subscribed regions.',
+        });
+        return;
+      }
+
+      const id = getParam(req, 'id');
+      const existing = services.repos.oracleAccounts.getAccountById(id);
+      const creds = services.repos.oracleAccounts.getDecryptedAccountCredentials(id);
+      if (!existing || !creds) {
+        res.status(404).json({ error: 'Oracle account not found.' });
+        return;
+      }
+      if (creds.providerMode === 'oci' && !creds.privateKeyPem) {
+        res.status(400).json({ error: 'Account has no OCI private key configured.' });
+        return;
+      }
+
+      const provider = createOciProvider(creds.providerMode);
+      const discovered = await provider.discoverRegions(
+        {
+          tenancyOcid: creds.tenancyOcid,
+          userOcid: creds.userOcid,
+          keyFingerprint: creds.keyFingerprint,
+          privateKeyPem: creds.privateKeyPem ?? '',
+        },
+        creds.homeRegion,
+        existing.regions,
+      );
+
+      recordDiscoveredRegions(
+        discovered.catalog.map((c) => ({ key: c.code, name: c.id })),
+      );
+
+      const body = (req.body ?? {}) as { apply?: unknown };
+      let updatedAccount = sanitizeAccountSummary(existing);
+      if (body.apply === true) {
+        if (!canPerform(auth.user.role, 'oci:account_write')) {
+          res.status(403).json({ error: 'Administrator role required to update monitored regions.' });
+          return;
+        }
+        const ok = await verifyStepUp(services, req, res, {
+          action: 'oci:account_write',
+          targetType: 'oracle_account',
+          targetId: existing.id,
+          targetName: existing.label,
+        });
+        if (!ok) return;
+
+        const saved = services.repos.oracleAccounts.updateAccount(existing.id, {
+          homeRegion: discovered.homeRegion,
+          regions: sanitizeRegions(discovered.monitoredRegions, discovered.homeRegion),
+        });
+        if (saved) {
+          updatedAccount = sanitizeAccountSummary(saved);
+        }
+      }
+
+      const apiList = Array.from(discoveredApiRegionsCache.values());
+      const grouped = groupOciRegionsForSelect(apiList);
+      res.json({
+        ...discovered,
+        ...grouped,
+        account: updatedAccount,
+      });
+    }),
+  );
+
   router.post(
     '/accounts/seed-sandbox',
     requireAuth(services),
@@ -197,16 +303,19 @@ export function createAccountRouter(services: AppServices): Router {
       const seedSpecs: Array<{
         label: string;
         homeRegion: string;
+        regions: string[];
         privilegeMode: OraclePrivilegeMode;
       }> = [
         {
           label: 'Sandbox Personal Linux',
           homeRegion: 'ap-singapore-1',
+          regions: ['ap-singapore-1', 'ap-sydney-1'],
           privilegeMode: 'read_only',
         },
         {
           label: 'Sandbox Work Ops',
           homeRegion: 'us-ashburn-1',
+          regions: ['us-ashburn-1'],
           privilegeMode: 'operator',
         },
       ];
@@ -219,7 +328,7 @@ export function createAccountRouter(services: AppServices): Router {
           tenancyOcid: `ocid1.tenancy.oc1..mock${suffix}`,
           userOcid: `ocid1.user.oc1..mock${suffix}`,
           homeRegion: spec.homeRegion,
-          regions: [spec.homeRegion],
+          regions: spec.regions,
           keyFingerprint: '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff',
           privilegeMode: spec.privilegeMode,
           providerMode: 'sandbox_mock',

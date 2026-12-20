@@ -1,0 +1,816 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  canPerform,
+  extractHnmoPairingCode,
+  validatePrivateBridgeUrl,
+  type AutoDiscoveryReport,
+  type ControlV2BackupEntry,
+  type ControlV2PlayerEntry,
+  type HnmoLinkSummary,
+  type StepUpProof,
+  type UserProfile,
+  type VpsInstance,
+} from '@dktx/shared';
+import { api, type AppTab, type LocalHnmoDetection } from '../api/client';
+import { useSimpleMode } from '../context/SimpleModeContext';
+import { formatShortTimestamp } from '../utils/dashboardFilters';
+import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
+import { StepUpDialog } from './StepUpDialog';
+
+export interface SimpleHnmoViewProps {
+  user: UserProfile;
+  instances: VpsInstance[];
+  links: HnmoLinkSummary[];
+  selectedInstanceId: string;
+  onSelectInstance: (id: string) => void;
+  discovery: AutoDiscoveryReport | null;
+  localHnmo: LocalHnmoDetection | null;
+  tailnetSuffix: string | null;
+  prefilledBridgeUrl: string | null;
+  discovering: boolean;
+  onScanNetwork: () => Promise<void>;
+  onRefreshLinks: () => Promise<void>;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
+}
+
+type PendingHnmoAction =
+  | {
+      kind: 'pair';
+      bridgeBaseUrl: string;
+      code: string;
+      deviceName: string;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'command';
+      action: string;
+      season?: string;
+      payload?: Record<string, unknown>;
+      title: string;
+      description: string;
+      impactWarning?: string | null;
+      requiredTargetName?: string | null;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'backup';
+      title: string;
+      description: string;
+      confirmLabel: string;
+    }
+  | {
+      kind: 'download_backup';
+      fileName: string;
+      title: string;
+      description: string;
+      confirmLabel: string;
+    };
+
+const CANONICAL_REALMS = [
+  { key: 's6', label: 'Season 6.3' },
+  { key: 's9', label: 'Season 9' },
+  { key: 'arena', label: 'Arena' },
+  { key: 'classic', label: 'Classic 0.97d' },
+] as const;
+
+/**
+ * Simple Mode HNMO Game Fleet ("Khu vực HNMO" / Screen 3): displays all 4 canonical realms,
+ * live player list, backup list/download, host-window state, and one-time Code/QR pairing.
+ */
+export function SimpleHnmoView({
+  user,
+  instances,
+  links,
+  selectedInstanceId,
+  onSelectInstance,
+  discovery,
+  localHnmo,
+  tailnetSuffix,
+  prefilledBridgeUrl,
+  discovering,
+  onScanNetwork,
+  onRefreshLinks,
+  onNavigate,
+}: SimpleHnmoViewProps) {
+  const { bi } = useSimpleMode();
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  const selectedInstance = useMemo(
+    () => instances.find((i) => i.id === selectedInstanceId) ?? instances[0] ?? null,
+    [instances, selectedInstanceId],
+  );
+  const selectedLink = useMemo(
+    () => links.find((l) => l.instanceId === selectedInstance?.id) ?? null,
+    [links, selectedInstance],
+  );
+
+  // Pairing state (Code or QR payload)
+  const [bridgeUrl, setBridgeUrl] = useState('');
+  const [pairingCode, setPairingCode] = useState('');
+  const [deviceName, setDeviceName] = useState('HVR App');
+  const [qrStatus, setQrStatus] = useState<string | null>(null);
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Live v2 players / backups inspection
+  const [showPlayers, setShowPlayers] = useState(false);
+  const [players, setPlayers] = useState<ControlV2PlayerEntry[] | null>(null);
+  const [loadingPlayers, setLoadingPlayers] = useState(false);
+
+  const [showBackups, setShowBackups] = useState(false);
+  const [v2Backups, setV2Backups] = useState<ControlV2BackupEntry[] | null>(null);
+  const [loadingBackups, setLoadingBackups] = useState(false);
+
+  const [banner, setBanner] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  const [pendingAction, setPendingAction] = useState<PendingHnmoAction | null>(null);
+  const [stepUpBusy, setStepUpBusy] = useState(false);
+  const [stepUpErr, setStepUpErr] = useState<string | null>(null);
+
+  const isAdmin = canPerform(user.role, 'hnmo:control_destructive');
+  const canSafe = canPerform(user.role, 'hnmo:control_safe');
+
+  useEffect(() => {
+    if (prefilledBridgeUrl && !bridgeUrl) {
+      setBridgeUrl(prefilledBridgeUrl);
+    } else if (selectedLink?.bridgeBaseUrl && !bridgeUrl) {
+      setBridgeUrl(selectedLink.bridgeBaseUrl);
+    } else if (selectedInstance?.tailscaleIp && !bridgeUrl) {
+      setBridgeUrl(`http://${selectedInstance.tailscaleIp}:8080`);
+    } else if (discovery?.hnmoEndpoints?.[0]?.url && !bridgeUrl) {
+      setBridgeUrl(discovery.hnmoEndpoints[0].url);
+    } else if (localHnmo?.bridgeUrls?.[0] && !bridgeUrl) {
+      setBridgeUrl(localHnmo.bridgeUrls[0]);
+    }
+  }, [prefilledBridgeUrl, selectedLink, selectedInstance, discovery, localHnmo, bridgeUrl]);
+
+  const handleDecodeQrFile = async (file: File | undefined) => {
+    if (!file) return;
+    setQrStatus(null);
+    setError(null);
+    try {
+      const DetectorCtor = (
+        window as unknown as {
+          BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+            detect: (img: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
+          };
+        }
+      ).BarcodeDetector;
+      if (!DetectorCtor) {
+        setQrStatus(
+          bi(
+            'Trình duyệt này chưa hỗ trợ quét ảnh QR trực tiếp — hãy dán mã 8 ký tự vào ô Mã ghép nối.',
+            'Browser does not support QR image decode — paste the pairing code directly instead.',
+          ),
+        );
+        return;
+      }
+      const bitmap = await createImageBitmap(file);
+      const detector = new DetectorCtor({ formats: ['qr_code'] });
+      const results = await detector.detect(bitmap);
+      const raw = results[0]?.rawValue ?? '';
+      const extracted = extractHnmoPairingCode(raw);
+      if (!extracted) {
+        setQrStatus(bi('Không tìm thấy mã ghép nối hợp lệ trong ảnh.', 'No valid pairing QR found in image.'));
+        return;
+      }
+      setPairingCode(extracted);
+      setQrStatus(bi(`✓ Đã đọc mã từ ảnh QR: ${extracted}`, `✓ Decoded pairing code: ${extracted}`));
+    } catch (err) {
+      setQrStatus(err instanceof Error ? err.message : 'QR scan failed.');
+    }
+  };
+
+  const startPairPrompt = () => {
+    setError(null);
+    if (!selectedInstance) return;
+    const cleanUrl = bridgeUrl.trim();
+    const check = validatePrivateBridgeUrl(cleanUrl, {
+      allowLoopback: true,
+      allowedTailnetSuffix: tailnetSuffix,
+    });
+    if (!check.valid) {
+      setError(check.reason || 'Bridge URL must be a private Tailscale or WireGuard address.');
+      return;
+    }
+    const cleanCode = extractHnmoPairingCode(pairingCode);
+    if (!cleanCode) {
+      setError(
+        bi(
+          'Vui lòng nhập mã ghép nối lấy từ Trang quản trị HNMO → Thiết bị quản lý.',
+          'Please enter the pairing code from HNMO Admin Panel → Management devices.',
+        ),
+      );
+      return;
+    }
+    setStepUpErr(null);
+    setPendingAction({
+      kind: 'pair',
+      bridgeBaseUrl: cleanUrl,
+      code: cleanCode,
+      deviceName: deviceName.trim() || 'HVR App',
+      title: bi('Ghép nối máy chủ HNMO an toàn', 'Pair with HNMO Server'),
+      description: bi(
+        'Mã ghép nối dùng một lần sẽ đổi sang khóa thiết bị riêng và có thể thu hồi bất cứ lúc nào trên HNMO.',
+        'Your one-time code exchanges for a revocable per-device Bearer token.',
+      ),
+      confirmLabel: bi('Xác nhận ghép nối', 'Confirm pairing'),
+    });
+  };
+
+  const handleLoadPlayers = async () => {
+    if (!selectedInstance) return;
+    setShowPlayers((prev) => !prev);
+    if (showPlayers) return;
+    setLoadingPlayers(true);
+    setError(null);
+    try {
+      const res = await api.listHnmoPlayers(selectedInstance.id);
+      setPlayers(res.players);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoadingPlayers(false);
+    }
+  };
+
+  const handleLoadBackups = async () => {
+    if (!selectedInstance) return;
+    setShowBackups((prev) => !prev);
+    if (showBackups) return;
+    setLoadingBackups(true);
+    setError(null);
+    try {
+      const res = await api.listHnmoBackups(selectedInstance.id);
+      setV2Backups(res.backups);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoadingBackups(false);
+    }
+  };
+
+  const handleConfirmStepUp = async (proof: StepUpProof) => {
+    if (!pendingAction || !selectedInstance) return;
+    setStepUpBusy(true);
+    setStepUpErr(null);
+    setError(null);
+
+    try {
+      if (pendingAction.kind === 'pair') {
+        await api.pairHnmo(
+          {
+            instanceId: selectedInstance.id,
+            bridgeBaseUrl: pendingAction.bridgeBaseUrl,
+            code: pendingAction.code,
+            name: pendingAction.deviceName,
+            enabled: true,
+          },
+          proof,
+        );
+        setPairingCode('');
+        setBanner(
+          bi(
+            'Đã ghép nối thiết bị với HNMO thành công! Thiết bị này có thể thu hồi bất kỳ lúc nào trong trang quản trị HNMO.',
+            'Paired successfully with HNMO! Manage or revoke this device anytime in HNMO Admin Panel.',
+          ),
+        );
+        await onRefreshLinks();
+      } else if (pendingAction.kind === 'command') {
+        const res = await api.controlHnmo(
+          selectedInstance.id,
+          {
+            action: pendingAction.action,
+            season: pendingAction.season,
+            payload: {
+              ...(pendingAction.payload ?? {}),
+              ...(pendingAction.requiredTargetName ? { confirmText: pendingAction.requiredTargetName } : {}),
+            },
+          },
+          proof,
+        );
+        setBanner(res.message ?? bi('Đã gửi lệnh cho HNMO.', 'HNMO command sent.'));
+        await onRefreshLinks();
+      } else if (pendingAction.kind === 'backup') {
+        const res = await api.backupHnmo(selectedInstance.id, proof);
+        setBanner(
+          res.fileName
+            ? bi(`Đã tạo bản sao lưu mới: ${res.fileName}`, `Backup created: ${res.fileName}`)
+            : bi('Đã bắt đầu sao lưu toàn bộ HNMO.', 'HNMO backup started.'),
+        );
+        await onRefreshLinks();
+      } else if (pendingAction.kind === 'download_backup') {
+        const blob = await api.downloadHnmoBackup(
+          selectedInstance.id,
+          pendingAction.fileName,
+          proof,
+        );
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = pendingAction.fileName;
+        a.click();
+        URL.revokeObjectURL(url);
+        setBanner(bi(`Đang tải về ${pendingAction.fileName}`, `Downloading ${pendingAction.fileName}`));
+      }
+      setPendingAction(null);
+    } catch (err) {
+      setStepUpErr(err instanceof Error ? err.message : 'Action failed.');
+    } finally {
+      setStepUpBusy(false);
+    }
+  };
+
+  const status = selectedLink?.lastStatus ?? null;
+  const scheduled = status?.scheduledRestart;
+  const realmsByKey = new Map(
+    (status?.realmStatuses ?? []).map((r) => [String(r.season).toLowerCase(), r]),
+  );
+
+  return (
+    <div className="sm-page">
+      <div className="sm-page-head">
+        <div>
+          <h1 className="sm-page-title">{bi('Khu vực HNMO', 'HNMO Game Console')}</h1>
+          <p className="sm-page-desc">
+            {bi(
+              'Theo dõi đủ 4 cụm game (S6.3, S9, Arena, Classic), sao lưu và ghép nối an toàn.',
+              'Monitor all 4 realms (S6.3, S9, Arena, Classic), backups, and device pairing.',
+            )}
+          </p>
+        </div>
+        <HelpButton open={helpOpen} onToggle={() => setHelpOpen((v) => !v)} />
+      </div>
+
+      <HelpBox
+        open={helpOpen}
+        viText="HNMO giữ tài khoản đăng nhập riêng. HVR ghép nối vào máy chủ HNMO như một thiết bị riêng (bằng mã ghép 1 lần hoặc QR) qua mạng riêng Tailscale và bạn có thể thu hồi thiết bị này bất cứ lúc nào."
+        enText="HNMO keeps its own Admin login. HVR pairs as an individually revocable device over Tailscale using a one-time code or QR."
+      />
+
+      {banner && <div className="sm-safe-note">✓ {banner}</div>}
+      {error ? <PlainErrorAlert error={error} onRetry={() => void onRefreshLinks()} /> : null}
+
+      {instances.length === 0 ? (
+        <section className="sm-card">
+          <h2 style={{ margin: 0, fontSize: 16 }}>
+            {bi('Chưa có máy chủ nào để gắn HNMO', 'No servers added yet')}
+          </h2>
+          <p className="sm-page-desc" style={{ marginTop: 0 }}>
+            {bi(
+              'Hãy thêm tài khoản Oracle hoặc nạp máy mẫu ở mục Thiết lập trước.',
+              'Add an Oracle account or load demo Sandbox machines in Setup first.',
+            )}
+          </p>
+          {onNavigate && (
+            <button
+              type="button"
+              className="sm-btn sm-btn-primary"
+              onClick={() => onNavigate('guide')}
+            >
+              {bi('Đi tới Thiết lập →', 'Open Setup →')}
+            </button>
+          )}
+        </section>
+      ) : (
+        <>
+          {instances.length > 1 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {instances.map((inst) => (
+                <button
+                  key={inst.id}
+                  type="button"
+                  className={`sm-chip-btn${inst.id === selectedInstance?.id ? ' active' : ''}`}
+                  onClick={() => onSelectInstance(inst.id)}
+                >
+                  {inst.displayName}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Status Summary + 4 Realms when paired/linked */}
+          {selectedLink && selectedInstance && (
+            <>
+              <section className="sm-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div>
+                    <strong style={{ fontSize: 16.5 }}>{selectedInstance.displayName}</strong>
+                    <div className="dktx-hint">
+                      🔐 {bi('Thiết bị ghép:', 'Paired device:')}{' '}
+                      <strong>{selectedLink.pairedDeviceName ?? 'HVR'}</strong> (
+                      {selectedLink.pairedRole ?? 'Operator'})
+                    </div>
+                  </div>
+                  <span className={`dktx-badge ${status?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
+                    {status?.healthy ? bi('🟢 Bình thường', '🟢 Online') : bi('Cần xem', 'Check')}
+                  </span>
+                </div>
+
+                {/* Host Window Pills */}
+                {(status?.maintenance || status?.weekendBoost || scheduled?.active) && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {status?.maintenance && (
+                      <span className="dktx-badge dktx-badge-warn">🛡 {bi('Đang bảo trì', 'Maintenance ON')}</span>
+                    )}
+                    {status?.weekendBoost && (
+                      <span className="dktx-badge dktx-badge-info">⚡ {bi('Đang bật x2 Cuối tuần', 'Weekend Boost ON')}</span>
+                    )}
+                    {scheduled?.active && (
+                      <span className="dktx-badge dktx-badge-danger">
+                        ⏳ {bi('Sắp khởi động lại:', 'Restart countdown:')} {scheduled.minutes ?? '?'}m
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="sm-stat-strip">
+                  <div className="sm-stat-box">
+                    <div className="sm-stat-label">{bi('Người chơi online', 'Players online')}</div>
+                    <div className="sm-stat-val">{status?.totalOnlinePlayers ?? 0}</div>
+                  </div>
+                  <div className="sm-stat-box">
+                    <div className="sm-stat-label">{bi('Phiên bản & Sao lưu', 'Version & Backup')}</div>
+                    <div className="sm-stat-val" style={{ fontSize: 13.5 }}>
+                      v{status?.version ?? '—'} ·{' '}
+                      {status?.lastBackupUtc ? formatShortTimestamp(status.lastBackupUtc) : '—'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 4 Canonical Realms */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    {bi('4 Cụm Game HNMO:', '4 HNMO Realms:')}
+                  </strong>
+                  {CANONICAL_REALMS.map((realm) => {
+                    const info = realmsByKey.get(realm.key);
+                    const running = Boolean(info?.running);
+                    const enabled = info ? info.enabled : true;
+                    return (
+                      <div
+                        key={realm.key}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          padding: '10px 12px',
+                          background: 'var(--bg-surface-elevated)',
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: 12,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>{info?.name ?? realm.label}</div>
+                          <div className="dktx-hint">
+                            {enabled
+                              ? running
+                                ? bi(`🟢 Đang chạy · ${info?.onlinePlayers ?? 0} người chơi`, `🟢 Running · ${info?.onlinePlayers ?? 0} online`)
+                                : bi('⏸ Đang tắt', '⏸ Stopped')
+                              : bi('Đang tắt cấu hình', 'Disabled')}
+                          </div>
+                        </div>
+                        {canSafe && enabled && (
+                          <button
+                            type="button"
+                            className="sm-chip-btn"
+                            onClick={() => {
+                              setStepUpErr(null);
+                              setPendingAction({
+                                kind: 'command',
+                                action: running ? 'restart' : 'start',
+                                season: realm.key,
+                                title: `${running ? bi('Khởi động lại cụm', 'Restart realm') : bi('Mở cụm', 'Start realm')} ${realm.label}`,
+                                description: bi(
+                                  'Xác nhận 2FA để điều khiển riêng cụm game này.',
+                                  'Verify 2FA to control this game realm.',
+                                ),
+                                impactWarning: running
+                                  ? bi(`Người chơi đang trong ${realm.label} sẽ bị ngắt kết nối tạm thời.`, `Players in ${realm.label} will reconnect briefly.`)
+                                  : null,
+                                confirmLabel: running ? bi('Khởi động lại cụm', 'Restart') : bi('Mở cụm', 'Start'),
+                              });
+                            }}
+                          >
+                            {running ? bi('🔄 Khởi động lại', '🔄 Restart') : bi('▶ Mở cụm', '▶ Start')}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Primary HNMO Actions */}
+                <div className="sm-btn-grid-2">
+                  {status?.adminUrl && (
+                    <a
+                      href={status.adminUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="sm-btn sm-btn-primary"
+                    >
+                      🌐 {bi('Mở trang quản trị', 'Open Admin Panel')}
+                    </a>
+                  )}
+                  {canSafe && (
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      onClick={() => {
+                        setStepUpErr(null);
+                        setPendingAction({
+                          kind: 'backup',
+                          title: bi('Sao lưu toàn bộ HNMO', 'Backup HNMO Now'),
+                          description: bi(
+                            'Tạo ngay 1 bản sao lưu đầy đủ dữ liệu và database HNMO.',
+                            'Create a fresh full HNMO files + database backup.',
+                          ),
+                          confirmLabel: bi('Sao lưu ngay', 'Backup now'),
+                        });
+                      }}
+                    >
+                      💾 {bi('Sao lưu ngay', 'Backup now')}
+                    </button>
+                  )}
+                </div>
+
+                <div className="sm-btn-grid-2">
+                  <button type="button" className="sm-btn" onClick={() => void handleLoadPlayers()}>
+                    👥 {showPlayers ? bi('Ẩn người chơi', 'Hide players') : bi('Xem người chơi', 'View players')}
+                  </button>
+                  <button type="button" className="sm-btn" onClick={() => void handleLoadBackups()}>
+                    📦 {showBackups ? bi('Ẩn danh sách sao lưu', 'Hide backups') : bi('Danh sách sao lưu', 'Backups list')}
+                  </button>
+                </div>
+
+                {showPlayers && (
+                  <div className="sm-power-box">
+                    <strong style={{ fontSize: 13 }}>
+                      {bi('Người chơi đang online:', 'Currently online:')}
+                    </strong>
+                    {loadingPlayers ? (
+                      <div className="dktx-hint">{bi('Đang tải…', 'Loading…')}</div>
+                    ) : !players || players.length === 0 ? (
+                      <div className="dktx-hint">{bi('Hiện không có ai đang online.', 'No players online.')}</div>
+                    ) : (
+                      <ul className="sm-checklist">
+                        {players.slice(0, 30).map((p, idx) => (
+                          <li key={`${p.realm}-${p.name}-${idx}`}>
+                            <strong>{p.name}</strong> ({p.realm.toUpperCase()} · {p.map})
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {showBackups && (
+                  <div className="sm-power-box">
+                    <strong style={{ fontSize: 13 }}>
+                      {bi('Các bản sao lưu HNMO:', 'HNMO Backups:')}
+                    </strong>
+                    {loadingBackups ? (
+                      <div className="dktx-hint">{bi('Đang tải…', 'Loading…')}</div>
+                    ) : !v2Backups || v2Backups.length === 0 ? (
+                      <div className="dktx-hint">{bi('Chưa có file sao lưu nào.', 'No backups yet.')}</div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {v2Backups.slice(0, 8).map((b) => (
+                          <div
+                            key={b.fileName}
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div className="dktx-mono" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {b.fileName}
+                              </div>
+                              <div className="dktx-hint">{formatShortTimestamp(b.createdUtc)}</div>
+                            </div>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="sm-chip-btn"
+                                onClick={() => {
+                                  setStepUpErr(null);
+                                  setPendingAction({
+                                    kind: 'download_backup',
+                                    fileName: b.fileName,
+                                    title: bi('Tải bản sao lưu về máy', 'Download backup'),
+                                    description: `File: ${b.fileName}`,
+                                    confirmLabel: bi('Tải về', 'Download'),
+                                  });
+                                }}
+                              >
+                                ⬇ {bi('Tải', 'Save')}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {isAdmin && (
+                  <div className="sm-btn-grid-2">
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      onClick={() => {
+                        setStepUpErr(null);
+                        setPendingAction({
+                          kind: 'command',
+                          action: 'update',
+                          payload: { confirm: true },
+                          title: bi('Cập nhật HNMO lên bản mới', 'Update HNMO Server'),
+                          description: bi(
+                            'Kiểm tra bản cập nhật đã ký Ed25519 và tự động nâng cấp an toàn.',
+                            'Apply signed HNMO release update safely.',
+                          ),
+                          confirmLabel: bi('Cập nhật HNMO', 'Update now'),
+                        });
+                      }}
+                    >
+                      ⬆ {bi('Cập nhật HNMO', 'Update HNMO')}
+                    </button>
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      onClick={() => {
+                        setStepUpErr(null);
+                        setPendingAction({
+                          kind: 'command',
+                          action: 'host:restart',
+                          title: bi('Khởi động lại toàn bộ HNMO', 'Restart whole HNMO'),
+                          description: bi(
+                            'Khởi động lại cả 4 cụm và dịch vụ HNMO. Cần gõ đúng tên máy và 2FA.',
+                            'Restarts all HNMO processes cleanly. Requires typing machine name + 2FA.',
+                          ),
+                          impactWarning: bi(
+                            'Tất cả người chơi ở cả 4 cụm game sẽ bị ngắt kết nối tạm thời!',
+                            'All online players across all 4 realms will be disconnected temporarily!',
+                          ),
+                          requiredTargetName: selectedInstance.displayName,
+                          confirmLabel: bi('Khởi động lại toàn bộ', 'Restart HNMO'),
+                        });
+                      }}
+                    >
+                      🔄 {bi('Khởi động lại HNMO', 'Restart all HNMO')}
+                    </button>
+                  </div>
+                )}
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    className="sm-btn sm-btn-danger"
+                    onClick={() => {
+                      setStepUpErr(null);
+                      setPendingAction({
+                        kind: 'command',
+                        action: 'emergency-lock',
+                        title: bi('Khóa khẩn cấp HNMO', 'Emergency Lock HNMO'),
+                        description: bi(
+                          'Bật chế độ bảo trì và dừng toàn bộ cụm game ngay (giữ database an toàn).',
+                          'Turns on maintenance mode and stops all game realms while keeping the database safe.',
+                        ),
+                        impactWarning: bi(
+                          'Thao tác khẩn cấp: ngắt toàn bộ người chơi ngay lập tức!',
+                          'Emergency action: stops game traffic immediately!',
+                        ),
+                        requiredTargetName: selectedInstance.displayName,
+                        confirmLabel: bi('Xác nhận Khóa khẩn cấp', 'Confirm Emergency Lock'),
+                      });
+                    }}
+                  >
+                    🔒 {bi('Khóa khẩn cấp (Dừng toàn bộ cụm game)', 'Emergency Lock')}
+                  </button>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* Pairing with One-Time Code or QR (zero raw host token!) */}
+          <section className="sm-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong style={{ fontSize: 15.5 }}>
+                {selectedLink
+                  ? bi('🔑 Ghép nối lại / Đổi thiết bị', '🔑 Re-pair HNMO Device')
+                  : bi('🔑 Ghép nối với HNMO (Mã 1 lần hoặc QR)', '🔑 Pair with HNMO (Code or QR)')}
+              </strong>
+              <button
+                type="button"
+                className="sm-chip-btn"
+                disabled={discovering}
+                onClick={() => void onScanNetwork()}
+              >
+                {discovering ? '…' : bi('Quét mạng riêng', 'Scan mesh')}
+              </button>
+            </div>
+            <p className="sm-page-desc" style={{ marginTop: 0 }}>
+              {bi(
+                'Mở Trang quản trị HNMO → Thiết bị quản lý (Management devices) → Tạo mã ghép nối, rồi dán mã hoặc chọn ảnh mã QR tại đây.',
+                'In HNMO Admin Panel → Management devices → Generate pairing code, then paste or scan the QR here.',
+              )}
+            </p>
+
+            <div className="dktx-field">
+              <label className="dktx-label" htmlFor="sm-hnmo-devname">
+                {bi('Tên thiết bị (hiển thị trên HNMO):', 'Device label (shown in HNMO):')}
+              </label>
+              <input
+                id="sm-hnmo-devname"
+                className="dktx-input"
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+                placeholder="Dien thoai / PC"
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label className="dktx-label" htmlFor="sm-hnmo-url">
+                {bi('Địa chỉ máy chủ HNMO (chỉ Tailscale/mạng riêng):', 'HNMO Bridge Address (Tailscale private mesh only):')}
+              </label>
+              <input
+                id="sm-hnmo-url"
+                className="dktx-input dktx-mono"
+                value={bridgeUrl}
+                onChange={(e) => setBridgeUrl(e.target.value)}
+                placeholder="http://100.64.0.10:8080"
+              />
+            </div>
+
+            <div className="dktx-field">
+              <label className="dktx-label" htmlFor="sm-hnmo-code">
+                {bi('Mã ghép nối hoặc chuỗi QR (hnmo-pair://...):', 'One-time pairing code or QR text:')}
+              </label>
+              <input
+                id="sm-hnmo-code"
+                className="dktx-input dktx-mono"
+                value={pairingCode}
+                onChange={(e) => setPairingCode(e.target.value)}
+                placeholder="ABCD-2345"
+                autoComplete="off"
+              />
+            </div>
+
+            <input
+              ref={qrFileInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              style={{ display: 'none' }}
+              onChange={(e) => void handleDecodeQrFile(e.target.files?.[0])}
+            />
+
+            {qrStatus && <div className="dktx-hint">{qrStatus}</div>}
+
+            <div className="sm-btn-grid-2">
+              <button
+                type="button"
+                className="sm-btn"
+                onClick={() => qrFileInputRef.current?.click()}
+              >
+                📷 {bi('Quét / Chọn ảnh QR', 'Scan / Pick QR')}
+              </button>
+              <button
+                type="button"
+                className="sm-btn sm-btn-primary"
+                onClick={startPairPrompt}
+              >
+                ✓ {bi('Kết nối HNMO an toàn', 'Pair securely')}
+              </button>
+            </div>
+          </section>
+        </>
+      )}
+
+      <StepUpDialog
+        open={Boolean(pendingAction)}
+        title={pendingAction?.title ?? ''}
+        description={pendingAction?.description}
+        impactWarning={
+          pendingAction && 'impactWarning' in pendingAction ? pendingAction.impactWarning : undefined
+        }
+        confirmLabel={pendingAction?.confirmLabel}
+        requiredTargetName={
+          pendingAction && 'requiredTargetName' in pendingAction
+            ? pendingAction.requiredTargetName
+            : null
+        }
+        totpEnabled={user.totpEnabled}
+        passkeyCount={user.passkeyCount}
+        busy={stepUpBusy}
+        error={stepUpErr}
+        onCancel={() => {
+          setPendingAction(null);
+          setStepUpErr(null);
+        }}
+        onConfirm={handleConfirmStepUp}
+      />
+    </div>
+  );
+}

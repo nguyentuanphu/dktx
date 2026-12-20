@@ -2,6 +2,7 @@ import {
   DEFAULT_ALWAYS_FREE_QUOTA,
   isRfc1918Ipv4,
   isTailscaleIpv4,
+  mergeOciRegionCatalog,
   type AccountUsageReport,
   type OracleFreeTierQuota,
   type VpsInstance,
@@ -55,20 +56,9 @@ export interface FleetTotals {
   atIdleRisk: number;
 }
 
-export const COMMON_OCI_REGIONS: readonly string[] = [
-  'ap-singapore-1',
-  'ap-tokyo-1',
-  'ap-osaka-1',
-  'ap-seoul-1',
-  'us-ashburn-1',
-  'us-phoenix-1',
-  'us-sanjose-1',
-  'eu-frankfurt-1',
-  'uk-london-1',
-  'eu-amsterdam-1',
-  'ca-toronto-1',
-  'ap-sydney-1',
-];
+export const COMMON_OCI_REGIONS: readonly string[] = mergeOciRegionCatalog().map(
+  (entry) => entry.id,
+);
 
 const STATE_SORT_PRIORITY: Record<VpsLifecycleState, number> = {
   RUNNING: 1,

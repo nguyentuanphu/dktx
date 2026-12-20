@@ -12,12 +12,18 @@ import {
   type AlertRuleConfig,
   type AuditLogEntry,
   type AutoDiscoveryReport,
+  type ControlV2BackupsResponse,
+  type ControlV2OperationResponse,
+  type ControlV2PlayersResponse,
+  type ControlV2StatusResponse,
   type DashboardSummary,
+  type DiscoveredAccountRegionsResponse,
   type DiscoveredHnmoEndpoint,
   type DiscoveredTailscalePeer,
   type GeneratedOciKeySummary,
   type GoogleAuthConfigSummary,
   type GoogleAuthConfigUpdateInput,
+  type GroupedOciRegions,
   type HelperKeyMetadata,
   type HelperRdpLaunchRequest,
   type HelperSshConnectRequest,
@@ -27,6 +33,7 @@ import {
   type InstanceMetricPoint,
   type InstancePowerAction,
   type LocalStorageSecurityStatus,
+  type OciSdkRegionEntry,
   type OracleAccountCreateInput,
   type OracleAccountSummary,
   type OracleAccountUpdateInput,
@@ -52,18 +59,21 @@ export type AppTab = 'dashboard' | 'accounts' | 'hnmo' | 'alerts' | 'security' |
 export interface DashboardPageProps {
   user: UserProfile;
   onOpenInstance: (instanceId: string) => void;
-  onNavigate: (tab: AppTab) => void;
+  onNavigate: (tab: AppTab, subView?: string) => void;
 }
 
 export interface AccountsPageProps {
   user: UserProfile;
+  initialSubView?: 'list' | 'add' | 'control';
   onChanged?: () => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 export interface InstanceDetailPageProps {
   user: UserProfile;
   instanceId: string;
   onBack: () => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
   helperBridge: HelperBridge;
 }
 
@@ -74,6 +84,7 @@ export interface HnmoPageProps {
 
 export interface AlertsPageProps {
   user: UserProfile;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 export interface AuditSecurityPageProps {
@@ -866,6 +877,26 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async getOciRegions(): Promise<GroupedOciRegions & { catalog: OciSdkRegionEntry[]; apiDiscoveredCount: number }> {
+      const { data } = await request<GroupedOciRegions & { catalog: OciSdkRegionEntry[]; apiDiscoveredCount: number }>(
+        '/api/accounts/regions',
+      );
+      return data;
+    },
+
+    async discoverAccountRegions(
+      id: string,
+      opts?: { apply?: boolean; stepUp?: StepUpProof },
+    ): Promise<DiscoveredAccountRegionsResponse & GroupedOciRegions & { account: OracleAccountSummary }> {
+      const { data } = await request<
+        DiscoveredAccountRegionsResponse & GroupedOciRegions & { account: OracleAccountSummary }
+      >(`/api/accounts/${encodeURIComponent(id)}/discover-regions`, {
+        method: 'POST',
+        body: opts ?? {},
+      });
+      return data;
+    },
+
     // Instances, Telemetry, Power, Snapshots, Diagnostics, SSH
     async listInstances(): Promise<VpsInstance[]> {
       const { data } = await request<unknown>('/api/instances');
@@ -1038,6 +1069,81 @@ export function createApiClient(options: ApiClientOptions = {}) {
       });
       const rec = asRecord(data);
       return (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary);
+    },
+
+    async pairHnmo(
+      input: {
+        instanceId?: string;
+        bridgeBaseUrl: string;
+        code: string;
+        name?: string;
+        enabled?: boolean;
+      },
+      stepUp?: StepUpProof,
+    ): Promise<{ link: HnmoLinkSummary; pairedDevice: unknown }> {
+      const targetUrl = input.instanceId
+        ? `/api/hnmo/${encodeURIComponent(input.instanceId)}/pair`
+        : '/api/hnmo/pair';
+      const { data } = await request<{ link: HnmoLinkSummary; pairedDevice: unknown }>(targetUrl, {
+        method: 'POST',
+        body: stepUp ? { ...input, stepUp } : input,
+      });
+      return data;
+    },
+
+    async getHnmoV2Status(instanceId: string): Promise<ControlV2StatusResponse> {
+      const { data } = await request<ControlV2StatusResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/status`,
+      );
+      return data;
+    },
+
+    async listHnmoPlayers(instanceId: string, realm?: string): Promise<ControlV2PlayersResponse> {
+      const query = realm ? buildQuery({ realm }) : '';
+      const { data } = await request<ControlV2PlayersResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/players${query}`,
+      );
+      return data;
+    },
+
+    async listHnmoBackups(instanceId: string): Promise<ControlV2BackupsResponse> {
+      const { data } = await request<ControlV2BackupsResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/backups`,
+      );
+      return data;
+    },
+
+    async downloadHnmoBackup(
+      instanceId: string,
+      fileName: string,
+      stepUp: StepUpProof,
+    ): Promise<Blob> {
+      const resp = await fetch(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/backups/${encodeURIComponent(fileName)}/download`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-DKTX-CSRF': '1',
+          },
+          body: JSON.stringify({ stepUp }),
+        },
+      );
+      if (!resp.ok) {
+        throw new ApiError(resp.status, `Backup download failed (${resp.status}).`);
+      }
+      return resp.blob();
+    },
+
+    async getHnmoOperationStatus(
+      instanceId: string,
+      operationId: string,
+    ): Promise<ControlV2OperationResponse> {
+      const { data } = await request<ControlV2OperationResponse>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/operations/${encodeURIComponent(operationId)}`,
+      );
+      return data;
     },
 
     async pollHnmo(instanceId: string): Promise<HnmoLinkSummary> {

@@ -34,6 +34,18 @@ export interface OciTenancyDto {
   homeRegionKey?: string;
 }
 
+export interface OciRegionApiDto {
+  key?: string;
+  name: string;
+}
+
+export interface OciRegionSubscriptionApiDto {
+  regionKey?: string;
+  regionName: string;
+  status: string;
+  isHomeRegion: boolean;
+}
+
 export interface OciCompartmentDto {
   id: string;
   compartmentId?: string;
@@ -361,6 +373,26 @@ export class OciRestClient {
     const r = assertSafeRegion(region);
     const url = `https://identity.${r}.oraclecloud.com/20160918/tenancies/${encodeURIComponent(creds.tenancyOcid)}`;
     return this.requestJson<OciTenancyDto>(creds, 'GET', url);
+  }
+
+  async listRegions(creds: OciSigningCredentials, region: string): Promise<OciRegionApiDto[]> {
+    const r = assertSafeRegion(region);
+    const url = `https://identity.${r}.oraclecloud.com/20160918/regions`;
+    const result = await this.requestJson<OciRegionApiDto[]>(creds, 'GET', url);
+    return Array.isArray(result) ? result : [];
+  }
+
+  async listRegionSubscriptions(
+    creds: OciSigningCredentials,
+    homeRegion: string,
+    tenancyOcid = creds.tenancyOcid,
+  ): Promise<OciRegionSubscriptionApiDto[]> {
+    const r = assertSafeRegion(homeRegion);
+    const url =
+      `https://identity.${r}.oraclecloud.com/20160918/tenancies/${encodeURIComponent(tenancyOcid)}` +
+      `/regionSubscriptions`;
+    const result = await this.requestJson<OciRegionSubscriptionApiDto[]>(creds, 'GET', url);
+    return Array.isArray(result) ? result : [];
   }
 
   async listCompartments(creds: OciSigningCredentials, region: string): Promise<OciCompartmentDto[]> {

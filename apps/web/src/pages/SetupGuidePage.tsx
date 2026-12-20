@@ -25,14 +25,16 @@ import {
   type LocalHnmoDetection,
 } from '../api/client';
 import { SafeSecretInput } from '../components/SafeSecretInput';
+import { SimpleSetupView } from '../components/SimpleSetupView';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import { buildOciIamPolicySnippets } from '../utils/dashboardFilters';
 
 export interface SetupGuidePageProps {
   user: UserProfile;
   instances?: VpsInstance[];
   helperBridge: HelperBridge;
-  onNavigate: (tab: AppTab) => void;
+  onNavigate: (tab: AppTab, subView?: string) => void;
   onFleetChanged?: () => void;
 }
 
@@ -106,6 +108,7 @@ export function SetupGuidePage({
   onNavigate,
   onFleetChanged,
 }: SetupGuidePageProps) {
+  const { simpleMode } = useSimpleMode();
   const isAdmin = canPerform(user.role, 'oci:account_write');
   const canApplyMatches = canPerform(user.role, 'oci:account_write');
   const canPair = canPerform(user.role, 'devices:manage');
@@ -529,8 +532,55 @@ export function SetupGuidePage({
   );
   const completedCore = [step1Done, step2Done, step3Done].filter(Boolean).length;
 
+  const openSeedSandboxPrompt = () => {
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'seed_sandbox',
+      title: 'Load 2 Demo Mock Oracle Accounts',
+      description:
+        'Safely creates 2 simulated Oracle accounts (Linux in Singapore & Windows in Sydney, Always Free quotas, idle alerts). Zero connection to real Oracle Cloud.',
+      confirmLabel: 'Create Demo Fleet',
+      requiredTargetName: 'sandbox',
+    });
+  };
+
+  const openPairHelperPrompt = () => {
+    setStepUpError(null);
+    setPendingDialog({
+      kind: 'pair_helper',
+      deviceName: helperStatus?.deviceName || 'Windows-PC',
+      roleCap: 'Operator',
+      title: 'Pair HVR Windows App (HVR.exe)',
+      description:
+        'Generates a one-time pairing code for HVR.exe tray menu -> Pairing Token & Origins.',
+      confirmLabel: 'Generate Pairing Code',
+    });
+  };
+
   return (
-    <div className="dktx-grid" style={{ gap: 18 }}>
+    <>
+      {simpleMode ? (
+        <SimpleSetupView
+          user={user}
+          instances={instances}
+          setupStatus={setupStatus}
+          helperStatus={helperStatus}
+          discovery={discovery}
+          discovering={discovering}
+          banner={banner}
+          pairingResult={pairingResult}
+          step1Done={step1Done}
+          step2Done={step2Done}
+          step3Done={step3Done}
+          onScanNetwork={() => runDiscovery(false)}
+          onApplyMatches={handleApplyMatches}
+          onSeedSandbox={openSeedSandboxPrompt}
+          onPairHelper={openPairHelperPrompt}
+          onDismissBanner={() => setBanner(null)}
+          onNavigate={onNavigate}
+        />
+      ) : (
+        <div className="dktx-grid" style={{ gap: 18 }}>
       <div className="dktx-page-header" style={{ marginBottom: 0 }}>
         <div>
           <h1 className="dktx-page-title">HNMO VPS Remote (HVR) — Auto-Setup &amp; Beginner Guide</h1>
@@ -1510,6 +1560,8 @@ export function SetupGuidePage({
           </details>
         </div>
       </section>
+        </div>
+      )}
 
       <StepUpDialog
         open={Boolean(pendingDialog)}
@@ -1536,6 +1588,6 @@ export function SetupGuidePage({
         }}
         onConfirm={handleStepUpConfirm}
       />
-    </div>
+    </>
   );
 }

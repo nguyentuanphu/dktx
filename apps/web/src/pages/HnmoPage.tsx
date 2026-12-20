@@ -20,14 +20,16 @@ import {
   type LocalHnmoDetection,
 } from '../api/client';
 import { SafeSecretInput } from '../components/SafeSecretInput';
+import { SimpleHnmoView } from '../components/SimpleHnmoView';
 import { StepUpDialog } from '../components/StepUpDialog';
+import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
 
 export interface HnmoPageProps {
   user: UserProfile;
   instances: VpsInstance[];
   helperBridge?: HelperBridge;
-  onNavigate?: (tab: AppTab) => void;
+  onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 type PendingHnmoDialog =
@@ -143,6 +145,7 @@ function ServicePill({
  * HNMO Phase 3 Private Game Fleet Console aligned with Bridge `/api/control/*` endpoints.
  */
 export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPageProps) {
+  const { simpleMode } = useSimpleMode();
   const [links, setLinks] = useState<HnmoLinkSummary[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -669,6 +672,26 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
       setStepUpBusy(false);
     }
   };
+
+  if (simpleMode) {
+    return (
+      <SimpleHnmoView
+        user={user}
+        instances={instances}
+        links={links}
+        selectedInstanceId={selectedInstanceId}
+        onSelectInstance={setSelectedInstanceId}
+        discovery={discovery}
+        localHnmo={localHnmo}
+        tailnetSuffix={tailnetSuffix}
+        prefilledBridgeUrl={prefilledBridgeUrl}
+        discovering={discovering}
+        onScanNetwork={handleAutoDetect}
+        onRefreshLinks={loadLinks}
+        onNavigate={onNavigate}
+      />
+    );
+  }
 
   return (
     <div className="dktx-grid" style={{ gap: 18 }}>

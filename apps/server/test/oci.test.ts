@@ -847,4 +847,50 @@ describe('In-app OCI RSA API key generation (Code PR A)', () => {
 
     verifySignatureWithPublicKey(generated.publicKeyPem, 'GET', url, headers);
   });
+
+  it('discovers subscribed Singapore + Sydney regions and live API regions via OCI Identity API', async () => {
+    const client = new OciRestClient({
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/20160918/regions')) {
+          return new Response(
+            JSON.stringify([
+              { key: 'SIN', name: 'ap-singapore-1' },
+              { key: 'SYD', name: 'ap-sydney-1' },
+              { key: 'VNM', name: 'ap-hanoi-1' },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/regionSubscriptions')) {
+          return new Response(
+            JSON.stringify([
+              { regionKey: 'SIN', regionName: 'ap-singapore-1', status: 'READY', isHomeRegion: true },
+              { regionKey: 'SYD', regionName: 'ap-sydney-1', status: 'READY', isHomeRegion: false },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      },
+    });
+    const generated = generateOciApiKeyPair();
+    const provider = new RealOciProvider(client);
+    const result = await provider.discoverRegions(
+      {
+        tenancyOcid: 'ocid1.tenancy.oc1..testtenancy',
+        userOcid: 'ocid1.user.oc1..testuser',
+        keyFingerprint: generated.fingerprint,
+        privateKeyPem: generated.privateKeyPem,
+      },
+      'ap-singapore-1',
+      ['ap-singapore-1'],
+    );
+
+    assert.equal(result.source, 'oci_identity_api');
+    assert.equal(result.homeRegion, 'ap-singapore-1');
+    assert.equal(result.defaultMonitoredApplied, true);
+    assert.deepEqual(result.monitoredRegions, ['ap-singapore-1', 'ap-sydney-1']);
+    assert.ok(result.catalog.some((r) => r.id === 'ap-hanoi-1' && r.code === 'VNM'));
+  });
 });
