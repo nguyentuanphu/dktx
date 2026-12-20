@@ -853,20 +853,26 @@ describe('db/repositories.ts', () => {
       });
       assert.equal(repos.safetyLocks.resolve(lock.id, 'reverted')?.status, 'reverted');
 
-      // 5. HNMO Link secret isolation + private URL enforcement
+      // 5. HNMO Paired Link secret isolation + private URL enforcement
       assert.throws(() =>
-        repos.hnmoLinks.upsertLink({
+        repos.hnmoLinks.upsertPairedLink({
           instanceId: instance.id,
           bridgeBaseUrl: 'https://public-host.example.com',
-          hostToken: 'secret-host-token',
+          bearerToken: 'secret-bearer-token',
+          pairedDeviceId: 'dev-bad',
+          pairedDeviceName: 'Test HVR',
+          pairedRole: 'Administrator',
         }),
       );
 
-      const secretHostToken = 'super-secret-hnmo-host-token';
-      const linkSummary = repos.hnmoLinks.upsertLink({
+      const secretBearerToken = 'super-secret-hnmo-bearer-token';
+      const linkSummary = repos.hnmoLinks.upsertPairedLink({
         instanceId: instance.id,
         bridgeBaseUrl: 'http://100.64.0.10:8080/',
-        hostToken: secretHostToken,
+        bearerToken: secretBearerToken,
+        pairedDeviceId: 'dev-1',
+        pairedDeviceName: 'Owner HVR',
+        pairedRole: 'Administrator',
       });
 
       decryptCallCount = 0;
@@ -874,14 +880,17 @@ describe('db/repositories.ts', () => {
       const listedLinks = repos.hnmoLinks.listLinks();
       assert.equal(decryptCallCount, 0);
       assert.equal(linkSummary.bridgeBaseUrl, 'http://100.64.0.10:8080');
-      assert.equal(fetchedLink?.hasHostToken, true);
+      assert.equal(fetchedLink?.hasPairedDevice, true);
+      assert.equal(fetchedLink?.pairedDeviceId, 'dev-1');
+      assert.equal(fetchedLink?.pairedRole, 'Administrator');
       assert.equal(listedLinks.length, 1);
-      assert.equal(JSON.stringify(fetchedLink).includes(secretHostToken), false);
-      assert.equal(JSON.stringify(listedLinks).includes(secretHostToken), false);
+      assert.equal(JSON.stringify(fetchedLink).includes(secretBearerToken), false);
+      assert.equal(JSON.stringify(listedLinks).includes(secretBearerToken), false);
 
-      const decryptedLink = repos.hnmoLinks.getDecryptedHostToken(instance.id);
+      const decryptedLink = repos.hnmoLinks.getDecryptedCredentials(instance.id);
       assert.ok(decryptCallCount > 0);
-      assert.equal(decryptedLink?.hostToken, secretHostToken);
+      assert.equal(decryptedLink?.bearerToken, secretBearerToken);
+      assert.equal(decryptedLink?.authMode, 'bearer');
 
       // 6. KV config
       repos.kvConfig.set('vapid_private', 'secret-vapid-value', true);

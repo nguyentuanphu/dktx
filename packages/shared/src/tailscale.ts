@@ -200,3 +200,25 @@ export function validatePrivateBridgeUrl(
       'Bridge URL host must be a private mesh IP (Tailscale 100.64.0.0/10 or WireGuard RFC1918), allowed loopback, or configured tailnet MagicDNS host.',
   };
 }
+
+/**
+ * Extracts a normalized HNMO pairing code from either a manual code entry
+ * or an `hnmo-pair://<code>` QR code URI payload.
+ */
+export function extractHnmoPairingCode(rawInput: string | null | undefined): string {
+  if (!rawInput || typeof rawInput !== 'string') return '';
+  let trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  if (/^hnmo-pair:\/\//i.test(trimmed)) {
+    trimmed = trimmed.slice('hnmo-pair://'.length).trim();
+    const slashIdx = trimmed.indexOf('/');
+    if (slashIdx >= 0) {
+      trimmed = trimmed.slice(0, slashIdx).trim();
+    }
+    const queryIdx = trimmed.indexOf('?');
+    if (queryIdx >= 0) {
+      trimmed = trimmed.slice(0, queryIdx).trim();
+    }
+  }
+  return trimmed;
+}

@@ -1,0 +1,70 @@
+{
+  "apiVersion": "v2",
+  "version": "1.0.9",
+  "adminUrl": "http://127.0.0.1:8095",
+  "healthy": true,
+  "uptimeSeconds": 3600,
+  "disk": {
+    "freeBytes": 50000000000,
+    "totalBytes": 100000000000,
+    "saveBytes": 250000000,
+    "lowDiskWarning": false
+  },
+  "lastBackupUtc": "2026-12-20T00:00:00Z",
+  "crashWatch": {
+    "autoRestartOnCrash": true,
+    "unacknowledgedCount": 0,
+    "totalIncidents": 0
+  },
+  "updateAvailable": false,
+  "realms": [
+    {
+      "realm": "s6",
+      "displayName": "Season 6.3",
+      "enabled": true,
+      "running": true,
+      "webReady": true,
+      "desktopReady": true,
+      "state": "ready",
+      "onlineCount": 12,
+      "connectServerPort": 44406,
+      "adminPort": 8095
+    },
+    {
+      "realm": "s9",
+      "displayName": "Season 9",
+      "enabled": true,
+      "running": true,
+      "webReady": true,
+      "desktopReady": true,
+      "state": "ready",
+      "onlineCount": 8,
+      "connectServerPort": 44506,
+      "adminPort": 8096
+    },
+    {
+      "realm": "arena",
+      "displayName": "Arena",
+      "enabled": true,
+      "running": true,
+      "webReady": true,
+      "desktopReady": true,
+      "state": "ready",
+      "onlineCount": 4,
+      "connectServerPort": 44606,
+      "adminPort": 8097
+    },
+    {
+      "realm": "classic",
+      "displayName": "Classic 0.97d",
+      "enabled": true,
+      "running": true,
+      "webReady": true,
+      "desktopReady": true,
+      "state": "ready",
+      "onlineCount": 5,
+      "connectServerPort": 44706,
+      "adminPort": 8098
+    }
+  ]
+}

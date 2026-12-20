@@ -1,0 +1,12 @@
+{
+  "apiVersion": "v2",
+  "available": true,
+  "currentVersion": "1.0.8",
+  "targetVersion": "1.0.9",
+  "notesEn": "Security fixes and faster startup.",
+  "notesVi": "Sửa lỗi bảo mật và khởi động nhanh hơn.",
+  "state": "idle",
+  "percent": 0,
+  "message": null,
+  "offerSigned": true
+}

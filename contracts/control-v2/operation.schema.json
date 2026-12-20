@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2OperationResponse",
+  "type": "object",
+  "required": [
+    "apiVersion",
+    "operationId",
+    "action",
+    "season",
+    "state",
+    "status",
+    "accepted",
+    "ok",
+    "error",
+    "message",
+    "startedUtc",
+    "completedUtc",
+    "messageKey",
+    "messageEn",
+    "messageVi"
+  ],
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "operationId": { "type": "string" },
+    "action": { "enum": ["start", "stop", "restart"] },
+    "season": { "type": ["string", "null"] },
+    "state": { "type": "string" },
+    "status": { "type": "string" },
+    "accepted": { "type": "boolean" },
+    "ok": { "type": "boolean" },
+    "error": { "type": ["string", "null"] },
+    "message": { "type": ["string", "null"] },
+    "startedUtc": { "type": "string", "format": "date-time" },
+    "completedUtc": { "type": ["string", "null"], "format": "date-time" },
+    "messageKey": { "type": ["string", "null"] },
+    "messageEn": { "type": ["string", "null"] },
+    "messageVi": { "type": ["string", "null"] }
+  }
+}

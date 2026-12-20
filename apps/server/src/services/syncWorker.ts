@@ -38,7 +38,7 @@ export interface SyncWorkerRepositories {
   alerts: Partial<Pick<DktxRepositories['alerts'], 'getAlertRules'>>;
   hnmoLinks: Pick<
     DktxRepositories['hnmoLinks'],
-    'getDecryptedHostToken' | 'updatePollResult'
+    'getDecryptedCredentials' | 'getDecryptedHostToken' | 'updatePollResult'
   >;
 }
 
@@ -257,13 +257,13 @@ export class SyncWorker {
 
       for (const instance of savedInstances) {
         let evaluatedInstance = instance;
-        const hnmoCreds = this.repos.hnmoLinks.getDecryptedHostToken(instance.id);
+        const hnmoCreds = this.repos.hnmoLinks.getDecryptedCredentials(instance.id);
         if (hnmoCreds && hnmoCreds.enabled) {
           hnmoPolledCount += 1;
           try {
             const hnmoStatus = await this.hnmoBridge.getStatus({
               bridgeBaseUrl: hnmoCreds.bridgeBaseUrl,
-              hostToken: hnmoCreds.hostToken,
+              bearerToken: hnmoCreds.bearerToken,
               mockMode: account.providerMode === 'sandbox_mock',
             });
             this.repos.hnmoLinks.updatePollResult(

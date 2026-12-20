@@ -478,16 +478,229 @@ export interface AuditLogEntry {
   entryHash: string;
 }
 
-// HNMO Bridge /api/control/* aligned DTOs (mirrors client/web/bridge/ControlEndpoints.cs)
+// HNMO Bridge /api/control/v2/* contract DTOs (validated against contracts/control-v2/*.schema.json)
+export type ControlV2RealmKey = 's6' | 's9' | 'arena' | 'classic';
+export type ControlV2DeviceRole = 'Viewer' | 'Operator' | 'Administrator';
+
+export type ControlV2ErrorCode =
+  | 'unauthorized'
+  | 'forbidden_peer'
+  | 'insufficient_role'
+  | 'invalid_realm'
+  | 'invalid_log_file'
+  | 'invalid_backup_filename'
+  | 'invalid_minutes'
+  | 'invalid_json'
+  | 'confirmation_required'
+  | 'launcher_disabled'
+  | 'operation_not_found'
+  | 'backup_not_found'
+  | 'update_in_progress'
+  | 'restore_in_progress'
+  | 'install_id_choice_required'
+  | 'restore_missing_realms'
+  | 'backup_failed'
+  | 'update_failed'
+  | 'restore_failed'
+  | 'operation_failed'
+  | 'payload_too_large'
+  | 'rate_limited'
+  | 'invalid_name'
+  | 'pairing_expired'
+  | 'invalid_pairing_code';
+
+export interface ControlV2ErrorResponse {
+  apiVersion: 'v2';
+  ok: false;
+  error: ControlV2ErrorCode | string;
+  message: string;
+  messageVi: string;
+  details: Record<string, unknown>;
+}
+
+export interface ControlV2RealmStatus {
+  realm: ControlV2RealmKey;
+  displayName: string;
+  enabled: boolean;
+  running: boolean;
+  webReady: boolean;
+  desktopReady: boolean;
+  state: string;
+  onlineCount: number;
+  connectServerPort: number;
+  adminPort: number;
+}
+
+export interface ControlV2DiskSummary {
+  freeBytes: number;
+  totalBytes: number;
+  saveBytes: number;
+  lowDiskWarning: boolean;
+}
+
+export interface ControlV2CrashWatchSummary {
+  autoRestartOnCrash: boolean;
+  unacknowledgedCount: number;
+  totalIncidents: number;
+}
+
+export interface ControlV2StatusResponse {
+  apiVersion: 'v2';
+  version: string;
+  adminUrl: string;
+  healthy: boolean;
+  uptimeSeconds: number;
+  disk: ControlV2DiskSummary;
+  lastBackupUtc: string | null;
+  crashWatch: ControlV2CrashWatchSummary;
+  updateAvailable: boolean;
+  realms: ControlV2RealmStatus[];
+}
+
+export interface ControlV2PlayerEntry {
+  realm: ControlV2RealmKey;
+  name: string;
+  account: string;
+  map: string;
+  serverId: number;
+}
+
+export interface ControlV2PlayersResponse {
+  apiVersion: 'v2';
+  realms: ControlV2RealmKey[];
+  players: ControlV2PlayerEntry[];
+}
+
+export interface ControlV2LogFileEntry {
+  fileName: string;
+  sizeBytes: number;
+  modifiedSydney: string;
+  compressed: boolean;
+}
+
+export interface ControlV2LogsResponse {
+  apiVersion: 'v2';
+  realm: ControlV2RealmKey | 'all';
+  files: ControlV2LogFileEntry[];
+  lines: string[];
+}
+
+export interface ControlV2BackupEntry {
+  fileName: string;
+  sizeBytes: number;
+  createdUtc: string;
+  hasDatabaseDump: boolean;
+  databases: string[];
+  realms: ControlV2RealmKey[];
+}
+
+export interface ControlV2BackupsResponse {
+  apiVersion: 'v2';
+  totalBytes: number;
+  backups: ControlV2BackupEntry[];
+}
+
+export interface ControlV2BackupCreateResponse {
+  apiVersion: 'v2';
+  ok: true;
+  backup: {
+    fileName: string;
+    sizeBytes: number;
+    createdSydney: string;
+    hasDatabaseDump: boolean;
+    databases: string[];
+  };
+  summary: {
+    totalKept: number;
+    totalBytes: number;
+    removedCount: number;
+  };
+  databaseDump: boolean;
+}
+
+export interface ControlV2OperationResponse {
+  apiVersion: 'v2';
+  operationId: string;
+  action: 'start' | 'stop' | 'restart';
+  season: string | null;
+  state: string;
+  status: string;
+  accepted: boolean;
+  ok: boolean;
+  error: string | null;
+  message: string | null;
+  startedUtc: string;
+  completedUtc: string | null;
+  messageKey: string | null;
+  messageEn: string | null;
+  messageVi: string | null;
+}
+
+export interface ControlV2UpdateResponse {
+  apiVersion: 'v2';
+  available: boolean;
+  currentVersion: string;
+  targetVersion: string | null;
+  notesEn: string | null;
+  notesVi: string | null;
+  state: string;
+  percent: number;
+  message: string | null;
+  offerSigned: boolean;
+}
+
+export interface ControlV2EmergencyLockResponse {
+  apiVersion: 'v2';
+  locked: true;
+  databaseKeptUp: true;
+  maintenanceRealms: ControlV2RealmKey[];
+  stoppedRealms: ControlV2RealmKey[];
+  errors: string[];
+}
+
+export interface ControlV2RestoreResponse {
+  apiVersion: 'v2';
+  ok: true;
+  fileName: string;
+  dbRestored: boolean;
+}
+
+export interface ControlV2HostWindowResponse {
+  apiVersion: 'v2';
+  ok: boolean;
+  enabled?: boolean;
+  realms?: ControlV2RealmKey[];
+  errors?: string[];
+  minutes?: 5 | 10 | 30;
+  scheduledRestart?: {
+    active: boolean;
+    minutes?: number | null;
+    targetUtc?: string | null;
+    remainingSeconds?: number | null;
+  };
+}
+
+export interface HnmoPairingRedeemResult {
+  deviceId: string;
+  name: string;
+  role: ControlV2DeviceRole;
+  token: string;
+  createdUtc: string;
+}
+
+// Normalized HNMO control status summary persisted per link
 export interface HnmoRealmStatus {
-  season: string;
+  season: ControlV2RealmKey | string;
   name: string;
   enabled: boolean;
   running: boolean;
   webReady: boolean;
+  desktopReady?: boolean;
   state: 'ready' | 'starting' | 'restarting' | 'stopped' | 'off';
   downReason: string | null;
   onlinePlayers?: number;
+  connectServerPort?: number;
+  adminPort?: number;
 }
 
 export interface HnmoBackupEntry {
@@ -495,9 +708,15 @@ export interface HnmoBackupEntry {
   sizeBytes: number;
   createdAtUtc: string;
   hasDatabaseDump?: boolean;
+  databases?: string[];
+  realms?: ControlV2RealmKey[];
 }
 
 export interface HnmoControlStatus {
+  apiVersion?: 'v2';
+  healthy?: boolean;
+  uptimeSeconds?: number;
+  lastBackupUtc?: string | null;
   webGame: boolean;
   webGameState: string | null;
   webGameReason: string | null;
@@ -506,10 +725,14 @@ export interface HnmoControlStatus {
   gameServer: boolean;
   gameServerDownReason: string | null;
   adminPanel: boolean;
+  realms?: ControlV2RealmStatus[];
   realmStatuses: HnmoRealmStatus[];
   backups: HnmoBackupEntry[];
   backupTotalBytes: number;
   disk: {
+    freeBytes?: number;
+    totalBytes?: number;
+    saveBytes?: number;
     freeMb: number;
     totalMb: number;
     usedPercent: number;
@@ -520,6 +743,7 @@ export interface HnmoControlStatus {
     maxRestartsPerHour: number;
     delaySeconds: number;
     unacknowledgedCount: number;
+    totalIncidents?: number;
     incidents: Array<{
       id: string;
       timeUtc: string;
@@ -529,6 +753,7 @@ export interface HnmoControlStatus {
   } | null;
   scheduledRestart?: {
     active: boolean;
+    minutes?: number | null;
     targetUtc: string | null;
     remainingSeconds: number | null;
   };
@@ -536,6 +761,7 @@ export interface HnmoControlStatus {
   os?: string;
   adminUrl?: string;
   emergencyLocked?: boolean;
+  updateAvailableBool?: boolean;
   updateAvailable?: {
     version: string;
     phase?: string;
@@ -553,6 +779,11 @@ export interface HnmoLinkSummary {
   instanceId: string;
   bridgeBaseUrl: string;
   hasHostToken: boolean;
+  hasPairedDevice?: boolean;
+  pairedDeviceId?: string | null;
+  pairedDeviceName?: string | null;
+  pairedRole?: ControlV2DeviceRole | null;
+  authMode?: 'bearer';
   enabled: boolean;
   lastPolledAt: string | null;
   lastStatus: HnmoControlStatus | null;

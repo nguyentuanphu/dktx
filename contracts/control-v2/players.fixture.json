@@ -1,0 +1,10 @@
+{
+  "apiVersion": "v2",
+  "realms": ["s6", "s9", "arena", "classic"],
+  "players": [
+    { "realm": "s6", "name": "KnightS6", "account": "alice", "map": "Lorencia", "serverId": 0 },
+    { "realm": "s9", "name": "WizardS9", "account": "bob", "map": "Noria", "serverId": 0 },
+    { "realm": "arena", "name": "DuelistAr", "account": "carol", "map": "Arena", "serverId": 0 },
+    { "realm": "classic", "name": "Elf97d", "account": "dave", "map": "Devias", "serverId": 0 }
+  ]
+}

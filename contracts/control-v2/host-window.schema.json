@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2HostWindowResponse",
+  "type": "object",
+  "required": ["apiVersion", "ok"],
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "ok": { "type": "boolean" },
+    "enabled": { "type": "boolean" },
+    "realms": {
+      "type": "array",
+      "items": { "enum": ["s6", "s9", "arena", "classic"] }
+    },
+    "errors": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "minutes": { "enum": [5, 10, 30] },
+    "scheduledRestart": {
+      "type": "object",
+      "required": ["active"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "minutes": { "type": ["integer", "null"] },
+        "targetUtc": { "type": ["string", "null"], "format": "date-time" },
+        "remainingSeconds": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

@@ -394,6 +394,24 @@ export function initSchema(db: DatabaseSync): void {
     db.exec('ALTER TABLE instances ADD COLUMN tailscale_node_id TEXT;');
   }
 
+  const hnmoLinkCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(hnmo_links)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  if (!hnmoLinkCols.has('paired_device_id')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN paired_device_id TEXT;');
+  }
+  if (!hnmoLinkCols.has('paired_device_name')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN paired_device_name TEXT;');
+  }
+  if (!hnmoLinkCols.has('paired_role')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN paired_role TEXT;');
+  }
+  if (!hnmoLinkCols.has('auth_mode')) {
+    db.exec("ALTER TABLE hnmo_links ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'bearer';");
+  }
+
   if ((encCol && encCol.notnull === 1) || !hasExpires) {
     checkpointWalTruncate(db);
   }

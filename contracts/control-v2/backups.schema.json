@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2BackupsResponse",
+  "type": "object",
+  "required": ["apiVersion", "totalBytes", "backups"],
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "totalBytes": { "type": "integer", "minimum": 0 },
+    "backups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["fileName", "sizeBytes", "createdUtc", "hasDatabaseDump", "databases", "realms"],
+        "properties": {
+          "fileName": { "type": "string" },
+          "sizeBytes": { "type": "integer", "minimum": 0 },
+          "createdUtc": { "type": "string", "format": "date-time" },
+          "hasDatabaseDump": { "type": "boolean" },
+          "databases": { "type": "array", "items": { "type": "string" } },
+          "realms": { "type": "array", "items": { "enum": ["s6", "s9", "arena", "classic"] } }
+        }
+      }
+    }
+  }
+}

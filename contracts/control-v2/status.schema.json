@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ControlV2StatusResponse",
+  "type": "object",
+  "required": [
+    "apiVersion",
+    "version",
+    "adminUrl",
+    "healthy",
+    "uptimeSeconds",
+    "disk",
+    "lastBackupUtc",
+    "crashWatch",
+    "updateAvailable",
+    "realms"
+  ],
+  "properties": {
+    "apiVersion": { "const": "v2" },
+    "version": { "type": "string" },
+    "adminUrl": { "type": "string" },
+    "healthy": { "type": "boolean" },
+    "uptimeSeconds": { "type": "integer", "minimum": 0 },
+    "disk": {
+      "type": "object",
+      "required": ["freeBytes", "totalBytes", "saveBytes", "lowDiskWarning"],
+      "properties": {
+        "freeBytes": { "type": "integer", "minimum": 0 },
+        "totalBytes": { "type": "integer", "minimum": 0 },
+        "saveBytes": { "type": "integer", "minimum": 0 },
+        "lowDiskWarning": { "type": "boolean" }
+      }
+    },
+    "lastBackupUtc": { "type": ["string", "null"], "format": "date-time" },
+    "crashWatch": {
+      "type": "object",
+      "required": ["autoRestartOnCrash", "unacknowledgedCount", "totalIncidents"],
+      "properties": {
+        "autoRestartOnCrash": { "type": "boolean" },
+        "unacknowledgedCount": { "type": "integer", "minimum": 0 },
+        "totalIncidents": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "updateAvailable": { "type": "boolean" },
+    "realms": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": [
+          "realm",
+          "displayName",
+          "enabled",
+          "running",
+          "webReady",
+          "desktopReady",
+          "state",
+          "onlineCount",
+          "connectServerPort",
+          "adminPort"
+        ],
+        "properties": {
+          "realm": { "enum": ["s6", "s9", "arena", "classic"] },
+          "displayName": { "type": "string" },
+          "enabled": { "type": "boolean" },
+          "running": { "type": "boolean" },
+          "webReady": { "type": "boolean" },
+          "desktopReady": { "type": "boolean" },
+          "state": { "type": "string" },
+          "onlineCount": { "type": "integer", "minimum": 0 },
+          "connectServerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        }
+      }
+    }
+  }
+}

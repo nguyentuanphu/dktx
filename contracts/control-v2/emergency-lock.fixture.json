@@ -1,0 +1,8 @@
+{
+  "apiVersion": "v2",
+  "locked": true,
+  "databaseKeptUp": true,
+  "maintenanceRealms": ["s6", "s9", "arena", "classic"],
+  "stoppedRealms": ["s6", "s9", "arena", "classic"],
+  "errors": []
+}

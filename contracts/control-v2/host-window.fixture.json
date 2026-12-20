@@ -1,0 +1,7 @@
+{
+  "apiVersion": "v2",
+  "ok": true,
+  "enabled": true,
+  "realms": ["s6", "s9", "arena", "classic"],
+  "errors": []
+}
