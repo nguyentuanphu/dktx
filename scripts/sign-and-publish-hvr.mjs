@@ -140,10 +140,27 @@ export async function resolveOidcToken({
   return value;
 }
 
+export function isRetryableStatus(status) {
+  return status >= 500 || status === 429 || status === 408;
+}
+
+async function parseJsonResponse(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { raw: text.slice(0, 200) };
+  }
+}
+
+function defaultSleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
 async function fetchJsonWithRetry(
   url,
   init,
-  { fetchImpl = fetch, secretsToRedact = [], attempts = 4 } = {},
+  { fetchImpl = fetch, secretsToRedact = [], attempts = 4, sleep = defaultSleep } = {},
 ) {
   let lastErr;
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -153,14 +170,8 @@ async function fetchJsonWithRetry(
         redirect: 'error',
         signal: AbortSignal.timeout(25000),
       });
-      const text = await res.text();
-      let data = {};
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { raw: text.slice(0, 200) };
-      }
-      if (res.status >= 500 || res.status === 429) {
+      const data = await parseJsonResponse(res);
+      if (isRetryableStatus(res.status)) {
         const msg = redactSecrets(data.error || res.statusText, secretsToRedact);
         lastErr = new Error(`HTTP ${res.status}: ${msg}`);
       } else {
@@ -171,19 +182,74 @@ async function fetchJsonWithRetry(
       lastErr = new Error(redactSecrets(rawMsg, secretsToRedact));
     }
     if (attempt < attempts) {
-      await new Promise((r) => setTimeout(r, 1500 * attempt));
+      await sleep(1500 * attempt);
     }
   }
   throw lastErr ?? new Error('Request failed');
 }
 
+/**
+ * Calls a Hub endpoint that authenticates with a single-use GitHub OIDC token (the Hub
+ * enforces a one-time `jti`). A fresh token is requested right before EVERY attempt, so a
+ * retry after a transient failure (5xx, 429, 408, network error) never replays a token the
+ * Hub may already have consumed. Any other status (including every 4xx) is returned to the
+ * caller without retry. Every token is added to `secretsToRedact` (mutated in place).
+ *
+ * An explicit `oidcToken` cannot be refreshed, so it is used for a single attempt only.
+ */
+export async function hubCallWithFreshOidc({
+  url,
+  buildInit,
+  label,
+  oidcToken,
+  hub,
+  env = process.env,
+  fetchImpl = fetch,
+  maskSecret,
+  secretsToRedact,
+  attempts = 4,
+  sleep = defaultSleep,
+}) {
+  const explicit = Boolean((oidcToken ?? '').trim());
+  const maxAttempts = explicit ? 1 : attempts;
+  let lastFailure = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
+    secretsToRedact.push(token);
+    try {
+      const res = await fetchImpl(url, {
+        ...buildInit(token),
+        redirect: 'error',
+        signal: AbortSignal.timeout(25000),
+      });
+      const data = await parseJsonResponse(res);
+      if (!isRetryableStatus(res.status)) {
+        return { status: res.status, ok: res.ok, data, attempts: attempt };
+      }
+      lastFailure = { status: res.status, data };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      lastFailure = { status: 0, data: { error: rawMsg } };
+    }
+    if (attempt < maxAttempts) {
+      await sleep(1500 * attempt);
+    }
+  }
+  const where = lastFailure.status ? `HTTP ${lastFailure.status}` : 'network error';
+  const detail = redactSecrets(hubErrorDetail(lastFailure.data), secretsToRedact).slice(0, 300);
+  throw new Error(`${label} failed after ${maxAttempts} attempt(s) (last ${where}): ${detail}`);
+}
+
+function hubErrorDetail(data) {
+  return typeof data?.error === 'string'
+    ? data.error
+    : typeof data?.message === 'string'
+      ? data.message
+      : JSON.stringify(data ?? {});
+}
+
 function formatSafeHubError(prefix, status, data, secretsToRedact) {
-  const rawDetail =
-    typeof data?.error === 'string'
-      ? data.error
-      : typeof data?.message === 'string'
-        ? data.message
-        : JSON.stringify(data ?? {});
+  const rawDetail = hubErrorDetail(data);
   const safeDetail = redactSecrets(rawDetail, secretsToRedact).slice(0, 300);
   if (status === 401 || status === 403) {
     return `${prefix} rejected by Hub authorization (HTTP ${status}): ${safeDetail}`;
@@ -252,6 +318,7 @@ export async function runSign({
   fetchImpl = fetch,
   log = console.log,
   maskSecret,
+  sleep = defaultSleep,
 } = {}) {
   const resolvedDir = path.resolve(dir || 'dist/release');
   const hub = assertHubUrl(hubUrl ?? env.HUB_URL);
@@ -272,7 +339,7 @@ export async function runSign({
   const keyRes = await fetchJsonWithRetry(
     targetKeyUrl,
     { method: 'GET' },
-    { fetchImpl, secretsToRedact: baseSecrets },
+    { fetchImpl, secretsToRedact: baseSecrets, sleep },
   );
   if (!keyRes.ok || !keyRes.data.keyId || !keyRes.data.publicPem) {
     throw new Error(
@@ -304,26 +371,32 @@ export async function runSign({
   const manifestBytes = Buffer.from(JSON.stringify(manifestDoc, null, 2), 'utf8');
   const signPayload = Buffer.concat([Buffer.from(HVR_SIGN_DOMAIN, 'utf8'), manifestBytes]);
 
-  // Fetch a fresh OIDC token immediately before calling /api/hvr/release-sign (single-use jti).
-  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
-  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
-
-  const signRes = await fetchJsonWithRetry(
-    targetSignUrl,
-    {
+  // A fresh OIDC token is fetched immediately before EVERY /api/hvr/release-sign attempt (single-use jti).
+  const secretsToRedact = [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+  const signBody = JSON.stringify({
+    tag: meta.version,
+    kind: 'hvr-manifest',
+    payload: signPayload.toString('base64'),
+  });
+  const signRes = await hubCallWithFreshOidc({
+    url: targetSignUrl,
+    label: 'HVR manifest sign',
+    buildInit: (token) => ({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({
-        tag: meta.version,
-        kind: 'hvr-manifest',
-        payload: signPayload.toString('base64'),
-      }),
-    },
-    { fetchImpl, secretsToRedact },
-  );
+      body: signBody,
+    }),
+    oidcToken,
+    hub,
+    env,
+    fetchImpl,
+    maskSecret,
+    secretsToRedact,
+    sleep,
+  });
 
   if (!signRes.ok) {
     throw new Error(formatSafeHubError('HVR manifest sign', signRes.status, signRes.data, secretsToRedact));
@@ -366,6 +439,7 @@ export async function runPublish({
   log = console.log,
   warn = console.warn,
   maskSecret,
+  sleep = defaultSleep,
 } = {}) {
   const resolvedDir = path.resolve(dir || 'dist/release');
   const hub = assertHubUrl(hubUrl ?? env.HUB_URL);
@@ -376,24 +450,28 @@ export async function runPublish({
   const meta = JSON.parse(fs.readFileSync(path.join(resolvedDir, 'release-meta.json'), 'utf8'));
   const targetPublishUrl = (publishUrl ?? `${hub}/api/hvr/publish`).trim();
 
-  // Fetch a fresh OIDC token immediately before calling /api/hvr/publish (separate single-use jti).
-  const token = await resolveOidcToken({ oidcToken, hub, env, fetchImpl, maskSecret });
-  const secretsToRedact = [token, env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
-
-  const res = await fetchJsonWithRetry(
-    targetPublishUrl,
-    {
+  // A fresh OIDC token is fetched immediately before EVERY /api/hvr/publish attempt (single-use jti).
+  const secretsToRedact = [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN];
+  const publishBody = JSON.stringify({ tag: meta.version });
+  const res = await hubCallWithFreshOidc({
+    url: targetPublishUrl,
+    label: 'HVR publish',
+    buildInit: (token) => ({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({
-        tag: meta.version,
-      }),
-    },
-    { fetchImpl, secretsToRedact },
-  );
+      body: publishBody,
+    }),
+    oidcToken,
+    hub,
+    env,
+    fetchImpl,
+    maskSecret,
+    secretsToRedact,
+    sleep,
+  });
 
   if (res.status === 409 && (res.data.error === 'held' || res.data.error === 'superseded')) {
     warn(`::warning::Hub did not move to v${meta.version} (${res.data.error}); R2 artifacts are uploaded.`);

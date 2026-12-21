@@ -507,6 +507,290 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
   });
 });
 
+describe('Hub calls use a fresh single-use OIDC token per attempt', () => {
+  const oidcEnv = {
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example.test/token?api-version=2.0',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'actions-req-token-secret',
+  };
+
+  function makeReleaseDir(pinKeyId) {
+    const workDir = fs.mkdtempSync(path.join(tmpdir(), 'dktx-fresh-oidc-'));
+    fs.writeFileSync(
+      path.join(workDir, 'release-meta.json'),
+      JSON.stringify({
+        version: '0.2.77',
+        commit: 'cafebabe',
+        releaseDate: '2026-12-22',
+        lockfileSha256: 'a'.repeat(64),
+        assets: { windowsExe: { file: 'HVR.exe', sha256: 'c'.repeat(64), size: 10 } },
+      }),
+    );
+    const pinPath = path.join(workDir, 'hvr-key-id.txt');
+    if (pinKeyId) fs.writeFileSync(pinPath, `${pinKeyId}\n`, 'utf8');
+    return { workDir, pinPath };
+  }
+
+  // Fake fetch: issues a new OIDC JWT on every token request, and answers Hub calls from a
+  // per-path queue of responses. Records the Authorization header of every Hub call.
+  function makeFakeFetch(hubResponses, extra = {}) {
+    const issued = [];
+    const hubCalls = [];
+    const fetchImpl = async (u, init) => {
+      const url = new URL(String(u));
+      if (url.hostname === 'oidc.example.test') {
+        const jwt = `hdr.pay.single-use-jti-secret-${issued.length + 1}`;
+        issued.push(jwt);
+        return new Response(JSON.stringify({ value: jwt }), { status: 200 });
+      }
+      if (extra[url.pathname]) return extra[url.pathname](init);
+      const auth = new Headers(init?.headers).get('authorization');
+      hubCalls.push({ path: url.pathname, auth });
+      const queue = hubResponses[url.pathname];
+      assert.ok(queue && queue.length > 0, `unexpected Hub call to ${url.pathname}`);
+      const next = queue.shift();
+      if (next instanceof Error) throw next;
+      return typeof next === 'function' ? next(init) : next;
+    };
+    return { fetchImpl, issued, hubCalls };
+  }
+
+  const json = (status, body) => new Response(JSON.stringify(body), { status });
+
+  it('publish: 502 then 200 retries with two DIFFERENT tokens', async () => {
+    const { workDir } = makeReleaseDir();
+    try {
+      const { fetchImpl, issued, hubCalls } = makeFakeFetch({
+        '/api/hvr/publish': [json(502, { error: 'storage' }), json(200, { ok: true })],
+      });
+      const sleeps = [];
+      const logs = [];
+      await runPublish({
+        dir: workDir,
+        hubUrl: 'https://hnmo.au',
+        env: oidcEnv,
+        fetchImpl,
+        maskSecret: () => {},
+        sleep: async (ms) => sleeps.push(ms),
+        log: (m) => logs.push(String(m)),
+      });
+      assert.equal(hubCalls.length, 2);
+      assert.equal(issued.length, 2);
+      assert.notEqual(issued[0], issued[1]);
+      assert.equal(hubCalls[0].auth, `Bearer ${issued[0]}`);
+      assert.equal(hubCalls[1].auth, `Bearer ${issued[1]}`);
+      assert.equal(sleeps.length, 1);
+      assert.ok(logs.some((l) => l.includes('Published HVR v0.2.77')));
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('publish: 403 is not retried and surfaces the Hub error code', async () => {
+    const { workDir } = makeReleaseDir();
+    try {
+      const { fetchImpl, issued, hubCalls } = makeFakeFetch({
+        '/api/hvr/publish': [json(403, { error: 'refused' }), json(200, { ok: true })],
+      });
+      await assert.rejects(
+        () =>
+          runPublish({
+            dir: workDir,
+            hubUrl: 'https://hnmo.au',
+            env: oidcEnv,
+            fetchImpl,
+            maskSecret: () => {},
+            sleep: async () => {},
+          }),
+        (err) => err instanceof Error && err.message.includes('HTTP 403') && err.message.includes('refused'),
+      );
+      assert.equal(hubCalls.length, 1);
+      assert.equal(issued.length, 1);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('publish: retries 429, 408 and network errors, each with a fresh token', async () => {
+    const { workDir } = makeReleaseDir();
+    try {
+      const { fetchImpl, issued, hubCalls } = makeFakeFetch({
+        '/api/hvr/publish': [
+          json(429, { error: 'rate' }),
+          json(408, { error: 'timeout' }),
+          new TypeError('fetch failed'),
+          json(200, { ok: true }),
+        ],
+      });
+      await runPublish({
+        dir: workDir,
+        hubUrl: 'https://hnmo.au',
+        env: oidcEnv,
+        fetchImpl,
+        maskSecret: () => {},
+        sleep: async () => {},
+        log: () => {},
+      });
+      assert.equal(hubCalls.length, 4);
+      assert.equal(new Set(issued).size, 4);
+      assert.deepEqual(
+        hubCalls.map((c) => c.auth),
+        issued.map((t) => `Bearer ${t}`),
+      );
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('publish: exhausted 5xx retries report the Hub error code and redact every token', async () => {
+    const { workDir } = makeReleaseDir();
+    try {
+      const echo = (init) =>
+        json(502, {
+          error: `storage ${new Headers(init?.headers).get('authorization')} actions-req-token-secret`,
+        });
+      const { fetchImpl, issued, hubCalls } = makeFakeFetch({
+        '/api/hvr/publish': [echo, echo, echo, echo],
+      });
+      let caught;
+      try {
+        await runPublish({
+          dir: workDir,
+          hubUrl: 'https://hnmo.au',
+          env: oidcEnv,
+          fetchImpl,
+          maskSecret: () => {},
+          sleep: async () => {},
+        });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof Error);
+      assert.equal(hubCalls.length, 4);
+      assert.equal(new Set(issued).size, 4);
+      assert.match(caught.message, /HVR publish failed after 4 attempt\(s\) \(last HTTP 502\): storage/);
+      for (const secret of [...issued, oidcEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN]) {
+        assert.ok(!caught.message.includes(secret), 'error message leaked a secret');
+      }
+      assert.ok(caught.message.includes('[REDACTED]'));
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('publish: tokens echoed in a 403 body are redacted', async () => {
+    const { workDir } = makeReleaseDir();
+    try {
+      const { fetchImpl, issued } = makeFakeFetch({
+        '/api/hvr/publish': [
+          (init) => json(403, { error: `refused ${new Headers(init?.headers).get('authorization')}` }),
+        ],
+      });
+      let caught;
+      try {
+        await runPublish({
+          dir: workDir,
+          hubUrl: 'https://hnmo.au',
+          env: oidcEnv,
+          fetchImpl,
+          maskSecret: () => {},
+          sleep: async () => {},
+        });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof Error);
+      assert.equal(issued.length, 1);
+      assert.ok(!caught.message.includes(issued[0]));
+      assert.ok(caught.message.includes('refused'));
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sign: 502 then 200 retries with two DIFFERENT tokens; 403 is not retried', async () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const keyId = computeKeyId(pubPem);
+    const { workDir, pinPath } = makeReleaseDir(keyId);
+    const keyEndpoint = { '/api/hvr/release-key': () => json(200, { keyId, publicPem: pubPem }) };
+    const signOk = (init) => {
+      const body = JSON.parse(init.body);
+      const sig = edSign(null, Buffer.from(body.payload, 'base64'), privateKey).toString('base64');
+      return json(200, { keyId, signature: sig });
+    };
+    try {
+      const ok = makeFakeFetch({ '/api/hvr/release-sign': [json(502, { error: 'storage' }), signOk] }, keyEndpoint);
+      await runSign({
+        dir: workDir,
+        hubUrl: 'https://hnmo.au',
+        keyIdPath: pinPath,
+        env: oidcEnv,
+        fetchImpl: ok.fetchImpl,
+        maskSecret: () => {},
+        sleep: async () => {},
+        log: () => {},
+      });
+      assert.equal(ok.hubCalls.length, 2);
+      assert.equal(ok.issued.length, 2);
+      assert.notEqual(ok.issued[0], ok.issued[1]);
+      assert.equal(ok.hubCalls[0].auth, `Bearer ${ok.issued[0]}`);
+      assert.equal(ok.hubCalls[1].auth, `Bearer ${ok.issued[1]}`);
+      assert.ok(fs.existsSync(path.join(workDir, 'hvr-manifest.json.sig')));
+
+      const denied = makeFakeFetch(
+        { '/api/hvr/release-sign': [json(403, { error: 'refused' }), signOk] },
+        keyEndpoint,
+      );
+      await assert.rejects(
+        () =>
+          runSign({
+            dir: workDir,
+            hubUrl: 'https://hnmo.au',
+            keyIdPath: pinPath,
+            env: oidcEnv,
+            fetchImpl: denied.fetchImpl,
+            maskSecret: () => {},
+            sleep: async () => {},
+          }),
+        (err) => err instanceof Error && err.message.includes('HTTP 403') && err.message.includes('refused'),
+      );
+      assert.equal(denied.hubCalls.length, 1);
+      assert.equal(denied.issued.length, 1);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('an explicit (non-refreshable) token is used for one attempt only, never replayed', async () => {
+    const { workDir } = makeReleaseDir();
+    try {
+      const { fetchImpl, hubCalls } = makeFakeFetch({
+        '/api/hvr/publish': [json(502, { error: 'storage' }), json(200, { ok: true })],
+      });
+      await assert.rejects(
+        () =>
+          runPublish({
+            dir: workDir,
+            hubUrl: 'https://hnmo.au',
+            oidcToken: 'hdr.pay.explicit-secret',
+            env: {},
+            fetchImpl,
+            maskSecret: () => {},
+            sleep: async () => {},
+          }),
+        (err) =>
+          err instanceof Error &&
+          err.message.includes('HTTP 502') &&
+          err.message.includes('storage') &&
+          !err.message.includes('hdr.pay.explicit-secret'),
+      );
+      assert.equal(hubCalls.length, 1);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});
+
 function readZipEntries(zipPath) {
   const buf = fs.readFileSync(zipPath);
   let eocdOffset = -1;
