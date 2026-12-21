@@ -179,7 +179,7 @@ export function AuditSecurityPage({
   const [editingGoogleUserId, setEditingGoogleUserId] = useState<string | null>(null);
   const [editingGoogleEmail, setEditingGoogleEmail] = useState('');
   const [googleConfig, setGoogleConfig] = useState<GoogleAuthConfigSummary | null>(null);
-  const [googleEnabled, setGoogleEnabled] = useState(true);
+  const [googleEnabled, setGoogleEnabled] = useState(false);
 
   // Admin: Audit log & hash chain
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);

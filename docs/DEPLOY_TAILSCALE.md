@@ -268,7 +268,7 @@ https://<dktx-host>.<your-tailnet>.ts.net {
 `dktx` uses the **unified `hnmo.au` Hub OAuth relay** — you do **not** need a Google Cloud Console project or per-host OAuth Client ID/Secret:
 
 1. Ensure `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net` is set in `/etc/dktx/dktx.env` so `dktx` constructs the exact callback URL (`https://<dktx-host>.<your-tailnet>.ts.net/api/auth/google/callback`) for Google Sign-In, Passkeys, and Web Push (or `http://localhost:3410` for local PC Mode L testing).
-2. In `dktx` (`Audit & Security -> Unified Google Sign-In (hnmo.au Hub)`), confirm the Hub relay toggle is enabled and the pinned `'hvr-auth'` Ed25519 key status is active (`config/hvr-auth-key-id.txt`).
+2. In `dktx` (`Audit & Security -> Unified Google Sign-In (hnmo.au Hub)`), enable the Hub relay toggle (off by default on fresh installs and upgrades) and confirm the pinned `'hvr-auth'` Ed25519 key status is active (`config/hvr-auth-key-id.txt`).
 3. Pre-bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login). Note: the single-use `hvr-auth` assertion `jti` replay cache is held in process memory and resets on server restart (protected additionally by PKCE, per-session OAuth `nonce`, strict `iat`/`nbf`/`exp` bounds, and mandatory second-factor TOTP/Passkey MFA while keeping Local Break-Glass Admin Login active).
 
 ---

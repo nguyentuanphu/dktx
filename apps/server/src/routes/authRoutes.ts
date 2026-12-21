@@ -1953,7 +1953,7 @@ export function createAuthRouter(
       }
 
       if (tx.status === 'pending' || tx.status === 'awaiting_approval') {
-        res.json({ status: tx.status === 'awaiting_approval' ? 'pending' : 'pending' });
+        res.json({ status: 'pending' });
         return;
       }
 
