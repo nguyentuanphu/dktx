@@ -912,7 +912,7 @@ export function AuditSecurityPage({
             <div>
               <h2 className="dktx-card-title">Unified Google Sign-In via hnmo.au</h2>
               <div className="dktx-hint">
-                Uses one Hub Google host account across hnmo.au, HNMO Admin Panel, and HVR — zero per-host Google OAuth Client ID/Secret required. Strict user allowlist + 2FA/Passkey remain enforced.
+                Off by default on fresh installs and upgrades until enabled below by an Administrator. Uses one Hub Google host account across hnmo.au, HNMO Admin Panel, and HVR with zero per-host Google OAuth Client ID/Secret required; only users with an admin-bound <code>Google Email</code> (+ 2FA/Passkey) can sign in.
               </div>
             </div>
             <span

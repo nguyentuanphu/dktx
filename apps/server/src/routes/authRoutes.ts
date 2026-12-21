@@ -68,34 +68,62 @@ const LOGIN_NAME_RE = /^[a-zA-Z0-9._-]{3,64}$/;
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,63}$/;
 const VALID_ROLES = new Set<Role>(['Viewer', 'Operator', 'Administrator']);
 const GOOGLE_STATE_COOKIE = 'dktx_gstate';
+const GOOGLE_DESKTOP_APPROVE_COOKIE = 'dktx_gdesk_approve';
 const GOOGLE_MFA_COOKIE = 'dktx_google_mfa';
-const DESKTOP_GOOGLE_TX_TTL_MS = 5 * 60_000;
+const DEFAULT_DESKTOP_GOOGLE_TX_TTL_MS = 5 * 60_000;
 const MAX_DESKTOP_GOOGLE_TX = 64;
+const MAX_DESKTOP_GOOGLE_TX_PER_IP = 4;
+const USER_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 interface DesktopGoogleAuthTx {
+  sourceIp: string;
+  deviceLabel: string;
+  userCodeHash: string;
   pollHash: string;
   codeVerifier: string;
   nonce: string;
   callbackUri: string;
   launched: boolean;
-  status: 'pending' | 'ready' | 'error';
+  status: 'pending' | 'awaiting_approval' | 'ready' | 'error';
   userId?: string;
+  verifiedEmail?: string;
+  userLoginName?: string;
+  userRole?: Role;
   newlyPinned?: boolean;
+  approveCookieHash?: string;
+  approveCsrfHash?: string;
+  approvalAttempts: number;
   errorCode?: string;
   expiresAtMs: number;
 }
 
-const desktopGoogleTxMap = new Map<string, DesktopGoogleAuthTx>();
-
-function pruneDesktopGoogleTx(nowMs: number = Date.now()): void {
-  for (const [k, tx] of desktopGoogleTxMap.entries()) {
-    if (nowMs > tx.expiresAtMs) {
-      desktopGoogleTxMap.delete(k);
-    }
-  }
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-function sendDesktopGoogleResultHtml(res: Response, ok: boolean, detail: string): void {
+function generateDesktopUserCode(): { formatted: string; normalized: string } {
+  const bytes = randomBytes(6);
+  let chars = '';
+  for (let i = 0; i < 6; i++) {
+    chars += USER_CODE_ALPHABET[bytes[i]! % USER_CODE_ALPHABET.length]!;
+  }
+  return {
+    normalized: chars,
+    formatted: `${chars.slice(0, 3)}-${chars.slice(3, 6)}`,
+  };
+}
+
+function normalizeUserCodeInput(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\s-]+/g, '').trim().toUpperCase();
+}
+
+function sendDesktopGoogleResultHtml(res: Response, ok: boolean, detail: string, statusOverride?: number): void {
   res.setHeader(
     'Content-Security-Policy',
     "default-src 'none'; style-src 'unsafe-inline'",
@@ -105,17 +133,80 @@ function sendDesktopGoogleResultHtml(res: Response, ok: boolean, detail: string)
   const title = ok
     ? 'Google Sign-In Verified — Return to HNMO VPS Remote (HVR)'
     : 'Google Sign-In Did Not Complete';
-  const safeDetail = detail
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-  res.status(ok ? 200 : 400).type('html').send(
+  const safeDetail = escapeHtml(detail);
+  res.status(statusOverride ?? (ok ? 200 : 400)).type('html').send(
     `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>` +
       `<style>body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
-      `.card{max-width:440px;background:#1e293b;border:1px solid ${ok ? '#22c55e' : '#f87171'};border-radius:14px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.35)}` +
+      `.card{max-width:460px;background:#1e293b;border:1px solid ${ok ? '#22c55e' : '#f87171'};border-radius:14px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.35)}` +
       `h1{margin:0 0 10px;font-size:18px;color:#fff}p{margin:0;font-size:14px;line-height:1.5;color:#cbd5e1}</style></head>` +
       `<body><div class="card"><h1>${title}</h1><p>${safeDetail}</p></div></body></html>`,
   );
+}
+
+function sendDesktopGoogleApprovalHtml(
+  res: Response,
+  opts: {
+    statusCode?: number;
+    state: string;
+    csrfToken: string;
+    deviceLabel: string;
+    verifiedEmail: string;
+    userLoginName: string;
+    userRole: string;
+    errorMessage?: string;
+  },
+): void {
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+  );
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const safeDevice = escapeHtml(opts.deviceLabel);
+  const safeEmail = escapeHtml(opts.verifiedEmail);
+  const safeLogin = escapeHtml(opts.userLoginName);
+  const safeRole = escapeHtml(opts.userRole);
+  const safeState = escapeHtml(opts.state);
+  const safeCsrf = escapeHtml(opts.csrfToken);
+  const errHtml = opts.errorMessage
+    ? `<div class="err">${escapeHtml(opts.errorMessage)}</div>`
+    : '';
+  res
+    .status(opts.statusCode ?? 200)
+    .type('html')
+    .send(
+      `<!doctype html><html><head><meta charset="utf-8"><title>Confirm Desktop HVR Sign-In</title>` +
+        `<style>body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
+        `.card{max-width:480px;width:100%;background:#1e293b;border:1px solid #38bdf8;border-radius:14px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.35)}` +
+        `h1{margin:0 0 10px;font-size:18px;color:#fff}p{margin:0 0 12px;font-size:14px;line-height:1.5;color:#cbd5e1}` +
+        `.meta{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;margin-bottom:14px;font-size:13px}` +
+        `.meta div{margin:4px 0}strong{color:#f8fafc}` +
+        `.warn{background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.45);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12.5px;color:#fde68a}` +
+        `.err{background:rgba(239,68,68,.16);border:1px solid rgba(239,68,68,.5);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px;color:#fecaca}` +
+        `label{display:block;font-size:13px;font-weight:600;margin-bottom:6px;color:#f1f5f9}` +
+        `input[type=text]{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:16px;letter-spacing:2px;text-transform:uppercase;font-family:ui-monospace,Consolas,monospace;margin-bottom:14px}` +
+        `.actions{display:flex;gap:10px;flex-wrap:wrap}` +
+        `button{border:0;border-radius:8px;padding:10px 14px;font-size:14px;font-weight:600;cursor:pointer}` +
+        `.approve{background:#0284c7;color:#fff;flex:1}.deny{background:#334155;color:#e2e8f0}</style></head>` +
+        `<body><div class="card">` +
+        `<h1>Confirm Desktop HVR Sign-In</h1>` +
+        `<div class="meta">` +
+        `<div><strong>Google account:</strong> ${safeEmail}</div>` +
+        `<div><strong>Control Plane user:</strong> ${safeLogin} (${safeRole})</div>` +
+        `<div><strong>Requesting device:</strong> ${safeDevice}</div>` +
+        `</div>` +
+        `<div class="warn">Only approve if YOU started sign-in on this HVR desktop device. Never approve a link sent to you from another computer or person.</div>` +
+        errHtml +
+        `<form method="POST" action="/api/auth/google/desktop-approve">` +
+        `<input type="hidden" name="state" value="${safeState}"/>` +
+        `<input type="hidden" name="csrfToken" value="${safeCsrf}"/>` +
+        `<label for="userCode">Enter the 6-character code shown inside HVR on "${safeDevice}"</label>` +
+        `<input id="userCode" name="userCode" type="text" maxlength="16" autocomplete="off" placeholder="XXX-XXX" required/>` +
+        `<div class="actions">` +
+        `<button class="approve" type="submit" name="decision" value="approve">Approve Sign-In for ${safeDevice}</button>` +
+        `<button class="deny" type="submit" name="decision" value="deny" formnovalidate>Deny &amp; Cancel</button>` +
+        `</div></form></div></body></html>`,
+    );
 }
 
 function parseOptionalEmail(
@@ -232,11 +323,31 @@ function createIssuedSession(
   setSessionCookie(req, res, services.config, rawToken);
 }
 
+export interface CreateAuthRouterOptions {
+  desktopGoogleTxTtlMs?: number;
+}
+
 /**
  * Authentication, TOTP 2FA, WebAuthn Passkey, and Session management routes mounted at `/api/auth`.
  */
-export function createAuthRouter(services: AppServices): Router {
+export function createAuthRouter(
+  services: AppServices,
+  options: CreateAuthRouterOptions = {},
+): Router {
   const router = Router();
+  const desktopTxTtlMs =
+    typeof options.desktopGoogleTxTtlMs === 'number' && options.desktopGoogleTxTtlMs > 0
+      ? options.desktopGoogleTxTtlMs
+      : DEFAULT_DESKTOP_GOOGLE_TX_TTL_MS;
+  const desktopGoogleTxMap = new Map<string, DesktopGoogleAuthTx>();
+
+  const pruneDesktopGoogleTx = (nowMs: number = Date.now()): void => {
+    for (const [k, tx] of desktopGoogleTxMap.entries()) {
+      if (nowMs > tx.expiresAtMs) {
+        desktopGoogleTxMap.delete(k);
+      }
+    }
+  };
 
   router.get(
     '/me',
@@ -1225,28 +1336,52 @@ export function createAuthRouter(services: AppServices): Router {
       }
 
       pruneDesktopGoogleTx();
+      let perIpCount = 0;
+      for (const existingTx of desktopGoogleTxMap.values()) {
+        if (existingTx.sourceIp === sourceIp) {
+          perIpCount++;
+        }
+      }
+      if (perIpCount >= MAX_DESKTOP_GOOGLE_TX_PER_IP) {
+        res.status(429).json({
+          error: 'Too many pending desktop sign-in requests from this IP. Wait or finish existing sign-ins.',
+        });
+        return;
+      }
       if (desktopGoogleTxMap.size >= MAX_DESKTOP_GOOGLE_TX) {
         res.status(429).json({ error: 'Too many pending desktop sign-in requests.' });
         return;
       }
+
+      const body = (req.body ?? {}) as { deviceLabel?: unknown };
+      const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+      const deviceLabel = sanitizeDeviceLabel(body.deviceLabel, ua);
+      const userCode = generateDesktopUserCode();
+      const userCodeHash = createHash('sha256').update(userCode.normalized).digest('hex');
 
       const bundle = createPkceStateBundle();
       const pollToken = randomBytes(32).toString('base64url');
       const pollHash = createHash('sha256').update(pollToken).digest('hex');
 
       desktopGoogleTxMap.set(bundle.state, {
+        sourceIp,
+        deviceLabel,
+        userCodeHash,
         pollHash,
         codeVerifier: bundle.codeVerifier,
         nonce: bundle.nonce,
         callbackUri: runtime.redirectUri,
         launched: false,
         status: 'pending',
-        expiresAtMs: Date.now() + DESKTOP_GOOGLE_TX_TTL_MS,
+        approvalAttempts: 0,
+        expiresAtMs: Date.now() + desktopTxTtlMs,
       });
 
       res.json({
         state: bundle.state,
         pollToken,
+        userCode: userCode.formatted,
+        deviceLabel,
         launchUrl: `${callbackOrigin}/api/auth/google/desktop-launch?state=${encodeURIComponent(bundle.state)}`,
       });
     }),
@@ -1528,7 +1663,8 @@ export function createAuthRouter(services: AppServices): Router {
 
       if (desktopMode) {
         const tx = desktopGoogleTxMap.get(state);
-        if (!tx || Date.now() > tx.expiresAtMs) {
+        if (!tx || Date.now() > tx.expiresAtMs || tx.status !== 'pending') {
+          if (tx && Date.now() > tx.expiresAtMs) desktopGoogleTxMap.delete(state);
           sendDesktopGoogleResultHtml(
             res,
             false,
@@ -1536,14 +1672,36 @@ export function createAuthRouter(services: AppServices): Router {
           );
           return;
         }
-        tx.status = 'ready';
+        const approveCookieSecret = randomBytes(24).toString('base64url');
+        const approveCsrfToken = randomBytes(24).toString('base64url');
+        tx.status = 'awaiting_approval';
         tx.userId = user.id;
+        tx.verifiedEmail = claims.email;
+        tx.userLoginName = user.loginName;
+        tx.userRole = user.role;
         tx.newlyPinned = lookup.newlyPinned;
-        sendDesktopGoogleResultHtml(
+        tx.approveCookieHash = createHash('sha256').update(approveCookieSecret).digest('hex');
+        tx.approveCsrfHash = createHash('sha256').update(approveCsrfToken).digest('hex');
+        tx.approvalAttempts = 0;
+
+        setTransientCookie(
+          req,
           res,
-          true,
-          'Google identity verified cleanly via hnmo.au. You can close this browser tab and return to HNMO VPS Remote (HVR).',
+          services.config,
+          GOOGLE_DESKTOP_APPROVE_COOKIE,
+          approveCookieSecret,
+          300,
+          '/api/auth/google',
         );
+
+        sendDesktopGoogleApprovalHtml(res, {
+          state,
+          csrfToken: approveCsrfToken,
+          deviceLabel: tx.deviceLabel,
+          verifiedEmail: claims.email,
+          userLoginName: user.loginName,
+          userRole: user.role,
+        });
         return;
       }
 
@@ -1605,6 +1763,161 @@ export function createAuthRouter(services: AppServices): Router {
   );
 
   router.post(
+    '/google/desktop-approve',
+    asyncRoute((req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const ipLimit = services.loginLimiter.check(`gdesk:approve:${sourceIp}`, 30, 60_000);
+      if (!ipLimit.allowed) {
+        sendDesktopGoogleResultHtml(
+          res,
+          false,
+          'Too many desktop sign-in confirmation attempts. Please wait and retry inside HVR.',
+          429,
+        );
+        return;
+      }
+
+      pruneDesktopGoogleTx();
+      const body = (req.body ?? {}) as {
+        state?: unknown;
+        csrfToken?: unknown;
+        userCode?: unknown;
+        decision?: unknown;
+      };
+      const state = typeof body.state === 'string' ? body.state.trim() : '';
+      const csrfToken = typeof body.csrfToken === 'string' ? body.csrfToken.trim() : '';
+      const decision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : 'approve';
+      const cookieSecret = readRequestCookie(req.headers.cookie, GOOGLE_DESKTOP_APPROVE_COOKIE) ?? '';
+
+      const tx = state ? desktopGoogleTxMap.get(state) : undefined;
+      if (!tx || Date.now() > tx.expiresAtMs || tx.status !== 'awaiting_approval') {
+        if (state && (!tx || Date.now() > tx.expiresAtMs)) {
+          desktopGoogleTxMap.delete(state);
+        }
+        clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+        sendDesktopGoogleResultHtml(
+          res,
+          false,
+          'Desktop Google sign-in confirmation expired or is no longer active. Return to HVR and retry.',
+          400,
+        );
+        return;
+      }
+
+      const providedCookieHash = cookieSecret
+        ? createHash('sha256').update(cookieSecret).digest('hex')
+        : '';
+      const providedCsrfHash = csrfToken
+        ? createHash('sha256').update(csrfToken).digest('hex')
+        : '';
+      if (
+        !tx.approveCookieHash ||
+        !tx.approveCsrfHash ||
+        !providedCookieHash ||
+        !providedCsrfHash ||
+        !constantTimeStringEquals(providedCookieHash, tx.approveCookieHash) ||
+        !constantTimeStringEquals(providedCsrfHash, tx.approveCsrfHash)
+      ) {
+        sendDesktopGoogleResultHtml(
+          res,
+          false,
+          'Desktop confirmation must be completed in the same browser session that finished Google Sign-In.',
+          403,
+        );
+        return;
+      }
+
+      if (decision === 'deny') {
+        tx.status = 'error';
+        tx.errorCode = 'oauth_denied';
+        clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+        services.repos.audit.log({
+          actorUserId: tx.userId ?? null,
+          actorLoginName: tx.userLoginName ?? tx.verifiedEmail ?? 'google-hub',
+          actorRole: tx.userRole ?? 'Unknown',
+          sourceIp,
+          operation: 'auth.login.google_desktop_deny',
+          targetType: 'user',
+          targetId: tx.userId ?? state,
+          outcome: 'denied',
+          details: { deviceLabel: tx.deviceLabel },
+        });
+        sendDesktopGoogleResultHtml(
+          res,
+          false,
+          `Desktop sign-in denied and cancelled for "${tx.deviceLabel}". You can close this tab.`,
+          200,
+        );
+        return;
+      }
+
+      const normalizedCode = normalizeUserCodeInput(body.userCode);
+      const providedCodeHash = normalizedCode
+        ? createHash('sha256').update(normalizedCode).digest('hex')
+        : '';
+      if (!providedCodeHash || !constantTimeStringEquals(providedCodeHash, tx.userCodeHash)) {
+        tx.approvalAttempts += 1;
+        if (tx.approvalAttempts >= 5) {
+          tx.status = 'error';
+          tx.errorCode = 'approval_failed';
+          clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+          services.repos.audit.log({
+            actorUserId: tx.userId ?? null,
+            actorLoginName: tx.userLoginName ?? tx.verifiedEmail ?? 'google-hub',
+            actorRole: tx.userRole ?? 'Unknown',
+            sourceIp,
+            operation: 'auth.login.google_desktop_approve',
+            targetType: 'user',
+            targetId: tx.userId ?? state,
+            outcome: 'denied',
+            details: { deviceLabel: tx.deviceLabel, reason: 'invalid_user_code_limit' },
+          });
+          sendDesktopGoogleResultHtml(
+            res,
+            false,
+            `Too many incorrect confirmation codes for "${tx.deviceLabel}". Sign-in cancelled — start again inside HVR.`,
+            400,
+          );
+          return;
+        }
+
+        const nextCsrfToken = randomBytes(24).toString('base64url');
+        tx.approveCsrfHash = createHash('sha256').update(nextCsrfToken).digest('hex');
+        sendDesktopGoogleApprovalHtml(res, {
+          statusCode: 400,
+          state,
+          csrfToken: nextCsrfToken,
+          deviceLabel: tx.deviceLabel,
+          verifiedEmail: tx.verifiedEmail ?? '',
+          userLoginName: tx.userLoginName ?? '',
+          userRole: tx.userRole ?? 'Unknown',
+          errorMessage: `Confirmation code did not match the code shown in HVR (attempt ${tx.approvalAttempts} of 5).`,
+        });
+        return;
+      }
+
+      tx.status = 'ready';
+      clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+      services.repos.audit.log({
+        actorUserId: tx.userId ?? null,
+        actorLoginName: tx.userLoginName ?? tx.verifiedEmail ?? 'google-hub',
+        actorRole: tx.userRole ?? 'Unknown',
+        sourceIp,
+        operation: 'auth.login.google_desktop_approve',
+        targetType: 'user',
+        targetId: tx.userId ?? state,
+        outcome: 'success',
+        details: { deviceLabel: tx.deviceLabel },
+      });
+      sendDesktopGoogleResultHtml(
+        res,
+        true,
+        `Google sign-in approved for "${tx.deviceLabel}". You can close this browser tab and return to HNMO VPS Remote (HVR).`,
+      );
+    }),
+  );
+
+  router.post(
     '/google/desktop-complete',
     asyncRoute((req, res) => {
       const sourceIp = extractSourceIp(req);
@@ -1639,8 +1952,8 @@ export function createAuthRouter(services: AppServices): Router {
         return;
       }
 
-      if (tx.status === 'pending') {
-        res.json({ status: 'pending' });
+      if (tx.status === 'pending' || tx.status === 'awaiting_approval') {
+        res.json({ status: tx.status === 'awaiting_approval' ? 'pending' : 'pending' });
         return;
       }
 

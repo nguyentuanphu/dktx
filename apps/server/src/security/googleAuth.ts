@@ -186,8 +186,9 @@ function normalizeHubBaseOrigin(rawOrigin: string): string {
 
 /**
  * Resolves effective Hub-relayed Google Sign-In settings.
- * Hub Sign-In is enabled by default without requiring any host Google OAuth Client ID/Secret,
- * while failing closed on actual auth calls until a valid non-placeholder Hub Ed25519 key is pinned.
+ * Disabled by default on fresh installs and upgrades until an Administrator explicitly enables it
+ * via Audit & Security (zero host Google OAuth Client ID/Secret required; still fails closed unless
+ * a valid non-placeholder Hub Ed25519 key is pinned).
  */
 export function resolveGoogleRuntimeConfig(
   config: ServerConfig,
@@ -195,7 +196,7 @@ export function resolveGoogleRuntimeConfig(
   callbackOriginOverride?: string,
 ): GoogleHubRuntimeConfig {
   const kvEnabled = kvConfig.get(KV_GOOGLE_ENABLED);
-  const enabled = kvEnabled !== null ? kvEnabled === 'true' : true;
+  const enabled = kvEnabled === 'true';
 
   const hubOrigin = normalizeHubBaseOrigin(config.hubOrigin || DEFAULT_HVR_HUB_ORIGIN);
   const hubIssuer = (config.hubIssuer ?? hubOrigin).trim().replace(/\/+$/, '') || hubOrigin;
@@ -726,7 +727,7 @@ export function verifyHubIdentityAssertion(
 
 /**
  * Matches verified Google claims against explicitly allowlisted `dktx` users only.
- * Links by pinned `google_sub`, pre-bound `google_email`, or unbound email `loginName`.
+ * Links strictly by pinned `google_sub` or admin-set `google_email` (never by local `loginName`).
  * Never auto-provisions arbitrary unknown Google accounts.
  */
 export function matchAndPinAllowlistedGoogleUser(
@@ -748,18 +749,6 @@ export function matchAndPinAllowlistedGoogleUser(
       return { status: 'sub_mismatch', user: byEmail };
     }
     return { status: 'matched', user: pinned, newlyPinned: true };
-  }
-
-  // Fallback for local users created with an email loginName before googleEmail was set.
-  if (claims.email.includes('@')) {
-    const byLogin = usersRepo.findByLoginName(claims.email);
-    if (byLogin && !byLogin.googleSub && !byLogin.googleEmail) {
-      const pinned = usersRepo.pinGoogleSub(byLogin.id, claims.sub, claims.email);
-      if (pinned) {
-        return { status: 'matched', user: pinned, newlyPinned: true };
-      }
-      return { status: 'sub_mismatch', user: byLogin };
-    }
   }
 
   return { status: 'not_allowlisted' };

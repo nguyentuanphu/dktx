@@ -510,16 +510,25 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return isUserProfileLike(rec?.user) ? rec.user : (data as UserProfile);
     },
 
-    async startDesktopGoogleSignIn(): Promise<{
+    async startDesktopGoogleSignIn(input?: {
+      deviceLabel?: string;
+    }): Promise<{
       state: string;
       pollToken: string;
+      userCode: string;
+      deviceLabel: string;
       launchUrl: string;
     }> {
       const { data } = await request<{
         state: string;
         pollToken: string;
+        userCode: string;
+        deviceLabel: string;
         launchUrl: string;
-      }>('/api/auth/google/desktop-start', { method: 'POST', body: {} });
+      }>('/api/auth/google/desktop-start', {
+        method: 'POST',
+        body: input?.deviceLabel ? { deviceLabel: input.deviceLabel } : {},
+      });
       return data;
     },
 

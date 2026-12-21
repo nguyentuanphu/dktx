@@ -266,6 +266,8 @@ internal sealed class HvrMainWindow : Form
     internal IReadOnlyList<Button> ToolbarButtons =>
         [_backButton, _reloadButton, _keysButton, _settingsButton, _browserButton, _languageButton];
 
+    internal Uri? ConfiguredDashboardUri => _configuredDashboardUri;
+
     internal Panel OverlayPanel => _overlayPanel;
 
     internal FlowLayoutPanel OverlayStack => _overlayStack;
@@ -406,12 +408,12 @@ internal sealed class HvrMainWindow : Form
     }
 
     /// <summary>
-    /// Exposes real connected status formatting for tests and UI verification.
+    /// Exposes real connected status formatting for tests and UI verification
+    /// without altering the in-app navigation origin allowlist.
     /// </summary>
     internal void SetConnectedStatus(string authority)
     {
         if (IsDisposed) return;
-        _configuredDashboardUri = Uri.TryCreate($"http://{authority}", UriKind.Absolute, out var u) ? u : _configuredDashboardUri;
         _statusKind = StatusDisplayKind.Connected;
         ApplyStatusText(authority);
     }

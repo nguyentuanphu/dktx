@@ -10,6 +10,8 @@ const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
   auth_failed:
     'Sign-in with hnmo.au could not be completed. Confirm this HVR callback origin on hnmo.au or use Local Break-Glass Admin Login below.',
   not_configured: 'Google Sign-In is disabled on this Control Plane.',
+  approval_failed:
+    'Desktop confirmation code failed or expired. Restart Google Sign-In inside HVR or use Local Break-Glass Login.',
   hub_key_not_pinned:
     'Google Sign-In via hnmo.au is waiting for the live Hub public key pin. Use Local Break-Glass Admin Login below.',
   hub_unreachable:
@@ -69,6 +71,10 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
   const [googleMfaPending, setGoogleMfaPending] = useState(false);
   const [googleMfaTotp, setGoogleMfaTotp] = useState('');
   const [desktopGoogleWaiting, setDesktopGoogleWaiting] = useState(false);
+  const [desktopGoogleConfirm, setDesktopGoogleConfirm] = useState<{
+    userCode: string;
+    deviceLabel: string;
+  } | null>(null);
   const desktopPollTimerRef = useRef<number | null>(null);
   const desktopPollRunRef = useRef(0);
   const mountedRef = useRef(true);
@@ -83,6 +89,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     }
     if (mountedRef.current) {
       setDesktopGoogleWaiting(false);
+      setDesktopGoogleConfirm(null);
     }
   };
 
@@ -558,11 +565,15 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                         window.clearTimeout(desktopPollTimerRef.current);
                         desktopPollTimerRef.current = null;
                       }
-                      const handoff = await api.startDesktopGoogleSignIn();
+                      const label = deviceLabel.trim() || defaultDeviceLabel();
+                      const handoff = await api.startDesktopGoogleSignIn({ deviceLabel: label });
                       if (!mountedRef.current || desktopPollRunRef.current !== runId) return;
+                      setDesktopGoogleConfirm({
+                        userCode: handoff.userCode,
+                        deviceLabel: handoff.deviceLabel || label,
+                      });
                       window.open(handoff.launchUrl, '_blank', 'noopener,noreferrer');
                       const startedAt = Date.now();
-                      const label = deviceLabel.trim() || defaultDeviceLabel();
                       let consecutiveTransientErrors = 0;
 
                       const scheduleNextPoll = (delayMs: number) => {
@@ -657,6 +668,39 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                       : 'Continue with Google (hnmo.au)'}
                   </span>
                 </button>
+
+                {desktopGoogleWaiting && desktopGoogleConfirm && (
+                  <div
+                    className="dktx-alert-banner dktx-alert-info"
+                    style={{
+                      flexDirection: 'column',
+                      alignItems: 'flex-start',
+                      gap: 6,
+                      fontSize: 13,
+                    }}
+                  >
+                    <div>
+                      <strong>Confirm in your browser / Xác nhận trên trình duyệt:</strong>
+                    </div>
+                    <div>
+                      Device / Thiết bị:{' '}
+                      <code className="dktx-code">{desktopGoogleConfirm.deviceLabel}</code>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span>Code / Mã xác nhận:</span>
+                      <code
+                        className="dktx-code"
+                        style={{ fontSize: 16, fontWeight: 700, letterSpacing: '0.1em' }}
+                      >
+                        {desktopGoogleConfirm.userCode}
+                      </code>
+                    </div>
+                    <div className="dktx-hint" style={{ fontSize: 12 }}>
+                      Enter this exact code in your browser after signing in via{' '}
+                      {googleConfig.hubOrigin} to prove only this HVR window requested access.
+                    </div>
+                  </div>
+                )}
 
                 {desktopGoogleWaiting && (
                   <button

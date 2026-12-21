@@ -206,6 +206,12 @@ public sealed class HvrMainWindowLayoutTests : IDisposable
                 Assert.Contains("Đã kết nối", win.StatusLabel.Text, StringComparison.Ordinal);
                 Assert.Contains(win.ToolbarButtons, b => b.Text == "Khóa SSH");
                 Assert.Contains(win.ToolbarButtons, b => b.Text == "Cài đặt");
+
+                // Nit: SetConnectedStatus must only update status text, never widen navigation allowlist
+                var beforeUri = win.ConfiguredDashboardUri;
+                win.SetConnectedStatus("evil.example:9443");
+                Assert.Equal(beforeUri, win.ConfiguredDashboardUri);
+                Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("http://evil.example:9443/"), win.ConfiguredDashboardUri));
                 win.ForceCloseForExit();
             }
             catch (Exception ex)
