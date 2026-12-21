@@ -608,6 +608,7 @@ public sealed class HvrUpdaterTests
             Assert.Equal("x64-exe-payload", File.ReadAllText(x64Staged.StagedExePath!));
 
             // 3b. Default targetArchitectureOverride=null follows RuntimeInformation.ProcessArchitecture
+            explicitFeedArm64Url = null;
             var defaultArchCheck = await HvrUpdater.CheckForUpdateAsync(
                 "0.2.0",
                 http,
@@ -618,6 +619,18 @@ public sealed class HvrUpdaterTests
                 ? "https://cdn.example/hvr/HVR-Windows-arm64.zip"
                 : "https://cdn.example/hvr/HVR-Windows-x64.zip";
             Assert.Equal(expectedDefaultUrl, defaultArchCheck.DownloadZipUrl);
+
+            explicitFeedArm64Url = "https://cdn.example/hvr/custom-arm64/HVR-Windows-arm64.zip";
+            var defaultArchExplicitCheck = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem);
+            Assert.True(defaultArchExplicitCheck.Ok, defaultArchExplicitCheck.StatusMessage);
+            var expectedDefaultExplicitUrl = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+                ? explicitFeedArm64Url
+                : "https://cdn.example/hvr/HVR-Windows-x64.zip";
+            Assert.Equal(expectedDefaultExplicitUrl, defaultArchExplicitCheck.DownloadZipUrl);
 
             // 3c. Empty/whitespace windows_arm64_zip is treated uniformly as absent (derives sibling on Arm64, keeps x64 clean)
             foreach (var emptyArm64Url in new[] { "", "   " })
