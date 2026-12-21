@@ -404,6 +404,9 @@ function mapHubExchangeFailureCode(
         ? rawError.trim().toLowerCase()
         : '';
 
+  if (codeText === 'signin_refused' || codeText === 'signin-refused') {
+    return 'signin_refused';
+  }
   if (codeText === 'account_disabled' || codeText === 'account-disabled') {
     return 'account_disabled';
   }

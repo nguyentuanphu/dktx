@@ -61,3 +61,9 @@ A machine card per VPS. A machine that runs HNMO shows a game server card (state
 - Exact minimum Oracle permissions (verify in documentation).
 - Implementation details & library selection for the Linux VPS browser RDP gateway (e.g. containerized/local FreeRDP + Guacamole/WebRTC/noVNC bridge isolated behind `127.0.0.1`).
 - Contract format and where the shared HNMO/`dktx` contract test lives.
+
+## Unified Google Sign-In via hnmo.au Hub Relay
+- `dktx` delegates Google OAuth through `hnmo.au` (`GET /api/hvr-auth/public-key`, `GET /api/hvr-auth/start`, `POST /api/hvr-auth/exchange`) with **mandatory PKCE `S256`** on both `/start` and `/exchange`, eliminating per-host Google OAuth Client ID/Secret setup.
+- Assertions are signed with a dedicated Hub Ed25519 key (`HNMO-HVR-IDENTITY-V1\n`, `purpose: "hvr-google-signin-v1"`) pinned fail-closed in `dktx`.
+- **Single-use `jti`/`nonce` replay cache:** `dktx` requires `jti` + bound `nonce` + short `nbf`/`exp` bounds on every signed assertion and records consumed `jti`, `nonce`, and assertion digests in a single-use replay cache.
+- Generic Hub refusal codes (`signin_refused`, `auth_failed`, `bad_origin` / `unregistered_origin`) map cleanly to login guidance alongside **Local Break-Glass Admin Login**, and UI notices inform the host that `hnmo.au` confirms the receiving HVR origin and records the Control Plane host/VPS IP in sign-in history.

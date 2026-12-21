@@ -1,10 +1,17 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.Versioning;
 using Dktx.Helper.Core;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 namespace Dktx.Helper.Tray;
+
+public enum HvrUiLanguage
+{
+    En = 0,
+    Vi = 1,
+}
 
 /// <summary>
 /// Embedded desktop application window hosting the HVR web console inside <see cref="WebView2"/>
@@ -13,19 +20,31 @@ namespace Dktx.Helper.Tray;
 [SupportedOSPlatform("windows")]
 internal sealed class HvrMainWindow : Form
 {
+    private enum StatusDisplayKind
+    {
+        Starting = 0,
+        Navigating = 1,
+        Connected = 2,
+        Waiting = 3,
+        Custom = 4,
+    }
+
     private readonly string _webViewDataDir;
     private readonly Action<string> _openExternalUrl;
     private readonly Action _openManageKeys;
     private readonly Action _openPairingSettings;
     private readonly Action _onMinimizedToTray;
 
-    private readonly Panel _topBar;
+    private readonly FlowLayoutPanel _topBar;
+    private readonly Panel _contentHost;
     private readonly Label _statusLabel;
     private readonly Button _backButton;
     private readonly Button _reloadButton;
     private readonly Button _keysButton;
     private readonly Button _settingsButton;
     private readonly Button _browserButton;
+    private readonly Button _languageButton;
+    private readonly ToolTip _toolTip;
     private readonly Panel _overlayPanel;
     private readonly Label _overlayTitleLabel;
     private readonly Label _overlayDetailLabel;
@@ -42,28 +61,45 @@ internal sealed class HvrMainWindow : Form
     private bool _allowCloseForExit;
     private bool _shownMinimizeBalloonOnce;
 
+    private HvrUiLanguage _language;
+    private StatusDisplayKind _statusKind = StatusDisplayKind.Starting;
+    private string _customStatusText = string.Empty;
+    private string _waitingErrorStatus = string.Empty;
+    private int _appliedDpi = 96;
+    private Font? _toolbarButtonFont;
+    private Font? _statusLabelFont;
+
     public HvrMainWindow(
         string webViewDataDir,
         Icon appIcon,
         Action<string> openExternalUrl,
         Action openManageKeys,
         Action openPairingSettings,
-        Action onMinimizedToTray)
+        Action onMinimizedToTray,
+        HvrUiLanguage? initialLanguage = null)
     {
         _webViewDataDir = Path.GetFullPath(webViewDataDir);
         _openExternalUrl = openExternalUrl ?? throw new ArgumentNullException(nameof(openExternalUrl));
         _openManageKeys = openManageKeys ?? throw new ArgumentNullException(nameof(openManageKeys));
         _openPairingSettings = openPairingSettings ?? throw new ArgumentNullException(nameof(openPairingSettings));
         _onMinimizedToTray = onMinimizedToTray ?? throw new ArgumentNullException(nameof(onMinimizedToTray));
+        _language = initialLanguage ?? DetectDefaultLanguage();
 
         Text = $"HNMO VPS Remote (HVR) v{HvrVersionInfo.CurrentVersion}";
         Icon = (Icon)appIcon.Clone();
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(860, 600);
+        MinimumSize = new Size(800, 600);
         Size = new Size(1220, 800);
         BackColor = Color.FromArgb(15, 23, 42);
         ForeColor = Color.FromArgb(241, 245, 249);
+
+        _toolTip = new ToolTip
+        {
+            AutoPopDelay = 6000,
+            InitialDelay = 350,
+            ReshowDelay = 200,
+        };
 
         _webView = new WebView2
         {
@@ -71,46 +107,32 @@ internal sealed class HvrMainWindow : Form
             DefaultBackgroundColor = Color.FromArgb(15, 23, 42),
         };
 
-        _topBar = new Panel
+        // Top toolbar wraps cleanly across rows on narrow windows and auto-expands height at any DPI/font scale.
+        _topBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 44,
-            Padding = new Padding(10, 6, 10, 6),
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            AutoScroll = false,
+            Padding = new Padding(10, 8, 10, 4),
+            Margin = Padding.Empty,
             BackColor = Color.FromArgb(15, 23, 42),
         };
 
         _statusLabel = new Label
         {
-            AutoSize = false,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            UseCompatibleTextRendering = false,
+            Anchor = AnchorStyles.Left,
             TextAlign = ContentAlignment.MiddleLeft,
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
             ForeColor = Color.FromArgb(148, 163, 184),
-            Text = "Starting HVR Control Plane…",
-            Padding = new Padding(8, 0, 8, 0),
+            Margin = new Padding(4, 0, 4, 6),
+            Padding = new Padding(4, 2, 4, 2),
         };
 
-        var leftTools = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Left,
-            AutoSize = true,
-            WrapContents = false,
-            FlowDirection = FlowDirection.LeftToRight,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty,
-        };
-
-        var rightTools = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
-            AutoSize = true,
-            WrapContents = false,
-            FlowDirection = FlowDirection.LeftToRight,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty,
-        };
-
-        _backButton = MakeToolbarButton("← Back");
+        _backButton = MakeToolbarButton();
         _backButton.Click += (_, _) =>
         {
             if (_webViewInitialized && _webView.CanGoBack)
@@ -119,7 +141,7 @@ internal sealed class HvrMainWindow : Form
             }
         };
 
-        _reloadButton = MakeToolbarButton("↻ Reload");
+        _reloadButton = MakeToolbarButton();
         _reloadButton.Click += (_, _) =>
         {
             if (_webViewInitialized && _webView.CoreWebView2 is not null)
@@ -132,13 +154,13 @@ internal sealed class HvrMainWindow : Form
             }
         };
 
-        _keysButton = MakeToolbarButton("🔑 SSH Keys");
+        _keysButton = MakeToolbarButton();
         _keysButton.Click += (_, _) => _openManageKeys();
 
-        _settingsButton = MakeToolbarButton("⚙ Settings");
+        _settingsButton = MakeToolbarButton();
         _settingsButton.Click += (_, _) => _openPairingSettings();
 
-        _browserButton = MakeToolbarButton("↗ Open in Browser");
+        _browserButton = MakeToolbarButton();
         _browserButton.Click += (_, _) =>
         {
             if (HelperConfigStore.IsSafeWebUrl(_currentTargetUrl))
@@ -147,17 +169,21 @@ internal sealed class HvrMainWindow : Form
             }
         };
 
-        leftTools.Controls.Add(_backButton);
-        leftTools.Controls.Add(_reloadButton);
-        rightTools.Controls.Add(_keysButton);
-        rightTools.Controls.Add(_settingsButton);
-        rightTools.Controls.Add(_browserButton);
+        _languageButton = MakeToolbarButton(isAccentPill: true);
+        _languageButton.Click += (_, _) =>
+        {
+            SetLanguage(_language == HvrUiLanguage.En ? HvrUiLanguage.Vi : HvrUiLanguage.En);
+        };
 
+        _topBar.Controls.Add(_backButton);
+        _topBar.Controls.Add(_reloadButton);
+        _topBar.Controls.Add(_keysButton);
+        _topBar.Controls.Add(_settingsButton);
+        _topBar.Controls.Add(_browserButton);
+        _topBar.Controls.Add(_languageButton);
         _topBar.Controls.Add(_statusLabel);
-        _topBar.Controls.Add(leftTools);
-        _topBar.Controls.Add(rightTools);
 
-        var contentHost = new Panel
+        _contentHost = new Panel
         {
             Dock = DockStyle.Fill,
             BackColor = Color.FromArgb(15, 23, 42),
@@ -183,24 +209,24 @@ internal sealed class HvrMainWindow : Form
         _overlayTitleLabel = new Label
         {
             AutoSize = true,
+            UseCompatibleTextRendering = false,
             MaximumSize = new Size(740, 0),
             Font = new Font("Segoe UI", 16f, FontStyle.Bold),
             ForeColor = Color.White,
-            Text = "HNMO VPS Remote (HVR) — Starting…",
             Margin = new Padding(0, 0, 0, 12),
         };
 
         _overlayDetailLabel = new Label
         {
             AutoSize = true,
+            UseCompatibleTextRendering = false,
             MaximumSize = new Size(740, 0),
             Font = new Font("Segoe UI", 10.5f, FontStyle.Regular),
             ForeColor = Color.FromArgb(203, 213, 225),
-            Text = "Initializing the private Control Plane & Loopback Helper silently in the background (no CMD window).\r\nĐang khởi động Control Plane & Loopback Helper an toàn ở chế độ nền...",
             Margin = new Padding(0, 0, 0, 18),
         };
 
-        _overlayBrowserButton = MakeToolbarButton("Open in Default Browser / Mở bằng trình duyệt");
+        _overlayBrowserButton = MakeToolbarButton();
         _overlayBrowserButton.Visible = false;
         _overlayBrowserButton.Click += (_, _) =>
         {
@@ -215,12 +241,165 @@ internal sealed class HvrMainWindow : Form
         overlayStack.Controls.Add(_overlayBrowserButton);
         _overlayPanel.Controls.Add(overlayStack);
 
-        contentHost.Controls.Add(_webView);
-        contentHost.Controls.Add(_overlayPanel);
+        _contentHost.Controls.Add(_webView);
+        _contentHost.Controls.Add(_overlayPanel);
         _overlayPanel.BringToFront();
 
-        Controls.Add(contentHost);
+        Controls.Add(_contentHost);
         Controls.Add(_topBar);
+
+        ApplyLocalization();
+        ApplyToolbarScaleForDpi(DeviceDpi > 0 ? DeviceDpi : 96);
+    }
+
+    internal HvrUiLanguage CurrentLanguage => _language;
+    internal int AppliedDpi => _appliedDpi;
+    internal FlowLayoutPanel TopBarPanel => _topBar;
+    internal Panel ContentHostPanel => _contentHost;
+    internal Label StatusLabel => _statusLabel;
+    internal IReadOnlyList<Button> ToolbarButtons =>
+        [_backButton, _reloadButton, _keysButton, _settingsButton, _browserButton, _languageButton];
+
+    public void SetLanguage(HvrUiLanguage language)
+    {
+        if (IsDisposed) return;
+        _language = language;
+        ApplyLocalization();
+        ApplyToolbarScaleForDpi(_appliedDpi);
+    }
+
+    /// <summary>
+    /// Applies consistent DPI scaling across toolbar fonts, padding, margins, and button minimum bounds
+    /// so every EN/VI label clears top and bottom borders without clipping on real monitors or simulated DPI tests.
+    /// </summary>
+    internal void ApplyToolbarScaleForDpi(int targetDpi)
+    {
+        if (IsDisposed) return;
+        var clampedDpi = Math.Clamp(targetDpi, 96, 384);
+        _appliedDpi = clampedDpi;
+
+        var hostDpi = IsHandleCreated && DeviceDpi > 0 ? DeviceDpi : 96;
+        var fontMultiplier = clampedDpi / (float)hostDpi;
+        var pxScale = clampedDpi / 96f;
+
+        var oldBtnFont = _toolbarButtonFont;
+        var oldStatusFont = _statusLabelFont;
+        var newBtnFont = new Font("Segoe UI", 9.5f * fontMultiplier, FontStyle.Regular, GraphicsUnit.Point);
+        var newStatusFont = new Font("Segoe UI", 9.25f * fontMultiplier, FontStyle.Regular, GraphicsUnit.Point);
+        _toolbarButtonFont = newBtnFont;
+        _statusLabelFont = newStatusFont;
+
+        _topBar.SuspendLayout();
+        try
+        {
+            _topBar.Padding = new Padding(
+                ScalePx(10, pxScale),
+                ScalePx(8, pxScale),
+                ScalePx(10, pxScale),
+                ScalePx(4, pxScale));
+
+            foreach (var btn in ToolbarButtons)
+            {
+                btn.Font = newBtnFont;
+                btn.Padding = new Padding(
+                    ScalePx(11, pxScale),
+                    ScalePx(5, pxScale),
+                    ScalePx(11, pxScale),
+                    ScalePx(5, pxScale));
+                btn.Margin = new Padding(
+                    0,
+                    0,
+                    ScalePx(8, pxScale),
+                    ScalePx(6, pxScale));
+                UpdateButtonMinimumBounds(btn, pxScale);
+            }
+
+            _overlayBrowserButton.Font = newBtnFont;
+            _overlayBrowserButton.Padding = new Padding(
+                ScalePx(12, pxScale),
+                ScalePx(6, pxScale),
+                ScalePx(12, pxScale),
+                ScalePx(6, pxScale));
+            UpdateButtonMinimumBounds(_overlayBrowserButton, pxScale);
+
+            _statusLabel.Font = newStatusFont;
+            _statusLabel.Padding = new Padding(
+                ScalePx(4, pxScale),
+                ScalePx(2, pxScale),
+                ScalePx(4, pxScale),
+                ScalePx(2, pxScale));
+            _statusLabel.Margin = new Padding(
+                ScalePx(2, pxScale),
+                0,
+                ScalePx(4, pxScale),
+                ScalePx(6, pxScale));
+            _statusLabel.MinimumSize = new Size(0, _backButton.MinimumSize.Height);
+        }
+        finally
+        {
+            _topBar.ResumeLayout(performLayout: false);
+        }
+
+        RefreshToolbarLayout();
+
+        if (!ReferenceEquals(oldBtnFont, newBtnFont))
+        {
+            oldBtnFont?.Dispose();
+        }
+        if (!ReferenceEquals(oldStatusFont, newStatusFont))
+        {
+            oldStatusFont?.Dispose();
+        }
+    }
+
+    internal void RefreshToolbarLayout()
+    {
+        if (IsDisposed || _topBar is null || _statusLabel is null) return;
+        var availWidth = Math.Max(200, ClientSize.Width > 0 ? ClientSize.Width : Size.Width);
+        _topBar.MaximumSize = new Size(availWidth, 0);
+        _statusLabel.MaximumSize = new Size(Math.Max(160, availWidth - _topBar.Padding.Horizontal - 8), 0);
+        _topBar.PerformLayout();
+        PerformLayout();
+    }
+
+    /// <summary>
+    /// Exposes real connected status formatting for tests and UI verification.
+    /// </summary>
+    internal void SetConnectedStatus(string authority)
+    {
+        if (IsDisposed) return;
+        _configuredDashboardUri = Uri.TryCreate($"http://{authority}", UriKind.Absolute, out var u) ? u : _configuredDashboardUri;
+        _statusKind = StatusDisplayKind.Connected;
+        ApplyStatusText(authority);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyToolbarScaleForDpi(DeviceDpi > 0 ? DeviceDpi : _appliedDpi);
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        RefreshToolbarLayout();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        ApplyToolbarScaleForDpi(e.DeviceDpiNew);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _toolbarButtonFont?.Dispose();
+            _statusLabelFont?.Dispose();
+            _toolTip.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     public void ShowAndFocus()
@@ -240,7 +419,9 @@ internal sealed class HvrMainWindow : Form
     public void SetLoadingMessage(string statusText, string? detailText = null)
     {
         if (IsDisposed) return;
-        _statusLabel.Text = statusText;
+        _statusKind = StatusDisplayKind.Custom;
+        _customStatusText = statusText;
+        ApplyStatusText();
         if (!_webViewInitialized || _webViewUnavailable)
         {
             _overlayTitleLabel.Text = "HNMO VPS Remote (HVR)";
@@ -255,7 +436,9 @@ internal sealed class HvrMainWindow : Form
     {
         if (IsDisposed) return;
         _currentTargetUrl = targetUrl;
-        _statusLabel.Text = title;
+        _statusKind = StatusDisplayKind.Custom;
+        _customStatusText = title;
+        ApplyStatusText();
         _overlayTitleLabel.Text = title;
         _overlayDetailLabel.Text = message;
         _overlayBrowserButton.Visible = HelperConfigStore.IsSafeWebUrl(targetUrl);
@@ -274,7 +457,8 @@ internal sealed class HvrMainWindow : Form
 
         _configuredDashboardUri = dashUri;
         _currentTargetUrl = targetUrl;
-        _statusLabel.Text = $"HVR Console — {dashUri.Authority}";
+        _statusKind = StatusDisplayKind.Navigating;
+        ApplyStatusText();
 
         if (_webViewUnavailable)
         {
@@ -457,11 +641,14 @@ internal sealed class HvrMainWindow : Form
             if (IsDisposed) return;
             if (!args.IsSuccess && args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
             {
-                _statusLabel.Text = $"Waiting for Control Plane ({args.WebErrorStatus}) — {_currentTargetUrl}";
+                _statusKind = StatusDisplayKind.Waiting;
+                _waitingErrorStatus = args.WebErrorStatus.ToString();
+                ApplyStatusText();
             }
             else if (_configuredDashboardUri is not null)
             {
-                _statusLabel.Text = $"Connected — {_configuredDashboardUri.Authority}";
+                _statusKind = StatusDisplayKind.Connected;
+                ApplyStatusText();
             }
         };
 
@@ -622,20 +809,107 @@ internal sealed class HvrMainWindow : Form
         return TailscaleGuard.IsLoopbackHost(a.Host) && TailscaleGuard.IsLoopbackHost(b.Host);
     }
 
-    private static Button MakeToolbarButton(string text)
+    private static HvrUiLanguage DetectDefaultLanguage()
     {
-        return new Button
+        return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("vi", StringComparison.OrdinalIgnoreCase)
+            ? HvrUiLanguage.Vi
+            : HvrUiLanguage.En;
+    }
+
+    private void ApplyLocalization()
+    {
+        var isVi = _language == HvrUiLanguage.Vi;
+        _backButton.Text = isVi ? "← Quay lại" : "← Back";
+        _reloadButton.Text = isVi ? "↻ Tải lại" : "↻ Reload";
+        _keysButton.Text = isVi ? "Khóa SSH" : "SSH Keys";
+        _settingsButton.Text = isVi ? "Cài đặt" : "Settings";
+        _browserButton.Text = isVi ? "↗ Mở trình duyệt" : "↗ Open in Browser";
+        _languageButton.Text = isVi ? "VI / EN" : "EN / VI";
+
+        _toolTip.SetToolTip(_backButton, isVi ? "Quay lại trang trước" : "Navigate back");
+        _toolTip.SetToolTip(_reloadButton, isVi ? "Tải lại giao diện HVR" : "Reload HVR console");
+        _toolTip.SetToolTip(_keysButton, isVi ? "Quản lý khóa SSH lưu cục bộ (Windows DPAPI)" : "Manage local DPAPI-protected SSH keys");
+        _toolTip.SetToolTip(_settingsButton, isVi ? "Pairing Token, Origins & cài đặt kết nối" : "Pairing Token, Origins & connection settings");
+        _toolTip.SetToolTip(_browserButton, isVi ? "Mở bảng điều khiển trong trình duyệt mặc định" : "Open console in your default browser");
+        _toolTip.SetToolTip(_languageButton, isVi ? "Chuyển ngôn ngữ thanh công cụ (VI / EN)" : "Switch toolbar language (EN / VI)");
+
+        _overlayBrowserButton.Text = isVi
+            ? "Mở bằng trình duyệt mặc định"
+            : "Open in Default Browser";
+
+        if (!_webViewInitialized || _webViewUnavailable)
         {
-            Text = text,
+            _overlayTitleLabel.Text = isVi
+                ? "HNMO VPS Remote (HVR) — Đang khởi động…"
+                : "HNMO VPS Remote (HVR) — Starting…";
+            _overlayDetailLabel.Text = isVi
+                ? "Đang khởi động Control Plane & Loopback Helper an toàn ở chế độ nền (không mở cửa sổ CMD)."
+                : "Initializing the private Control Plane & Loopback Helper silently in the background (no CMD window).";
+        }
+
+        ApplyStatusText();
+    }
+
+    private void ApplyStatusText(string? explicitAuthority = null)
+    {
+        var isVi = _language == HvrUiLanguage.Vi;
+        var authority = explicitAuthority ?? _configuredDashboardUri?.Authority ?? "localhost:3410";
+
+        _statusLabel.Text = _statusKind switch
+        {
+            StatusDisplayKind.Starting => isVi
+                ? "Đang khởi động Control Plane HVR…"
+                : "Starting HVR Control Plane…",
+            StatusDisplayKind.Navigating => isVi
+                ? $"Bảng điều khiển HVR — {authority}"
+                : $"HVR Console — {authority}",
+            StatusDisplayKind.Connected => isVi
+                ? $"Đã kết nối — {authority}"
+                : $"Connected — {authority}",
+            StatusDisplayKind.Waiting => isVi
+                ? $"Đang chờ Control Plane ({_waitingErrorStatus}) — {_currentTargetUrl}"
+                : $"Waiting for Control Plane ({_waitingErrorStatus}) — {_currentTargetUrl}",
+            StatusDisplayKind.Custom => _customStatusText,
+            _ => _statusLabel.Text,
+        };
+    }
+
+    private static int ScalePx(int basePx, float scale)
+    {
+        return Math.Max(1, (int)Math.Ceiling(basePx * scale));
+    }
+
+    private static void UpdateButtonMinimumBounds(Button btn, float pxScale)
+    {
+        var textSize = TextRenderer.MeasureText(
+            btn.Text,
+            btn.Font,
+            new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.SingleLine | TextFormatFlags.NoClipping);
+        var minWidth = textSize.Width + btn.Padding.Horizontal + ScalePx(8, pxScale);
+        var minHeight = Math.Max(ScalePx(30, pxScale), textSize.Height + btn.Padding.Vertical + ScalePx(6, pxScale));
+        btn.MinimumSize = new Size(minWidth, minHeight);
+    }
+
+    private static Button MakeToolbarButton(bool isAccentPill = false)
+    {
+        var btn = new Button
+        {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(0, 28),
-            Padding = new Padding(8, 2, 8, 2),
-            Margin = new Padding(0, 2, 6, 2),
             FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(30, 41, 59),
-            ForeColor = Color.FromArgb(226, 232, 240),
+            UseCompatibleTextRendering = false,
+            Anchor = AnchorStyles.Left,
+            BackColor = isAccentPill ? Color.FromArgb(23, 37, 84) : Color.FromArgb(30, 41, 59),
+            ForeColor = Color.FromArgb(241, 245, 249),
             Cursor = Cursors.Hand,
         };
+        btn.FlatAppearance.BorderSize = 1;
+        btn.FlatAppearance.BorderColor = isAccentPill
+            ? Color.FromArgb(59, 130, 246)
+            : Color.FromArgb(51, 65, 85);
+        btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(51, 65, 85);
+        btn.FlatAppearance.MouseDownBackColor = Color.FromArgb(71, 85, 105);
+        return btn;
     }
 }

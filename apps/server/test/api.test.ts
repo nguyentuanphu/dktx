@@ -1651,6 +1651,11 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
           }
         }
 
+        if (code === 'code-signin-refused') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'signin_refused', error: 'Sign-in refused on Hub' }));
+          return;
+        }
         if (code === 'code-account-disabled') {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, code: 'account_disabled', error: 'Account disabled on Hub' }));
@@ -2003,6 +2008,11 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     );
     assert.equal(disabledRedirectFlow.location, '/?google_error=account_disabled');
 
+    const genericRefusedRedirect = await runHubRelayCallback(
+      (s) => `error=signin_refused&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(genericRefusedRedirect.location, '/?google_error=signin_refused');
+
     const genericAuthFailRedirect = await runHubRelayCallback(
       (s) => `error=auth_failed&state=${encodeURIComponent(s)}`,
     );
@@ -2079,6 +2089,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       ['code-unverified-email', '/?google_error=token_invalid'],
       ['code-expired', '/?google_error=token_invalid'],
       ['code-future-nbf', '/?google_error=token_invalid'],
+      ['code-signin-refused', '/?google_error=signin_refused'],
       ['code-account-disabled', '/?google_error=account_disabled'],
       ['code-bad-origin', '/?google_error=bad_origin'],
       ['code-unregistered-origin', '/?google_error=bad_origin'],

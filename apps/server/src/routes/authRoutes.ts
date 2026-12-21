@@ -1423,22 +1423,24 @@ export function createAuthRouter(services: AppServices): Router {
 
       if (oauthError) {
         const mappedOauthError =
-          oauthError === 'account_disabled' || oauthError === 'account-disabled'
-            ? 'account_disabled'
-            : oauthError === 'bad_origin' ||
-                oauthError === 'bad-origin' ||
-                oauthError === 'invalid_callback' ||
-                oauthError === 'unregistered_origin' ||
-                oauthError === 'origin_not_registered' ||
-                oauthError === 'origin_unregistered'
-              ? 'bad_origin'
-              : oauthError === 'rate_limited'
-                ? 'rate_limited'
-                : oauthError === 'auth_failed' ||
-                    oauthError === 'sign_in_failed' ||
-                    oauthError === 'sign-in-failed'
-                  ? 'auth_failed'
-                  : 'oauth_denied';
+          oauthError === 'signin_refused' || oauthError === 'signin-refused'
+            ? 'signin_refused'
+            : oauthError === 'account_disabled' || oauthError === 'account-disabled'
+              ? 'account_disabled'
+              : oauthError === 'bad_origin' ||
+                  oauthError === 'bad-origin' ||
+                  oauthError === 'invalid_callback' ||
+                  oauthError === 'unregistered_origin' ||
+                  oauthError === 'origin_not_registered' ||
+                  oauthError === 'origin_unregistered'
+                ? 'bad_origin'
+                : oauthError === 'rate_limited'
+                  ? 'rate_limited'
+                  : oauthError === 'auth_failed' ||
+                      oauthError === 'sign_in_failed' ||
+                      oauthError === 'sign-in-failed'
+                    ? 'auth_failed'
+                    : 'oauth_denied';
         services.repos.audit.log({
           actorUserId: null,
           actorLoginName: 'google-hub',

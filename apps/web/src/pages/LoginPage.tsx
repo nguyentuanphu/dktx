@@ -5,6 +5,8 @@ import { ApiError, api, type TotpSetupResponse } from '../api/client';
 
 const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
   oauth_denied: 'Google Sign-In was cancelled or rejected by hnmo.au.',
+  signin_refused:
+    'Sign-in via hnmo.au was refused. Confirm your hnmo.au account and this receiving HVR origin, or use Local Break-Glass Admin Login below.',
   auth_failed:
     'Sign-in with hnmo.au could not be completed. Confirm this HVR callback origin on hnmo.au or use Local Break-Glass Admin Login below.',
   not_configured: 'Google Sign-In is disabled on this Control Plane.',
