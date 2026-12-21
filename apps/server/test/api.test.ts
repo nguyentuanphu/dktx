@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import express from 'express';
 import WebSocket from 'ws';
+import { HVR_HUB_AUTH_PURPOSE, HVR_HUB_AUTH_SIGN_DOMAIN } from '@dktx/shared';
 import type {
   AuditLogEntry,
   AutoDiscoveryReport,
@@ -30,7 +31,12 @@ import { createApp, type DktxAppContext } from '../src/app.js';
 import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode, hashPassword } from '../src/security/auth.js';
-import { PINNED_HVR_AUTH_KEY_ID } from '../src/security/googleAuth.js';
+import {
+  PINNED_HVR_AUTH_KEY_ID,
+  resolveGoogleRuntimeConfig,
+  resolveTrustedCallbackOrigin,
+  verifyHubIdentityAssertion,
+} from '../src/security/googleAuth.js';
 import {
   applyLinuxServerUpdate,
   computeKeyId,
@@ -2416,7 +2422,10 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       { headers: { Cookie: sysBrowserJar.header() }, redirect: 'manual' },
     );
     assert.equal(deskCb.status, 200);
-    assert.match(deskCb.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+    const deskCsp = deskCb.headers.get('content-security-policy') ?? '';
+    assert.match(deskCsp, /default-src 'none'/);
+    assert.match(deskCsp, /frame-ancestors 'none'/);
+    assert.match(deskCsp, /base-uri 'self'/);
     const deskCbCookies =
       typeof (deskCb.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
         ? (deskCb.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
@@ -2424,8 +2433,22 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     sysBrowserJar.capture(deskCbCookies);
     const deskApproveHtml = await deskCb.text();
     assert.match(deskApproveHtml, /Owner-Workstation-HVR/);
+    assert.match(deskApproveHtml, /\(reported by the device\)/);
+    assert.match(deskApproveHtml, /Requester IP:/);
+    assert.match(deskApproveHtml, /Started \(UTC\):/);
     assert.equal(deskApproveHtml.includes(deskStart.data.userCode), false);
     const approveCsrf1 = extractApproveCsrf(deskApproveHtml);
+
+    // express.urlencoded must NOT parse form bodies on non-desktop-approve routes
+    const formLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://dktx.example.ts.net',
+      },
+      body: new URLSearchParams({ loginName: 'owneradmin', password: 'ignored' }).toString(),
+    });
+    assert.equal(formLoginRes.status, 400);
 
     // Starter must still see status=pending before explicit device+code approval!
     const awaitingPoll = await apiRequest<{ status: string }>(
@@ -2586,12 +2609,32 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       { headers: { Cookie: nonTotpSysJar.header() }, redirect: 'manual' },
     );
     assert.equal(nonTotpCb.status, 200);
+    // Main follow-up #3: googleSub must remain null while awaiting browser approval!
+    assert.equal(ctx.repos.users.findById(nonTotpUserId)?.googleSub ?? null, null);
     const nonTotpCbCookies =
       typeof (nonTotpCb.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
         ? (nonTotpCb.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
         : [];
     nonTotpSysJar.capture(nonTotpCbCookies);
     const nonTotpCsrf = extractApproveCsrf(await nonTotpCb.text());
+
+    // Unsupported/missing decision must be rejected (400) rather than defaulting to approve
+    const bogusDecisionRes = await fetch(`${baseUrl}/api/auth/google/desktop-approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: nonTotpSysJar.header(),
+        Origin: 'https://dktx.example.ts.net',
+      },
+      body: new URLSearchParams({
+        state: nonTotpStart.data.state,
+        csrfToken: nonTotpCsrf,
+        userCode: nonTotpStart.data.userCode,
+        decision: 'something-else',
+      }).toString(),
+    });
+    assert.equal(bogusDecisionRes.status, 400);
+    assert.equal(ctx.repos.users.findById(nonTotpUserId)?.googleSub ?? null, null);
 
     const nonTotpApprove = await fetch(`${baseUrl}/api/auth/google/desktop-approve`, {
       method: 'POST',
@@ -2608,6 +2651,8 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       }).toString(),
     });
     assert.equal(nonTotpApprove.status, 200);
+    // Only AFTER valid browser approval is googleSub pinned in DB!
+    assert.ok(ctx.repos.users.findById(nonTotpUserId)?.googleSub);
 
     const nonTotpPoll = await apiRequest<{ status: string; user?: UserProfile }>(
       baseUrl,
@@ -2829,6 +2874,26 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       });
       assert.equal(fifth.status, 429);
 
+      // Explicit desktop-cancel frees the per-IP pending transaction slot immediately
+      const badCancel = await apiRequest(eUrl, '/api/auth/google/desktop-cancel', {
+        method: 'POST',
+        body: { state: started[0]!.state, pollToken: 'wrong-poll-token' },
+      });
+      assert.equal(badCancel.status, 403);
+      const okCancel = await apiRequest<{ ok: boolean }>(eUrl, '/api/auth/google/desktop-cancel', {
+        method: 'POST',
+        body: { state: started[0]!.state, pollToken: started[0]!.pollToken },
+      });
+      assert.equal(okCancel.status, 200);
+      assert.equal(okCancel.data.ok, true);
+      const freedStart = await apiRequest<{ state: string; pollToken: string }>(
+        eUrl,
+        '/api/auth/google/desktop-start',
+        { method: 'POST', body: { deviceLabel: 'PC-freed' } },
+      );
+      assert.equal(freedStart.status, 200);
+      started[0] = freedStart.data;
+
       // Wait beyond 120ms TTL -> desktop-complete returns 404 expired and desktop-launch returns 400
       await new Promise((r) => setTimeout(r, 180));
       const expPoll = await apiRequest<{ status: string; error?: string }>(
@@ -2852,6 +2917,94 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       await expCtx.close();
       rmSync(expDir, { recursive: true, force: true });
     }
+
+    // verifyHubIdentityAssertion rejects exp < nbf even when nbf - now <= 30s
+    const badWindowPayload = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        purpose: HVR_HUB_AUTH_PURPOSE,
+        keyId: hubKeyId,
+        iss: mockHubUrl,
+        aud: 'https://dktx.example.ts.net/api/auth/google/callback',
+        nonce: 'window-nonce-123456',
+        sub: 'google-sub-window',
+        email: 'admin@example.com',
+        emailVerified: true,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) + 10,
+        exp: Math.floor(Date.now() / 1000) + 5,
+        jti: 'jti-window-1',
+      }),
+      'utf8',
+    );
+    const badWindowRuntime = resolveGoogleRuntimeConfig(ctx.config, ctx.repos.kvConfig, 'https://dktx.example.ts.net');
+    const badWindowSig = edSign(
+      null,
+      Buffer.concat([Buffer.from(HVR_HUB_AUTH_SIGN_DOMAIN, 'utf8'), badWindowPayload]),
+      hubPrivKeyObj,
+    ).toString('base64url');
+    assert.throws(
+      () =>
+        verifyHubIdentityAssertion(
+          badWindowRuntime,
+          {
+            ok: true,
+            keyId: hubKeyId,
+            payloadB64: badWindowPayload.toString('base64url'),
+            signatureB64: badWindowSig,
+          },
+          {
+            expectedCallback: 'https://dktx.example.ts.net/api/auth/google/callback',
+            expectedNonce: 'window-nonce-123456',
+          },
+        ),
+      /exp precedes nbf/i,
+    );
+
+    // resolveTrustedCallbackOrigin prefers matching trusted Host over another trusted Origin
+    const multiOriginConfig = {
+      ...ctx.config,
+      rpOrigin: 'https://primary.example.ts.net',
+      allowedOrigins: ['https://primary.example.ts.net', 'https://alt.example.ts.net'],
+    };
+    const fakeReq = {
+      headers: {
+        host: 'alt.example.ts.net',
+        origin: 'https://primary.example.ts.net',
+      },
+      socket: { encrypted: true },
+    } as unknown as import('express').Request;
+    assert.equal(resolveTrustedCallbackOrigin(multiOriginConfig, fakeReq), 'https://alt.example.ts.net');
+
+    // Early cancelled desktop transaction rejects callback BEFORE calling Hub /exchange
+    const preCancelStart = await apiRequest<{ state: string; pollToken: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-start',
+      { method: 'POST', body: { deviceLabel: 'PreCancel-HVR' } },
+    );
+    assert.equal(preCancelStart.status, 200);
+    const preCancelLaunch = await fetch(
+      `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(preCancelStart.data.state)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(preCancelLaunch.status, 302);
+    const preCancelJar = new CookieJar();
+    preCancelJar.capture(
+      typeof (preCancelLaunch.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (preCancelLaunch.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [],
+    );
+    await apiRequest(baseUrl, '/api/auth/google/desktop-cancel', {
+      method: 'POST',
+      body: { state: preCancelStart.data.state, pollToken: preCancelStart.data.pollToken },
+    });
+    const preCancelCb = await fetch(
+      `${baseUrl}/api/auth/google/callback?code=code-should-not-exchange&state=${encodeURIComponent(preCancelStart.data.state)}`,
+      { headers: { Cookie: preCancelJar.header() }, redirect: 'manual' },
+    );
+    assert.equal(preCancelCb.status, 400);
+    const preCancelHtml = await preCancelCb.text();
+    assert.match(preCancelHtml, /expired or was cancelled/i);
   });
 });
 

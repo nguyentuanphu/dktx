@@ -83,3 +83,52 @@ test('package-hvr-release.mjs --linux-only builds prebuilt arch-neutral control-
     fs.rmSync(tmpOut, { recursive: true, force: true });
   }
 });
+
+test('package-hvr-release.mjs --linux-only preserves pre-existing Windows artifacts and metadata in outDir', () => {
+  const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'dktx-linux-preserve-test-'));
+  try {
+    const dummyExe = path.join(tmpOut, 'HVR.exe');
+    const dummyZip = path.join(tmpOut, 'HVR-Windows-x64.zip');
+    fs.writeFileSync(dummyExe, 'existing-win-exe');
+    fs.writeFileSync(dummyZip, 'existing-win-zip');
+    const existingMeta = {
+      version: '0.2.0',
+      commit: 'prevcommit',
+      releaseDate: '2026-12-20',
+      lockfileSha256: 'a'.repeat(64),
+      assets: {
+        windowsExe: { file: 'HVR.exe', sha256: 'b'.repeat(64), size: 16 },
+        windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'c'.repeat(64), size: 16 },
+      },
+    };
+    fs.writeFileSync(path.join(tmpOut, 'release-meta.json'), JSON.stringify(existingMeta, null, 2));
+
+    execFileSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'scripts', 'package-hvr-release.mjs'),
+        '--linux-only',
+        '--tag',
+        '0.2.99',
+        '--commit',
+        'testcommit1234',
+        '--out',
+        tmpOut,
+      ],
+      { cwd: REPO_ROOT, stdio: 'pipe' },
+    );
+
+    assert.equal(fs.existsSync(dummyExe), true);
+    assert.equal(fs.readFileSync(dummyExe, 'utf8'), 'existing-win-exe');
+    assert.equal(fs.existsSync(dummyZip), true);
+    assert.equal(fs.existsSync(path.join(tmpOut, 'HVR-linux-control-plane.tar.gz')), true);
+
+    const updatedMeta = JSON.parse(fs.readFileSync(path.join(tmpOut, 'release-meta.json'), 'utf8'));
+    assert.equal(updatedMeta.version, '0.2.99');
+    assert.deepEqual(updatedMeta.assets.windowsExe, existingMeta.assets.windowsExe);
+    assert.deepEqual(updatedMeta.assets.windowsZip, existingMeta.assets.windowsZip);
+    assert.equal(updatedMeta.assets.linuxTar.file, 'HVR-linux-control-plane.tar.gz');
+  } finally {
+    fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+});

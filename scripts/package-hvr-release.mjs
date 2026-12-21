@@ -263,8 +263,32 @@ export function packageHvrRelease({
   const lockfileMeta = sha256File(path.join(repoRoot, 'package-lock.json'));
   const prodDepEntries = suppliedProdDepEntries ?? getProdDependencyEntries(repoRoot);
 
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  const stageLinux = path.join(outDir, '_stage_linux');
+  let preservedWinAssets = {};
+  const metaPath = path.join(outDir, 'release-meta.json');
+  if (linuxOnly) {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.rmSync(stageLinux, { recursive: true, force: true });
+    if (fs.existsSync(metaPath)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (prev?.assets && typeof prev.assets === 'object') {
+          for (const key of ['windowsExe', 'windowsZip', 'windowsArm64Zip']) {
+            const desc = prev.assets[key];
+            if (desc?.file && fs.existsSync(path.join(outDir, desc.file))) {
+              preservedWinAssets[key] = desc;
+            }
+          }
+        }
+      } catch {
+        preservedWinAssets = {};
+      }
+    }
+  } else {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+  fs.mkdirSync(stageLinux, { recursive: true });
 
   const versionJson = JSON.stringify(
     {
@@ -278,13 +302,14 @@ export function packageHvrRelease({
     2,
   );
 
-  const stageLinux = path.join(outDir, '_stage_linux');
   populateCommonStage({ stageDir: stageLinux, repoRoot, tag, versionJson, prodDepEntries });
   const linuxTar = path.join(outDir, 'HVR-linux-control-plane.tar.gz');
   createTarGzArchive(stageLinux, linuxTar);
   fs.rmSync(stageLinux, { recursive: true, force: true });
 
-  const assets = {};
+  const assets = {
+    ...(linuxOnly ? preservedWinAssets : {}),
+  };
   if (!linuxOnly) {
     const standaloneExe = path.join(outDir, 'HVR.exe');
     fs.copyFileSync(exePath, standaloneExe);

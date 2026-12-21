@@ -3,6 +3,8 @@ param(
   [string]$SshUser = 'ubuntu',
   [int]$SshPort = 22,
   [string]$PrebuiltTarball = '',
+  [string]$ExpectedSha256 = '',
+  [string]$ReleaseMetaPath = '',
   [switch]$SourceOnly
 )
 
@@ -60,6 +62,7 @@ if (-not (Test-PrivateMeshHost $VpsHost)) {
 $bundlePath = Join-Path $env:TEMP ("dktx-deploy-" + [guid]::NewGuid().ToString() + '.tar.gz')
 $stageOut = ''
 $deleteBundleOnExit = $true
+$isPrebuiltTarball = $false
 try {
   $localReleaseTar = Join-Path $RepoRoot 'dist\release\HVR-linux-control-plane.tar.gz'
   $siblingReleaseTar = Join-Path $RepoRoot 'HVR-linux-control-plane.tar.gz'
@@ -79,12 +82,14 @@ try {
     if (-not (Test-Path $PrebuiltTarball -PathType Leaf)) {
       throw "Specified -PrebuiltTarball not found: $PrebuiltTarball"
     }
-    $bundlePath = (Resolve-Path $PrebuiltTarball).Path
+    $bundlePath = (Resolve-Path -LiteralPath $PrebuiltTarball).Path
     $deleteBundleOnExit = $false
+    $isPrebuiltTarball = $true
     Write-Host "Using specified prebuilt tarball '$bundlePath' (skipping npm ci on VPS)..." -ForegroundColor Yellow
   } elseif (-not $SourceOnly -and (Test-Path $siblingReleaseTar)) {
     $bundlePath = $siblingReleaseTar
     $deleteBundleOnExit = $false
+    $isPrebuiltTarball = $true
     Write-Host 'Using sibling prebuilt HVR-linux-control-plane.tar.gz (skipping npm ci on VPS)...' -ForegroundColor Yellow
   } elseif (-not $SourceOnly -and $isPackagedReleaseDir) {
     Write-Host 'Packing prebuilt HVR Control Plane & bundled production node_modules (skipping npm ci on VPS)...' -ForegroundColor Yellow
@@ -99,6 +104,7 @@ try {
   } elseif (-not $SourceOnly -and (Test-Path $localReleaseTar -PathType Leaf)) {
     $bundlePath = $localReleaseTar
     $deleteBundleOnExit = $false
+    $isPrebuiltTarball = $true
     Write-Host 'Using existing dist/release/HVR-linux-control-plane.tar.gz (skipping npm ci on VPS)...' -ForegroundColor Yellow
   } else {
     Write-Host 'Packing dktx source bundle cleanly (excluding node_modules, .git, secrets, local data)...' -ForegroundColor Yellow
@@ -106,7 +112,47 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   }
 
-  $expectedSha = (Get-FileHash -Path $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  $expectedSha = (Get-FileHash -LiteralPath $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($isPrebuiltTarball) {
+    $verifiedExpectedHex = ''
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+      $verifiedExpectedHex = $ExpectedSha256.Trim().ToLowerInvariant()
+      if ($verifiedExpectedHex -notmatch '^[0-9a-f]{64}$') {
+        throw 'ExpectedSha256 must be a valid 64-character hex SHA-256 digest.'
+      }
+    } else {
+      $metaCandidate = if (-not [string]::IsNullOrWhiteSpace($ReleaseMetaPath)) {
+        if (-not (Test-Path -LiteralPath $ReleaseMetaPath -PathType Leaf)) {
+          throw "Specified -ReleaseMetaPath not found: $ReleaseMetaPath"
+        }
+        (Resolve-Path -LiteralPath $ReleaseMetaPath).Path
+      } else {
+        Join-Path (Split-Path -Parent $bundlePath) 'release-meta.json'
+      }
+      if (Test-Path -LiteralPath $metaCandidate -PathType Leaf) {
+        $metaDoc = Get-Content -LiteralPath $metaCandidate -Raw | ConvertFrom-Json
+        $metaSha = $metaDoc.assets.linuxTar.sha256
+        if ($metaSha -is [string] -and $metaSha.Trim() -match '^[0-9a-fA-F]{64}$') {
+          $verifiedExpectedHex = $metaSha.Trim().ToLowerInvariant()
+          Write-Host "Comparing prebuilt tarball against release-meta.json ($metaCandidate)..." -ForegroundColor Gray
+        } else {
+          throw "release-meta.json at '$metaCandidate' is missing a valid assets.linuxTar.sha256 digest."
+        }
+      } else {
+        $tarName = (Get-Item -LiteralPath $bundlePath).Name
+        Write-Host "Prebuilt tarball local SHA-256: $expectedSha" -ForegroundColor Yellow
+        $promptSha = (Read-Host "Enter expected 64-char SHA-256 of '$tarName' to confirm upload").Trim().ToLowerInvariant()
+        if ($promptSha -notmatch '^[0-9a-f]{64}$') {
+          throw 'Upload aborted: a valid 64-character hex SHA-256 confirmation is required when release-meta.json is absent.'
+        }
+        $verifiedExpectedHex = $promptSha
+      }
+    }
+    if ($expectedSha -ne $verifiedExpectedHex) {
+      throw "Prebuilt tarball SHA-256 mismatch! Expected $verifiedExpectedHex, got $expectedSha. Upload aborted."
+    }
+    Write-Host "Prebuilt tarball SHA-256 verified ($expectedSha)." -ForegroundColor Green
+  }
   $remoteTarget = "$SshUser@$VpsHost"
 
   Write-Host "Creating private remote staging directory on $remoteTarget..." -ForegroundColor Yellow
