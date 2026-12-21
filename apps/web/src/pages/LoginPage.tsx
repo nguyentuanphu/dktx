@@ -70,21 +70,29 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
   const [googleMfaTotp, setGoogleMfaTotp] = useState('');
   const [desktopGoogleWaiting, setDesktopGoogleWaiting] = useState(false);
   const desktopPollTimerRef = useRef<number | null>(null);
+  const desktopPollRunRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const passkeySupported = browserSupportsWebAuthn();
 
   const stopDesktopGooglePolling = () => {
+    desktopPollRunRef.current += 1;
     if (desktopPollTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearInterval(desktopPollTimerRef.current);
+      window.clearTimeout(desktopPollTimerRef.current);
       desktopPollTimerRef.current = null;
     }
-    setDesktopGoogleWaiting(false);
+    if (mountedRef.current) {
+      setDesktopGoogleWaiting(false);
+    }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      desktopPollRunRef.current += 1;
       if (desktopPollTimerRef.current !== null && typeof window !== 'undefined') {
-        window.clearInterval(desktopPollTimerRef.current);
+        window.clearTimeout(desktopPollTimerRef.current);
         desktopPollTimerRef.current = null;
       }
     };
@@ -543,46 +551,79 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                       return;
                     }
                     try {
+                      stopDesktopGooglePolling();
                       const handoff = await api.startDesktopGoogleSignIn();
+                      if (!mountedRef.current) return;
                       window.open(handoff.launchUrl, '_blank', 'noopener,noreferrer');
                       setDesktopGoogleWaiting(true);
                       const startedAt = Date.now();
-                      desktopPollTimerRef.current = window.setInterval(() => {
+                      const runId = desktopPollRunRef.current;
+                      const label = deviceLabel.trim() || defaultDeviceLabel();
+                      let consecutiveTransientErrors = 0;
+
+                      const scheduleNextPoll = (delayMs: number) => {
+                        if (!mountedRef.current || desktopPollRunRef.current !== runId) {
+                          return;
+                        }
+                        desktopPollTimerRef.current = window.setTimeout(() => {
+                          void pollOnce();
+                        }, delayMs);
+                      };
+
+                      const pollOnce = async () => {
+                        if (!mountedRef.current || desktopPollRunRef.current !== runId) {
+                          return;
+                        }
                         if (Date.now() - startedAt > 5 * 60_000) {
                           stopDesktopGooglePolling();
                           setError(GOOGLE_ERROR_MESSAGES.state_expired);
                           return;
                         }
-                        void api
-                          .pollDesktopGoogleSignIn({
+                        try {
+                          const res = await api.pollDesktopGoogleSignIn({
                             state: handoff.state,
                             pollToken: handoff.pollToken,
-                            deviceLabel: deviceLabel.trim() || defaultDeviceLabel(),
-                          })
-                          .then((res) => {
-                            if (res.status === 'pending') return;
-                            stopDesktopGooglePolling();
-                            if (res.status === 'mfa_required') {
-                              setGoogleMfaPending(true);
-                            } else if (res.status === 'authenticated' && res.user) {
-                              onAuthenticated(res.user);
-                            } else {
-                              const code = res.error ?? 'token_invalid';
-                              setError(
-                                GOOGLE_ERROR_MESSAGES[code] ??
-                                  'Google Sign-In did not complete. Use Local Break-Glass Admin Login below.',
-                              );
-                            }
-                          })
-                          .catch((err) => {
-                            stopDesktopGooglePolling();
-                            setError(
-                              err instanceof Error
-                                ? err.message
-                                : 'Could not complete desktop Google Sign-In.',
-                            );
+                            deviceLabel: label,
                           });
-                      }, 850);
+                          if (!mountedRef.current || desktopPollRunRef.current !== runId) {
+                            return;
+                          }
+                          consecutiveTransientErrors = 0;
+                          if (res.status === 'pending') {
+                            scheduleNextPoll(850);
+                            return;
+                          }
+                          stopDesktopGooglePolling();
+                          if (res.status === 'mfa_required') {
+                            setGoogleMfaPending(true);
+                          } else if (res.status === 'authenticated' && res.user) {
+                            onAuthenticated(res.user);
+                          } else {
+                            const code = res.error ?? 'token_invalid';
+                            setError(
+                              GOOGLE_ERROR_MESSAGES[code] ??
+                                'Google Sign-In did not complete. Use Local Break-Glass Admin Login below.',
+                            );
+                          }
+                        } catch (err) {
+                          if (!mountedRef.current || desktopPollRunRef.current !== runId) {
+                            return;
+                          }
+                          consecutiveTransientErrors += 1;
+                          if (consecutiveTransientErrors <= 3 && Date.now() - startedAt < 5 * 60_000) {
+                            scheduleNextPoll(1200);
+                            return;
+                          }
+                          stopDesktopGooglePolling();
+                          setError(
+                            err instanceof Error
+                              ? err.message
+                              : 'Could not complete desktop Google Sign-In.',
+                          );
+                        }
+                      };
+
+                      scheduleNextPoll(850);
                     } catch (err) {
                       stopDesktopGooglePolling();
                       setError(

@@ -1514,7 +1514,10 @@ export function SetupGuidePage({
         </div>
 
         <div style={{ marginBottom: 12, fontSize: 13 }}>
-          <div><strong>Authorized Redirect URI for Google Cloud Console:</strong></div>
+          <div><strong>Control Plane Google Callback URI (hnmo.au Hub Relay):</strong></div>
+          <div className="dktx-hint" style={{ marginTop: 4 }}>
+            Unified Google Sign-In relays through <code>https://hnmo.au</code> with zero Google Cloud Console setup or local OAuth Client ID/Secret required. Pre-bind allowed <code>Google Email</code> addresses in <strong>Audit &amp; Security</strong> (or keep Local Break-Glass Admin Login active).
+          </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
             <code className="dktx-code">{setupStatus?.googleCallbackUri ?? `${currentBrowserOrigin}/api/auth/google/callback`}</code>
             <button

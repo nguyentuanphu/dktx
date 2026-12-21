@@ -127,11 +127,7 @@ Make sure **Tailscale** is signed in on both your Windows PC and Linux VPS, then
 
 1. Open **`https://<linux-vps>.<your-tailnet>.ts.net`** over **Mode T** (from your phone or home PC signed into Tailscale), or open your **Mode N** Cloudflare Access URL from any browser (no client apps needed).
 2. Complete Step 1 (**TOTP + Passkey**) and (if also using `HVR.exe` on your PC) update `HVR.exe` -> **Pairing Token & Origins...** so **Dashboard URL** points to `https://<linux-vps>.<your-tailnet>.ts.net` (with **Allow HTTPS Tailscale MagicDNS origins** checked), or keep `HVR.exe` on local `:3410` alongside the 24/7 VPS.
-3. *(Optional)* In Google Cloud Console -> OAuth 2.0 Web Client, authorize:
-   ```text
-   https://<linux-vps>.<your-tailnet>.ts.net/api/auth/google/callback
-   ```
-   Copy Client ID + Client Secret into HVR **Audit & Security** via `SafeSecretInput`, then bind your Google Email to your `Administrator` user.
+3. *(Optional)* In HVR **Audit & Security**, pre-bind your `Google Email` to your `Administrator` user (no Google Cloud Console app or per-host Client ID/Secret needed — HVR relays Google Sign-In through `https://hnmo.au` using the pinned `'hvr-auth'` Ed25519 key while keeping TOTP/Passkey 2FA and Local Break-Glass Admin Login active).
 4. In `dktx` **Oracle Accounts**, let `dktx` generate each OCI RSA API signing key pair internally (encrypting the private key inside `dktx`) and display **only the public key** *(**Coming in Code PR A**)*. In OCI Console for each tenancy, attach the Read-Only Policy and select **"Paste a public key"** (never click *"Generate key pair"* to download a key file to your PC). Sync inventory/quotas/costs starting in `Privilege Mode = read_only`, and use **Setup & Guide -> Auto-Discovery** to auto-link Tailscale IPs and connect HNMO AdminPanel & Bridge across all four realms (`S6.3`, `S9`, `Arena`, `Classic 0.97d`).
 5. **Mode T ACL Safety *(Coming in Code PR A)*:** Copy `dktx`'s generated ACL JSON (`tag:mgmt` owner-only, `tag:game` shared game ports only, default deny) into Tailscale Admin Console; supply an optional read-only Tailscale API token so `dktx` warns if `tag:mgmt` is exposed to non-owners.
 

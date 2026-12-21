@@ -21,12 +21,13 @@ import type {
   UsersRepository,
 } from '../db/repositories.js';
 
-// Fail-closed placeholder pins until the dedicated Hub 'hvr-auth' Ed25519 key is generated
-// on hnmo.au and its public key / keyId are committed here (separate from admin-auth, hub-link,
-// and the HVR release manifest key). Override cleanly in tests or host env via
-// DKTX_HUB_AUTH_KEY_ID + DKTX_HUB_AUTH_PUBLIC_KEY_PEM.
-export const PINNED_HVR_AUTH_KEY_ID = 'REPLACE_WITH_LIVE_HUB_HVR_AUTH_KEY_ID';
-export const PINNED_HVR_AUTH_PUBLIC_KEY_PEM = 'REPLACE_WITH_LIVE_HUB_HVR_AUTH_PUBLIC_KEY_PEM';
+// Dedicated Hub 'hvr-auth' Ed25519 key pinned for verifying signed identity assertions
+// from https://hnmo.au (separate from admin-auth, hub-link, and the HVR release manifest key).
+// Override in tests or host env via DKTX_HUB_AUTH_KEY_ID + DKTX_HUB_AUTH_PUBLIC_KEY_PEM.
+export const PINNED_HVR_AUTH_KEY_ID = 'ac1399b3b9595d3c';
+export const PINNED_HVR_AUTH_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAWBgI8rzrbv4iVlUrnVJ8niBXVzsVF4oHeVxnxnkd3hk=
+-----END PUBLIC KEY-----`;
 const PLACEHOLDER_MARKER = 'REPLACE_WITH_LIVE_HUB';
 
 export const KV_GOOGLE_ENABLED = 'auth.google.enabled';
@@ -685,6 +686,9 @@ export function verifyHubIdentityAssertion(
     throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion missing exp.');
   }
 
+  if (claims.iat > nowSec + 30) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion issued in the future (iat).');
+  }
   if (nowSec + 30 < claims.nbf) {
     throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion is not yet valid (nbf).');
   }

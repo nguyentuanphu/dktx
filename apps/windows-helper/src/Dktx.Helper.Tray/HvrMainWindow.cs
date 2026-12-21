@@ -46,6 +46,7 @@ internal sealed class HvrMainWindow : Form
     private readonly Button _languageButton;
     private readonly ToolTip _toolTip;
     private readonly Panel _overlayPanel;
+    private readonly FlowLayoutPanel _overlayStack;
     private readonly Label _overlayTitleLabel;
     private readonly Label _overlayDetailLabel;
     private readonly Button _overlayBrowserButton;
@@ -68,6 +69,8 @@ internal sealed class HvrMainWindow : Form
     private int _appliedDpi = 96;
     private Font? _toolbarButtonFont;
     private Font? _statusLabelFont;
+    private Font? _overlayTitleFont;
+    private Font? _overlayDetailFont;
 
     public HvrMainWindow(
         string webViewDataDir,
@@ -197,7 +200,7 @@ internal sealed class HvrMainWindow : Form
             Visible = true,
         };
 
-        var overlayStack = new FlowLayoutPanel
+        _overlayStack = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -206,22 +209,24 @@ internal sealed class HvrMainWindow : Form
             MaximumSize = new Size(760, 0),
         };
 
+        _overlayTitleFont = new Font("Segoe UI", 16f, FontStyle.Bold, GraphicsUnit.Point);
         _overlayTitleLabel = new Label
         {
             AutoSize = true,
             UseCompatibleTextRendering = false,
             MaximumSize = new Size(740, 0),
-            Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+            Font = _overlayTitleFont,
             ForeColor = Color.White,
             Margin = new Padding(0, 0, 0, 12),
         };
 
+        _overlayDetailFont = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Point);
         _overlayDetailLabel = new Label
         {
             AutoSize = true,
             UseCompatibleTextRendering = false,
             MaximumSize = new Size(740, 0),
-            Font = new Font("Segoe UI", 10.5f, FontStyle.Regular),
+            Font = _overlayDetailFont,
             ForeColor = Color.FromArgb(203, 213, 225),
             Margin = new Padding(0, 0, 0, 18),
         };
@@ -236,10 +241,10 @@ internal sealed class HvrMainWindow : Form
             }
         };
 
-        overlayStack.Controls.Add(_overlayTitleLabel);
-        overlayStack.Controls.Add(_overlayDetailLabel);
-        overlayStack.Controls.Add(_overlayBrowserButton);
-        _overlayPanel.Controls.Add(overlayStack);
+        _overlayStack.Controls.Add(_overlayTitleLabel);
+        _overlayStack.Controls.Add(_overlayDetailLabel);
+        _overlayStack.Controls.Add(_overlayBrowserButton);
+        _overlayPanel.Controls.Add(_overlayStack);
 
         _contentHost.Controls.Add(_webView);
         _contentHost.Controls.Add(_overlayPanel);
@@ -259,6 +264,12 @@ internal sealed class HvrMainWindow : Form
     internal Label StatusLabel => _statusLabel;
     internal IReadOnlyList<Button> ToolbarButtons =>
         [_backButton, _reloadButton, _keysButton, _settingsButton, _browserButton, _languageButton];
+
+    internal FlowLayoutPanel OverlayStack => _overlayStack;
+
+    internal Label OverlayTitleLabel => _overlayTitleLabel;
+
+    internal Label OverlayDetailLabel => _overlayDetailLabel;
 
     public void SetLanguage(HvrUiLanguage language)
     {
@@ -284,10 +295,16 @@ internal sealed class HvrMainWindow : Form
 
         var oldBtnFont = _toolbarButtonFont;
         var oldStatusFont = _statusLabelFont;
+        var oldOverlayTitleFont = _overlayTitleFont;
+        var oldOverlayDetailFont = _overlayDetailFont;
         var newBtnFont = new Font("Segoe UI", 9.5f * fontMultiplier, FontStyle.Regular, GraphicsUnit.Point);
         var newStatusFont = new Font("Segoe UI", 9.25f * fontMultiplier, FontStyle.Regular, GraphicsUnit.Point);
+        var newOverlayTitleFont = new Font("Segoe UI", 16f * fontMultiplier, FontStyle.Bold, GraphicsUnit.Point);
+        var newOverlayDetailFont = new Font("Segoe UI", 10.5f * fontMultiplier, FontStyle.Regular, GraphicsUnit.Point);
         _toolbarButtonFont = newBtnFont;
         _statusLabelFont = newStatusFont;
+        _overlayTitleFont = newOverlayTitleFont;
+        _overlayDetailFont = newOverlayDetailFont;
 
         _topBar.SuspendLayout();
         try
@@ -322,6 +339,11 @@ internal sealed class HvrMainWindow : Form
                 ScalePx(6, pxScale));
             UpdateButtonMinimumBounds(_overlayBrowserButton, pxScale);
 
+            var overlayPad = ScalePx(36, pxScale);
+            _overlayPanel.Padding = new Padding(overlayPad);
+            _overlayTitleLabel.Font = newOverlayTitleFont;
+            _overlayDetailLabel.Font = newOverlayDetailFont;
+
             _statusLabel.Font = newStatusFont;
             _statusLabel.Padding = new Padding(
                 ScalePx(4, pxScale),
@@ -350,6 +372,14 @@ internal sealed class HvrMainWindow : Form
         {
             oldStatusFont?.Dispose();
         }
+        if (!ReferenceEquals(oldOverlayTitleFont, newOverlayTitleFont))
+        {
+            oldOverlayTitleFont?.Dispose();
+        }
+        if (!ReferenceEquals(oldOverlayDetailFont, newOverlayDetailFont))
+        {
+            oldOverlayDetailFont?.Dispose();
+        }
     }
 
     internal void RefreshToolbarLayout()
@@ -358,7 +388,15 @@ internal sealed class HvrMainWindow : Form
         var availWidth = Math.Max(200, ClientSize.Width > 0 ? ClientSize.Width : Size.Width);
         _topBar.MaximumSize = new Size(availWidth, 0);
         _statusLabel.MaximumSize = new Size(Math.Max(160, availWidth - _topBar.Padding.Horizontal - 8), 0);
+
+        var overlayAvailWidth = Math.Clamp(availWidth - _overlayPanel.Padding.Horizontal - 16, 260, 1080);
+        _overlayStack.MaximumSize = new Size(overlayAvailWidth, 0);
+        _overlayTitleLabel.MaximumSize = new Size(overlayAvailWidth, 0);
+        _overlayDetailLabel.MaximumSize = new Size(overlayAvailWidth, 0);
+
         _topBar.PerformLayout();
+        _overlayStack.PerformLayout();
+        _overlayPanel.PerformLayout();
         PerformLayout();
     }
 
@@ -397,6 +435,8 @@ internal sealed class HvrMainWindow : Form
         {
             _toolbarButtonFont?.Dispose();
             _statusLabelFont?.Dispose();
+            _overlayTitleFont?.Dispose();
+            _overlayDetailFont?.Dispose();
             _toolTip.Dispose();
         }
         base.Dispose(disposing);

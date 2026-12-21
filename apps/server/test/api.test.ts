@@ -28,7 +28,8 @@ import type {
 import { createApp, type DktxAppContext } from '../src/app.js';
 import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
-import { computeTotpCode } from '../src/security/auth.js';
+import { computeTotpCode, hashPassword } from '../src/security/auth.js';
+import { PINNED_HVR_AUTH_KEY_ID } from '../src/security/googleAuth.js';
 import {
   applyLinuxServerUpdate,
   computeKeyId,
@@ -1720,6 +1721,19 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
         } else if (code === 'code-future-nbf') {
           const future = Math.floor(Date.now() / 1000) + 600;
           envelope = buildSignedHubEnvelope({ iat: future, nbf: future, exp: future + 120 });
+        } else if (code === 'code-future-iat') {
+          const now = Math.floor(Date.now() / 1000);
+          envelope = buildSignedHubEnvelope({ iat: now + 300, nbf: now, exp: now + 360 });
+        } else if (code === 'code-bylogin') {
+          envelope = buildSignedHubEnvelope({
+            sub: 'google-sub-bylogin-1',
+            email: 'fallback-login@example.com',
+          });
+        } else if (code === 'code-nontotp-viewer') {
+          envelope = buildSignedHubEnvelope({
+            sub: 'google-sub-viewer-nontotp',
+            email: 'viewer-nontotp@example.com',
+          });
         } else if (code === 'code-missing-jti') {
           envelope = buildSignedHubEnvelope({ jti: '' });
         } else {
@@ -1854,12 +1868,24 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
   });
 
   it('enforces Hub Ed25519 key pinning, fail-closed negative controls, PKCE relay, desktop handoff, and mandatory TOTP MFA', async () => {
-    // 0. Placeholder (unpinned) default Control Plane fails closed until live Hub key is pinned
+    // 0. Default Control Plane compiles the live pinned Hub 'hvr-auth' Ed25519 key, while placeholder overrides still fail closed
+    assert.equal(PINNED_HVR_AUTH_KEY_ID, 'ac1399b3b9595d3c');
+    const defaultPinDir = mkdtempSync(join(tmpdir(), 'dktx-defaultpin-test-'));
     const unpinnedDir = mkdtempSync(join(tmpdir(), 'dktx-unpinned-test-'));
     const prevKeyId = process.env.DKTX_HUB_AUTH_KEY_ID;
     const prevPub = process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM;
     delete process.env.DKTX_HUB_AUTH_KEY_ID;
     delete process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM;
+    const defaultPinCtx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: defaultPinDir,
+      dbPath: join(defaultPinDir, 'dktx.sqlite'),
+      masterKeyPath: join(defaultPinDir, 'master.key'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost:3410',
+      cookieSecure: false,
+    });
     const unpinnedCtx = createApp({
       host: '127.0.0.1',
       port: 0,
@@ -1869,8 +1895,25 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       rpId: 'localhost',
       rpOrigin: 'http://localhost:3410',
       cookieSecure: false,
+      hubAuthKeyId: 'REPLACE_WITH_LIVE_HUB_HVR_AUTH_KEY_ID',
+      hubAuthPublicKeyPem: 'REPLACE_WITH_LIVE_HUB_HVR_AUTH_PUBLIC_KEY_PEM',
     });
     try {
+      await new Promise<void>((resolve) => defaultPinCtx.server.listen(0, '127.0.0.1', resolve));
+      const dPort = (defaultPinCtx.server.address() as { port: number }).port;
+      const dUrl = `http://127.0.0.1:${dPort}`;
+      const dCfg = await apiRequest<{
+        enabled: boolean;
+        ready: boolean;
+        keyPinned: boolean;
+        keyId: string | null;
+      }>(dUrl, '/api/auth/google/config');
+      assert.equal(dCfg.status, 200);
+      assert.equal(dCfg.data.enabled, true);
+      assert.equal(dCfg.data.keyPinned, true);
+      assert.equal(dCfg.data.ready, true);
+      assert.equal(dCfg.data.keyId, 'ac1399b3b9595d3c');
+
       await new Promise<void>((resolve) => unpinnedCtx.server.listen(0, '127.0.0.1', resolve));
       const uPort = (unpinnedCtx.server.address() as { port: number }).port;
       const uUrl = `http://127.0.0.1:${uPort}`;
@@ -1889,7 +1932,9 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     } finally {
       if (prevKeyId !== undefined) process.env.DKTX_HUB_AUTH_KEY_ID = prevKeyId;
       if (prevPub !== undefined) process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM = prevPub;
+      await defaultPinCtx.close();
       await unpinnedCtx.close();
+      rmSync(defaultPinDir, { recursive: true, force: true });
       rmSync(unpinnedDir, { recursive: true, force: true });
     }
 
@@ -1918,6 +1963,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     // Toggle off -> 400 on /start, toggle back on via Step-Up 2FA (no clientId/clientSecret required)
     const cfgAdmin = await makeAdminWithTotp(adminJar, adminWallet, 'cfgadmin');
     const secAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'secadmin');
+    const extraAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'extraadmin');
     const disableCfg = await apiRequest<{ enabled: boolean; ready: boolean }>(
       baseUrl,
       '/api/auth/google/config',
@@ -2026,13 +2072,13 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     // 3. Create pre-bound Operator user -> pin googleSub on first verified Hub assertion -> require TOTP MFA
     const createOp = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/users', {
       method: 'POST',
-      jar: cfgAdmin.jar,
+      jar: extraAdmin.jar,
       body: {
         loginName: 'googleop',
         password: 'OperatorPass!2026',
         role: 'Operator',
         googleEmail: 'operator-google@example.com',
-        stepUp: { totpCode: cfgAdmin.wallet.nextCode() },
+        stepUp: { totpCode: extraAdmin.wallet.nextCode() },
       },
     });
     assert.equal(createOp.status, 201);
@@ -2089,6 +2135,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       ['code-unverified-email', '/?google_error=token_invalid'],
       ['code-expired', '/?google_error=token_invalid'],
       ['code-future-nbf', '/?google_error=token_invalid'],
+      ['code-future-iat', '/?google_error=token_invalid'],
       ['code-signin-refused', '/?google_error=signin_refused'],
       ['code-account-disabled', '/?google_error=account_disabled'],
       ['code-bad-origin', '/?google_error=bad_origin'],
@@ -2222,6 +2269,175 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     );
     assert.equal(meAfterMfa.status, 200);
     assert.equal(meAfterMfa.data.authenticated, true);
+
+    // 7. byLogin email fallback pinning (legacy user with email loginName and unset googleEmail) + non-TOTP desktop completion + desktop error propagation
+    const createdFallback = ctx.repos.users.create({
+      loginName: 'fallback-login@example.com',
+      passwordHash: hashPassword('FallbackPass!2026'),
+      role: 'Viewer',
+    });
+    const fallbackUserId = createdFallback.id;
+
+    const byLoginFlow = await runHubRelayCallback(
+      (s) => `code=code-bylogin&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(byLoginFlow.location, '/');
+    const byLoginMe = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
+      baseUrl,
+      '/api/auth/me',
+      { jar: byLoginFlow.jar },
+    );
+    assert.equal(byLoginMe.status, 200);
+    assert.equal(byLoginMe.data.authenticated, true);
+    assert.equal(byLoginMe.data.user.loginName, 'fallback-login@example.com');
+    assert.equal(byLoginMe.data.user.hasGoogleLinked, true);
+    assert.equal(byLoginMe.data.user.googleEmail, 'fallback-login@example.com');
+
+    // Non-TOTP Viewer desktop handoff returns authenticated + session directly
+    const finalAdmin = await makeAdminWithTotp(extraAdmin.jar, extraAdmin.wallet, 'finaladmin');
+    const createNonTotp = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/users', {
+      method: 'POST',
+      jar: finalAdmin.jar,
+      body: {
+        loginName: 'nontotpviewer',
+        password: 'ViewerPass!2026',
+        role: 'Viewer',
+        googleEmail: 'viewer-nontotp@example.com',
+        stepUp: { totpCode: finalAdmin.wallet.nextCode() },
+      },
+    });
+    assert.equal(createNonTotp.status, 201);
+
+    const nonTotpJar = new CookieJar();
+    const nonTotpStart = await apiRequest<{ state: string; pollToken: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-start',
+      { method: 'POST', jar: nonTotpJar, body: {} },
+    );
+    assert.equal(nonTotpStart.status, 200);
+    const nonTotpSysJar = new CookieJar();
+    const nonTotpLaunch = await fetch(
+      `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(nonTotpStart.data.state)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(nonTotpLaunch.status, 302);
+    const nonTotpLaunchCookies =
+      typeof (nonTotpLaunch.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (nonTotpLaunch.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [];
+    nonTotpSysJar.capture(nonTotpLaunchCookies);
+    const nonTotpHubLoc = new URL(nonTotpLaunch.headers.get('location')!);
+    lastAuthNonce = nonTotpHubLoc.searchParams.get('nonce')!;
+    lastAuthCallback = nonTotpHubLoc.searchParams.get('callback')!;
+    (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+      lastAuthNonce,
+      nonTotpHubLoc.searchParams.get('code_challenge')!,
+    );
+    const nonTotpCb = await fetch(
+      `${baseUrl}/api/auth/google/callback?code=code-nontotp-viewer&state=${encodeURIComponent(nonTotpStart.data.state)}`,
+      { headers: { Cookie: nonTotpSysJar.header() }, redirect: 'manual' },
+    );
+    assert.equal(nonTotpCb.status, 200);
+    const nonTotpPoll = await apiRequest<{ status: string; user?: UserProfile }>(
+      baseUrl,
+      '/api/auth/google/desktop-complete',
+      {
+        method: 'POST',
+        jar: nonTotpJar,
+        body: { state: nonTotpStart.data.state, pollToken: nonTotpStart.data.pollToken },
+      },
+    );
+    assert.equal(nonTotpPoll.status, 200);
+    assert.equal(nonTotpPoll.data.status, 'authenticated');
+    assert.equal(nonTotpPoll.data.user?.loginName, 'nontotpviewer');
+    const nonTotpMe = await apiRequest<{ authenticated: boolean }>(baseUrl, '/api/auth/me', {
+      jar: nonTotpJar,
+    });
+    assert.equal(nonTotpMe.data.authenticated, true);
+
+    // Desktop callback error propagation
+    const errDeskJar = new CookieJar();
+    const errDeskStart = await apiRequest<{ state: string; pollToken: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-start',
+      { method: 'POST', jar: errDeskJar, body: {} },
+    );
+    assert.equal(errDeskStart.status, 200);
+    const errSysJar = new CookieJar();
+    const errLaunch = await fetch(
+      `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(errDeskStart.data.state)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(errLaunch.status, 302);
+    const errLaunchCookies =
+      typeof (errLaunch.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (errLaunch.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [];
+    errSysJar.capture(errLaunchCookies);
+    const errHubLoc = new URL(errLaunch.headers.get('location')!);
+    lastAuthNonce = errHubLoc.searchParams.get('nonce')!;
+    lastAuthCallback = errHubLoc.searchParams.get('callback')!;
+    (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+      lastAuthNonce,
+      errHubLoc.searchParams.get('code_challenge')!,
+    );
+    const errCb = await fetch(
+      `${baseUrl}/api/auth/google/callback?code=code-signin-refused&state=${encodeURIComponent(errDeskStart.data.state)}`,
+      { headers: { Cookie: errSysJar.header() }, redirect: 'manual' },
+    );
+    assert.equal(errCb.status, 400);
+    const errPoll = await apiRequest<{ status: string; error?: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-complete',
+      {
+        method: 'POST',
+        jar: errDeskJar,
+        body: { state: errDeskStart.data.state, pollToken: errDeskStart.data.pollToken },
+      },
+    );
+    assert.equal(errPoll.status, 200);
+    assert.equal(errPoll.data.status, 'error');
+    assert.equal(errPoll.data.error, 'signin_refused');
+
+    // 8. pinGoogleSub mismatch changes === 0 guard, DELETE /api/auth/google/link, and PATCH /api/users/:id clearGoogle
+    const conflictPin = ctx.repos.users.pinGoogleSub(
+      fallbackUserId,
+      'google-sub-mismatched-attacker',
+      'fallback-login@example.com',
+    );
+    assert.equal(conflictPin, null);
+
+    const unlinkBadStepUp = await apiRequest(baseUrl, '/api/auth/google/link', {
+      method: 'DELETE',
+      jar: opCookieJar,
+      body: { stepUp: { totpCode: '000000' } },
+    });
+    assert.equal(unlinkBadStepUp.status, 403);
+
+    const unlinkOk = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/auth/google/link', {
+      method: 'DELETE',
+      jar: opCookieJar,
+      body: { stepUp: { totpCode: opWallet.nextCode() } },
+    });
+    assert.equal(unlinkOk.status, 200);
+    assert.equal(unlinkOk.data.user.hasGoogleLinked, false);
+    assert.equal(unlinkOk.data.user.googleEmail, null);
+
+    const clearAdminRes = await apiRequest<{ user: UserProfile }>(
+      baseUrl,
+      `/api/users/${encodeURIComponent(fallbackUserId)}`,
+      {
+        method: 'PATCH',
+        jar: finalAdmin.jar,
+        body: {
+          clearGoogle: true,
+          stepUp: { totpCode: finalAdmin.wallet.nextCode() },
+        },
+      },
+    );
+    assert.equal(clearAdminRes.status, 200);
+    assert.equal(clearAdminRes.data.user.hasGoogleLinked, false);
+    assert.equal(clearAdminRes.data.user.googleEmail, null);
   });
 });
 
