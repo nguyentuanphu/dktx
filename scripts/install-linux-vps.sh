@@ -22,10 +22,11 @@ SETUP_TOKEN_FILE="$KEYS_DIR/bootstrap.token"
 ENV_FILE="$ENV_DIR/dktx.env"
 CADDY_CERT_DIR="/etc/caddy/certs"
 PINNED_NODE_VERSION="v24.24.0"
-PINNED_NODE_SHA256_X64="da6b2823d4f2684b95e1073151cb21f7efa3ecacf03f0f0a7b179fc7f69cc0de"
-PINNED_NODE_SHA256_ARM64="a52f3773e53542a2f0f22934dcc262b93bb78007ce60d381188928dea4f5d5ad"
+PINNED_NODE_SHA256_X64="e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
+PINNED_NODE_SHA256_ARM64="1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
 PORT="${PORT:-3001}"
 SKIP_PKG_INSTALL="${DKTX_SKIP_PKG_INSTALL:-0}"
+FORCE_PINNED_NODE="${DKTX_FORCE_PINNED_NODE:-0}"
 
 OS_ID=""
 OS_LIKE=""
@@ -61,19 +62,28 @@ install_node24_if_needed() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
     apt-get install -y ca-certificates curl xz-utils tar
-    local distro_ver
-    distro_ver="$(apt-cache policy nodejs 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | sed 's/^[0-9]*://' | cut -d. -f1 || true)"
-    if [ -n "$distro_ver" ] && [ "$distro_ver" -ge 24 ] 2>/dev/null; then
-      apt-get install -y nodejs
-      return 0
+    if [ "$FORCE_PINNED_NODE" != "1" ]; then
+      local distro_ver
+      distro_ver="$(apt-cache policy nodejs 2>/dev/null | awk '/Candidate:/ {print $2; exit}' | sed 's/^[0-9]*://' | cut -d. -f1 || true)"
+      if [ -n "$distro_ver" ] && [ "$distro_ver" -ge 24 ] 2>/dev/null; then
+        apt-get install -y nodejs
+        return 0
+      fi
     fi
   elif [ "$OS_ID" = "ol" ] || [ "$OS_ID" = "rhel" ] || [ "$OS_ID" = "rocky" ] || [ "$OS_ID" = "almalinux" ] || echo "$OS_LIKE" | grep -qiE "rhel|fedora"; then
-    dnf install -y ca-certificates curl xz tar
-    local rpm_ver
-    rpm_ver="$(dnf -q list available nodejs 2>/dev/null | awk 'NR>1 && $1 ~ /^nodejs\./ {print $2; exit}' | cut -d: -f2 | cut -d. -f1 || true)"
-    if [ -n "$rpm_ver" ] && [ "$rpm_ver" -ge 24 ] 2>/dev/null; then
-      dnf install -y nodejs
-      return 0
+    local rpm_pkgs="ca-certificates xz tar shadow-utils"
+    if ! command -v curl >/dev/null 2>&1; then
+      rpm_pkgs="$rpm_pkgs curl-minimal"
+    fi
+    # shellcheck disable=SC2086
+    dnf install -y $rpm_pkgs
+    if [ "$FORCE_PINNED_NODE" != "1" ]; then
+      local rpm_ver
+      rpm_ver="$(dnf -q list available nodejs 2>/dev/null | awk 'NR>1 && $1 ~ /^nodejs\./ {print $2; exit}' | cut -d: -f2 | cut -d. -f1 || true)"
+      if [ -n "$rpm_ver" ] && [ "$rpm_ver" -ge 24 ] 2>/dev/null; then
+        dnf install -y nodejs
+        return 0
+      fi
     fi
   else
     echo "Unsupported OS '$OS_ID' for automatic Node.js 24 package checks. Install Node.js >= 24 manually and re-run." >&2
@@ -121,7 +131,7 @@ install_caddy_if_needed() {
   echo "Installing Caddy (for automatic Tailscale *.ts.net HTTPS certificates)..."
   if [ "$OS_ID" = "ubuntu" ] || [ "$OS_ID" = "debian" ] || echo "$OS_LIKE" | grep -qi "debian"; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl || true
+    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg || true
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
     chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
@@ -159,7 +169,11 @@ fi
 
 if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
   mkdir -p "$INSTALL_DIR"
-  tar -C "$SOURCE_DIR" --exclude='./node_modules' --exclude='./.git' --exclude='./data' -cf - . | tar -C "$INSTALL_DIR" -xf -
+  if [ -f "$SOURCE_DIR/apps/server/dist/src/index.js" ] && [ -f "$SOURCE_DIR/apps/web/dist/index.html" ] && [ -d "$SOURCE_DIR/node_modules/@dktx/shared" ]; then
+    tar -C "$SOURCE_DIR" --exclude='./.git' --exclude='./data' -cf - . | tar -C "$INSTALL_DIR" -xf -
+  else
+    tar -C "$SOURCE_DIR" --exclude='./node_modules' --exclude='./.git' --exclude='./data' -cf - . | tar -C "$INSTALL_DIR" -xf -
+  fi
 fi
 
 cd "$INSTALL_DIR"
@@ -174,9 +188,13 @@ fi
 
 # Keep master.key in $KEYS_DIR (kept apart from $DATA_DIR) so backing up or copying
 # the data folder alone does not include the encrypted vault key.
+# /etc/dktx ($ENV_DIR) is 0750 root:dktx so User=dktx can traverse into $KEYS_DIR (0700 dktx:dktx)
+# while dktx.env stays 0600 root:root.
 mkdir -p "$DATA_DIR" "$ENV_DIR" "$KEYS_DIR"
+chown root:dktx "$ENV_DIR"
+chmod 750 "$ENV_DIR"
 chown -R dktx:dktx "$DATA_DIR" "$INSTALL_DIR" "$KEYS_DIR"
-chmod 700 "$DATA_DIR" "$ENV_DIR" "$KEYS_DIR"
+chmod 700 "$DATA_DIR" "$KEYS_DIR"
 
 if [ ! -f "$MASTER_KEY_FILE" ]; then
   (
@@ -299,7 +317,13 @@ EOF
   systemctl reload caddy || systemctl restart caddy || true
 fi
 
-sleep 1
+for _attempt in $(seq 1 15); do
+  if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null
 echo ""
 echo "=== dktx installed and running ==="

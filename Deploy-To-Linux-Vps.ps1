@@ -1,7 +1,9 @@
 param(
   [string]$VpsHost = '',
   [string]$SshUser = 'ubuntu',
-  [int]$SshPort = 22
+  [int]$SshPort = 22,
+  [string]$PrebuiltTarball = '',
+  [switch]$SourceOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,10 +55,53 @@ if (-not (Test-PrivateMeshHost $VpsHost)) {
 }
 
 $bundlePath = Join-Path $env:TEMP ("dktx-deploy-" + [guid]::NewGuid().ToString() + '.tar.gz')
+$deleteBundleOnExit = $true
 try {
-  Write-Host 'Packing dktx source bundle cleanly (excluding node_modules, .git, secrets, local data)...' -ForegroundColor Yellow
-  & tar --exclude='./node_modules' --exclude='./*/node_modules' --exclude='./*/*/node_modules' --exclude='./.git' --exclude='./data' --exclude='./dist' --exclude='./dist-test' --exclude='*.sqlite*' --exclude='.env' -czf $bundlePath .
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $localReleaseTar = Join-Path $RepoRoot 'dist\release\HVR-linux-control-plane.tar.gz'
+  $siblingReleaseTar = Join-Path $RepoRoot 'HVR-linux-control-plane.tar.gz'
+  $isPackagedReleaseDir = (
+    (Test-Path (Join-Path $RepoRoot 'apps\server\dist\src\index.js')) -and
+    (Test-Path (Join-Path $RepoRoot 'apps\web\dist\index.html')) -and
+    (Test-Path (Join-Path $RepoRoot 'node_modules\@dktx\shared')) -and
+    -not (Test-Path (Join-Path $RepoRoot 'apps\web\src\App.tsx'))
+  )
+  $isBuiltDevCheckout = (
+    (Test-Path (Join-Path $RepoRoot 'apps\server\dist\src\index.js')) -and
+    (Test-Path (Join-Path $RepoRoot 'apps\web\dist\index.html')) -and
+    (Test-Path (Join-Path $RepoRoot 'scripts\package-hvr-release.mjs'))
+  )
+
+  if (-not [string]::IsNullOrWhiteSpace($PrebuiltTarball)) {
+    if (-not (Test-Path $PrebuiltTarball)) {
+      throw "Specified -PrebuiltTarball not found: $PrebuiltTarball"
+    }
+    $bundlePath = (Resolve-Path $PrebuiltTarball).Path
+    $deleteBundleOnExit = $false
+    Write-Host "Using specified prebuilt tarball '$bundlePath' (skipping npm ci on VPS)..." -ForegroundColor Yellow
+  } elseif (-not $SourceOnly -and (Test-Path $siblingReleaseTar)) {
+    $bundlePath = $siblingReleaseTar
+    $deleteBundleOnExit = $false
+    Write-Host 'Using sibling prebuilt HVR-linux-control-plane.tar.gz (skipping npm ci on VPS)...' -ForegroundColor Yellow
+  } elseif (-not $SourceOnly -and $isPackagedReleaseDir) {
+    Write-Host 'Packing prebuilt HVR Control Plane & bundled production node_modules (skipping npm ci on VPS)...' -ForegroundColor Yellow
+    & tar --exclude='./.git' --exclude='./data' --exclude='*.sqlite*' --exclude='.env' --exclude='./HVR.exe' --exclude='./WebView2Loader.dll' --exclude='./Start-Dktx-Local.*' -czf $bundlePath .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  } elseif (-not $SourceOnly -and $isBuiltDevCheckout -and (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Host 'Staging lean prebuilt HVR-linux-control-plane.tar.gz locally (skipping npm ci on VPS)...' -ForegroundColor Yellow
+    $stageOut = Join-Path $env:TEMP ("dktx-linux-stage-" + [guid]::NewGuid().ToString())
+    & node (Join-Path $RepoRoot 'scripts\package-hvr-release.mjs') --linux-only --out $stageOut
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Copy-Item -Path (Join-Path $stageOut 'HVR-linux-control-plane.tar.gz') -Destination $bundlePath -Force
+    Remove-Item -Path $stageOut -Recurse -Force -ErrorAction SilentlyContinue
+  } elseif (-not $SourceOnly -and (Test-Path $localReleaseTar)) {
+    $bundlePath = $localReleaseTar
+    $deleteBundleOnExit = $false
+    Write-Host 'Using existing dist/release/HVR-linux-control-plane.tar.gz (skipping npm ci on VPS)...' -ForegroundColor Yellow
+  } else {
+    Write-Host 'Packing dktx source bundle cleanly (excluding node_modules, .git, secrets, local data)...' -ForegroundColor Yellow
+    & tar --exclude='./node_modules' --exclude='./*/node_modules' --exclude='./*/*/node_modules' --exclude='./.git' --exclude='./data' --exclude='./dist' --exclude='./dist-test' --exclude='*.sqlite*' --exclude='.env' -czf $bundlePath .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  }
 
   $expectedSha = (Get-FileHash -Path $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
   $remoteTarget = "$SshUser@$VpsHost"
@@ -93,5 +138,7 @@ try {
   Write-Host '=== Deployment Finished! ===' -ForegroundColor Cyan
   Write-Host 'Open the printed https://*.ts.net URL in your browser (PC or phone connected to Tailscale).' -ForegroundColor Green
 } finally {
-  Remove-Item -Path $bundlePath -Force -ErrorAction SilentlyContinue
+  if ($deleteBundleOnExit) {
+    Remove-Item -Path $bundlePath -Force -ErrorAction SilentlyContinue
+  }
 }

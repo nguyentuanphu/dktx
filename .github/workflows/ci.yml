@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -48,6 +48,42 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+  linux-arm64-smoke:
+    name: Linux ARM64 Control Plane & Installer Smoke (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies, build & package prebuilt Linux Control Plane tarball
+        run: |
+          npm ci
+          npm run build
+          node scripts/package-hvr-release.mjs --linux-only --commit "${{ github.sha }}"
+
+      - name: Upload short-lived HVR Linux Control Plane artifact (PR or gated release only)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: HVR-linux-control-plane
+          path: dist/release/HVR-linux-control-plane.tar.gz
+          retention-days: 1
+
+      - name: Smoke test install-linux-vps.sh on Ubuntu 24.04 ARM64 VM (Node SHA-256 + Caddy + systemd + /health)
+        run: bash scripts/ci-smoke-linux-vps.sh --mode vm --tarball dist/release/HVR-linux-control-plane.tar.gz
+
+      - name: Container smoke test across Ubuntu 22.04, Debian 12, and Oracle Linux 8/9 (linux/arm64)
+        run: |
+          for img in ubuntu:22.04 debian:bookworm-slim oraclelinux:9 oraclelinux:8; do
+            bash scripts/ci-smoke-linux-vps.sh --mode container --image "$img" --tarball dist/release/HVR-linux-control-plane.tar.gz
+          done
 
   windows-helper:
     name: Windows Helper (.NET 10, ${{ matrix.os }})
@@ -107,8 +143,8 @@ jobs:
 
   release-r2:
     name: Package & Publish HVR to Cloudflare R2 + Hub
-    needs: [node-workspace, windows-helper]
-    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')) && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' }}
+    needs: [node-workspace, windows-helper, linux-arm64-smoke]
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')) && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' && needs.linux-arm64-smoke.result == 'success' }}
     environment: hvr-release
     permissions:
       contents: read

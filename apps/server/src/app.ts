@@ -186,7 +186,7 @@ export function createApp(
     next(err);
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get(['/api/health', '/health'], (_req, res) => {
     res.json({
       ok: true,
       service: 'dktx-control-plane',

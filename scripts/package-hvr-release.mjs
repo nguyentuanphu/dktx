@@ -22,7 +22,9 @@ function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg.startsWith('--') && i + 1 < argv.length) {
+    if (arg === '--linux-only') {
+      out['linux-only'] = true;
+    } else if (arg.startsWith('--') && i + 1 < argv.length) {
       out[arg.slice(2)] = argv[i + 1];
       i++;
     }
@@ -128,11 +130,12 @@ function main() {
   if (!/^\d+\.\d+\.\d+$/.test(tag)) {
     throw new Error(`Invalid release tag "${tag}". Expected SemVer like 0.2.0.`);
   }
+  const linuxOnly = Boolean(args['linux-only']);
   const commit = (args.commit || process.env.GITHUB_SHA || 'local').trim().slice(0, 40);
   const exePath = path.resolve(REPO_ROOT, args.exe || 'dist/HVR/HVR.exe');
   const outDir = path.resolve(REPO_ROOT, args.out || 'dist/release');
 
-  if (!fs.existsSync(exePath)) {
+  if (!linuxOnly && !fs.existsSync(exePath)) {
     throw new Error(`Single-file binary not found at ${exePath}. Run npm run helper:publish first.`);
   }
   for (const required of [
@@ -152,10 +155,12 @@ function main() {
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
-  const stageWin = path.join(outDir, '_stage_win');
   const stageLinux = path.join(outDir, '_stage_linux');
-  fs.mkdirSync(stageWin, { recursive: true });
   fs.mkdirSync(stageLinux, { recursive: true });
+  const stageWin = path.join(outDir, '_stage_win');
+  if (!linuxOnly) {
+    fs.mkdirSync(stageWin, { recursive: true });
+  }
 
   const versionJson = JSON.stringify(
     {
@@ -186,7 +191,8 @@ function main() {
     'apps/web/dist',
   ];
 
-  for (const stage of [stageWin, stageLinux]) {
+  const targetStages = linuxOnly ? [stageLinux] : [stageWin, stageLinux];
+  for (const stage of targetStages) {
     fs.writeFileSync(path.join(stage, 'VERSION'), `${tag}\n`, 'utf8');
     fs.writeFileSync(path.join(stage, 'version.json'), `${versionJson}\n`, 'utf8');
     for (const rel of commonFiles) {
@@ -199,43 +205,47 @@ function main() {
     stageProdNodeModules(stage, prodDepEntries);
   }
 
-  // Windows-only launcher & deploy helpers
-  for (const winRel of [
-    'Start-Dktx-Local.cmd',
-    'Start-Dktx-Local.ps1',
-    'Deploy-To-Linux-Vps.cmd',
-    'Deploy-To-Linux-Vps.ps1',
-  ]) {
-    const full = path.join(REPO_ROOT, winRel);
-    if (fs.existsSync(full)) copyTree(full, path.join(stageWin, winRel));
-  }
-  fs.copyFileSync(exePath, path.join(stageWin, 'HVR.exe'));
-  const loaderSibling = path.join(path.dirname(exePath), 'WebView2Loader.dll');
-  if (fs.existsSync(loaderSibling)) {
-    fs.copyFileSync(loaderSibling, path.join(stageWin, 'WebView2Loader.dll'));
-  }
-
-  const standaloneExe = path.join(outDir, 'HVR.exe');
-  const winZip = path.join(outDir, 'HVR-Windows-x64.zip');
   const linuxTar = path.join(outDir, 'HVR-linux-control-plane.tar.gz');
-
-  fs.copyFileSync(exePath, standaloneExe);
-  createZipArchive(stageWin, winZip);
   createTarGzArchive(stageLinux, linuxTar);
-
-  fs.rmSync(stageWin, { recursive: true, force: true });
   fs.rmSync(stageLinux, { recursive: true, force: true });
+
+  const assets = {
+    linuxTar: { file: 'HVR-linux-control-plane.tar.gz', ...sha256File(linuxTar) },
+  };
+
+  if (!linuxOnly) {
+    // Windows-only launcher & deploy helpers
+    for (const winRel of [
+      'Start-Dktx-Local.cmd',
+      'Start-Dktx-Local.ps1',
+      'Deploy-To-Linux-Vps.cmd',
+      'Deploy-To-Linux-Vps.ps1',
+    ]) {
+      const full = path.join(REPO_ROOT, winRel);
+      if (fs.existsSync(full)) copyTree(full, path.join(stageWin, winRel));
+    }
+    fs.copyFileSync(exePath, path.join(stageWin, 'HVR.exe'));
+    const loaderSibling = path.join(path.dirname(exePath), 'WebView2Loader.dll');
+    if (fs.existsSync(loaderSibling)) {
+      fs.copyFileSync(loaderSibling, path.join(stageWin, 'WebView2Loader.dll'));
+    }
+
+    const standaloneExe = path.join(outDir, 'HVR.exe');
+    const winZip = path.join(outDir, 'HVR-Windows-x64.zip');
+    fs.copyFileSync(exePath, standaloneExe);
+    createZipArchive(stageWin, winZip);
+    fs.rmSync(stageWin, { recursive: true, force: true });
+
+    assets.windowsExe = { file: 'HVR.exe', ...sha256File(standaloneExe) };
+    assets.windowsZip = { file: 'HVR-Windows-x64.zip', ...sha256File(winZip) };
+  }
 
   const meta = {
     version: tag,
     commit,
     releaseDate: new Date().toISOString().slice(0, 10),
     lockfileSha256: lockfileMeta.sha256,
-    assets: {
-      windowsExe: { file: 'HVR.exe', ...sha256File(standaloneExe) },
-      windowsZip: { file: 'HVR-Windows-x64.zip', ...sha256File(winZip) },
-      linuxTar: { file: 'HVR-linux-control-plane.tar.gz', ...sha256File(linuxTar) },
-    },
+    assets,
   };
   fs.writeFileSync(path.join(outDir, 'release-meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
   console.log(`Packaged HVR ${tag} into ${outDir}:`, meta.assets);
