@@ -48,6 +48,17 @@ function recordSingleUseAssertion(
   jti: string,
   nonce: string,
 ): boolean {
+  const assertionDigest = createHash('sha256').update(rawDigestInput).digest('hex');
+  const jtiKey = `jti:${createHash('sha256').update(jti.trim()).digest('hex')}`;
+  const nonceKey = `nonce:${createHash('sha256').update(nonce).digest('hex')}`;
+  if (
+    consumedAssertionDigests.has(assertionDigest) ||
+    consumedAssertionDigests.has(jtiKey) ||
+    consumedAssertionDigests.has(nonceKey)
+  ) {
+    return false;
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   if (consumedAssertionDigests.size > 1000) {
     for (const [k, exp] of consumedAssertionDigests) {
@@ -58,17 +69,6 @@ function recordSingleUseAssertion(
     const oldestKey = consumedAssertionDigests.keys().next().value;
     if (oldestKey === undefined) break;
     consumedAssertionDigests.delete(oldestKey);
-  }
-
-  const assertionDigest = createHash('sha256').update(rawDigestInput).digest('hex');
-  const jtiKey = `jti:${createHash('sha256').update(jti.trim()).digest('hex')}`;
-  const nonceKey = `nonce:${createHash('sha256').update(nonce).digest('hex')}`;
-  if (
-    consumedAssertionDigests.has(assertionDigest) ||
-    consumedAssertionDigests.has(jtiKey) ||
-    consumedAssertionDigests.has(nonceKey)
-  ) {
-    return false;
   }
 
   const expiry = Math.max(expSec + 60, nowSec + 300);
@@ -526,6 +526,7 @@ export async function exchangeHubAuthCode(
   }
 
   let res: Response;
+  let rawText: string;
   try {
     res = await fetch(runtime.exchangeUrl, {
       method: 'POST',
@@ -542,7 +543,11 @@ export async function exchangeHubAuthCode(
       }),
       signal: AbortSignal.timeout(8_000),
     });
+    rawText = await readBoundedExchangeText(res, MAX_EXCHANGE_RESPONSE_BYTES);
   } catch (err) {
+    if (err instanceof HubAuthExchangeError) {
+      throw err;
+    }
     throw new HubAuthExchangeError(
       'hub_unreachable',
       err instanceof Error
@@ -550,8 +555,6 @@ export async function exchangeHubAuthCode(
         : `Cannot reach ${runtime.hubOrigin}.`,
     );
   }
-
-  const rawText = await readBoundedExchangeText(res, MAX_EXCHANGE_RESPONSE_BYTES);
 
   let parsed: Record<string, unknown> = {};
   if (rawText.trim().length > 0) {

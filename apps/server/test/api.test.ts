@@ -32,6 +32,7 @@ import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode, hashPassword } from '../src/security/auth.js';
 import {
+  exchangeHubAuthCode,
   PINNED_HVR_AUTH_KEY_ID,
   resolveGoogleRuntimeConfig,
   resolveTrustedCallbackOrigin,
@@ -2073,7 +2074,9 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     const cfgAdmin = await makeAdminWithTotp(adminJar, adminWallet, 'cfgadmin');
     const secAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'secadmin');
     const extraAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'extraadmin');
-    const toggleAdmin = await makeAdminWithTotp(extraAdmin.jar, extraAdmin.wallet, 'toggleadmin');
+    const relayAdmin = await makeAdminWithTotp(extraAdmin.jar, extraAdmin.wallet, 'relayadmin');
+    const toggleAdmin = await makeAdminWithTotp(relayAdmin.jar, relayAdmin.wallet, 'toggleadmin');
+    const lateAdmin = await makeAdminWithTotp(relayAdmin.jar, relayAdmin.wallet, 'lateadmin');
 
     const initEnableCfg = await apiRequest<{ enabled: boolean; ready: boolean }>(
       baseUrl,
@@ -2527,19 +2530,34 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     assert.equal(readyPoll.data.status, 'mfa_required');
     assert.ok(webviewJar.get('dktx_google_mfa'));
 
+    // Typo TOTP retry must preserve approved tx.deviceLabel rather than accepting unverified body.deviceLabel
+    const mfaBadTry = await apiRequest(
+      baseUrl,
+      '/api/auth/google/mfa',
+      {
+        method: 'POST',
+        jar: webviewJar,
+        body: { totpCode: '000000', deviceLabel: 'Spoofed-Override' },
+      },
+    );
+    assert.equal(mfaBadTry.status, 401);
+
     const mfaRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
       baseUrl,
       '/api/auth/google/mfa',
       {
         method: 'POST',
         jar: webviewJar,
-        body: { totpCode: adminWallet.nextCode() },
+        body: { totpCode: adminWallet.nextCode(), deviceLabel: 'Spoofed-Override' },
       },
     );
     assert.equal(mfaRes.status, 200);
     assert.equal(mfaRes.data.authenticated, true);
     assert.equal(mfaRes.data.user.loginName, 'owneradmin');
     assert.equal(mfaRes.data.user.hasGoogleLinked, true);
+    const deskSessionList = ctx.repos.sessions.listByUserId(mfaRes.data.user.id);
+    assert.ok(deskSessionList.some((s) => s.deviceLabel === 'Owner-Workstation-HVR'));
+    assert.equal(deskSessionList.some((s) => s.deviceLabel === 'Spoofed-Override'), false);
 
     const meAfterMfa = await apiRequest<{ authenticated: boolean }>(
       baseUrl,
@@ -3005,6 +3023,169 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     assert.equal(preCancelCb.status, 400);
     const preCancelHtml = await preCancelCb.text();
     assert.match(preCancelHtml, /expired or was cancelled/i);
+
+    // sanitizeDeviceLabel strips Unicode control, zero-width, and bidi override characters
+    const bidiStart = await apiRequest<{ state: string; pollToken: string; deviceLabel: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-start',
+      { method: 'POST', body: { deviceLabel: 'PC\u061C\u202E\u200B\u2028\x07-Safe' } },
+    );
+    assert.equal(bidiStart.status, 200);
+    assert.equal(bidiStart.data.deviceLabel, 'PC-Safe');
+    await apiRequest(baseUrl, '/api/auth/google/desktop-cancel', {
+      method: 'POST',
+      body: { state: bidiStart.data.state, pollToken: bidiStart.data.pollToken },
+    });
+
+    // POST /api/auth/google/mfa refuses completion if admin unlinks Google mid-flight after desktop-complete
+    const ownerUser = ctx.repos.users.findByLoginName('owneradmin')!;
+    const revokeStart = await apiRequest<{ state: string; pollToken: string; userCode: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-start',
+      { method: 'POST', body: { deviceLabel: 'Revoke-Check-PC' } },
+    );
+    assert.equal(revokeStart.status, 200);
+    const revokeLaunch = await fetch(
+      `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(revokeStart.data.state)}`,
+      { redirect: 'manual' },
+    );
+    const revokeSysJar = new CookieJar();
+    revokeSysJar.capture(
+      typeof (revokeLaunch.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (revokeLaunch.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [],
+    );
+    const revokeHubLoc = new URL(revokeLaunch.headers.get('location')!);
+    lastAuthNonce = revokeHubLoc.searchParams.get('nonce')!;
+    lastAuthCallback = revokeHubLoc.searchParams.get('callback')!;
+    (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+      lastAuthNonce,
+      revokeHubLoc.searchParams.get('code_challenge')!,
+    );
+    const revokeCb = await fetch(
+      `${baseUrl}/api/auth/google/callback?code=code-admin-pkce&state=${encodeURIComponent(revokeStart.data.state)}`,
+      { headers: { Cookie: revokeSysJar.header() }, redirect: 'manual' },
+    );
+    revokeSysJar.capture(
+      typeof (revokeCb.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (revokeCb.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [],
+    );
+    const revokeCsrf = extractApproveCsrf(await revokeCb.text());
+    await fetch(`${baseUrl}/api/auth/google/desktop-approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: revokeSysJar.header(),
+        Origin: 'https://dktx.example.ts.net',
+      },
+      body: new URLSearchParams({
+        state: revokeStart.data.state,
+        csrfToken: revokeCsrf,
+        userCode: revokeStart.data.userCode,
+        decision: 'approve',
+      }).toString(),
+    });
+    const revokePollJar = new CookieJar();
+    const revokePoll = await apiRequest<{ status: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-complete',
+      {
+        method: 'POST',
+        jar: revokePollJar,
+        body: { state: revokeStart.data.state, pollToken: revokeStart.data.pollToken },
+      },
+    );
+    assert.equal(revokePoll.data.status, 'mfa_required');
+    // Unlink Google mid-flight before TOTP submit
+    const revokePatch = await apiRequest(baseUrl, `/api/users/${encodeURIComponent(ownerUser.id)}`, {
+      method: 'PATCH',
+      jar: lateAdmin.jar,
+      body: { clearGoogle: true, stepUp: { totpCode: lateAdmin.wallet.nextCode() } },
+    });
+    assert.equal(revokePatch.status, 200);
+    const mfaAfterRevoke = await apiRequest(baseUrl, '/api/auth/google/mfa', {
+      method: 'POST',
+      jar: revokePollJar,
+      body: { totpCode: '123456' },
+    });
+    assert.equal(mfaAfterRevoke.status, 403);
+
+    // PUT /api/auth/google/config resolves redirectUri from trusted request origin cleanly
+    const trustedCfgRes = await fetch(`${baseUrl}/api/auth/google/config`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: lateAdmin.jar.header(),
+        Origin: 'https://dktx.example.ts.net',
+      },
+      body: JSON.stringify({ enabled: true, stepUp: { totpCode: lateAdmin.wallet.nextCode() } }),
+    });
+    assert.equal(trustedCfgRes.status, 200);
+    const trustedCfgJson = (await trustedCfgRes.json()) as { redirectUri?: string; enabled?: boolean };
+    assert.equal(trustedCfgJson.enabled, true);
+    assert.equal(trustedCfgJson.redirectUri, 'https://dktx.example.ts.net/api/auth/google/callback');
+
+    // exchangeHubAuthCode bounds oversized Content-Length, streaming chunks (>8KB), and maps body TimeoutError to hub_unreachable
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response('ok', { status: 200, headers: { 'content-length': '99999' } })) as typeof fetch;
+      await assert.rejects(
+        () =>
+          exchangeHubAuthCode(badWindowRuntime, {
+            code: 'code-1',
+            callback: 'https://dktx.example.ts.net/api/auth/google/callback',
+            nonce: 'nonce-1234567890abcdef',
+            codeVerifier: 'verifier-1234567890abcdef',
+          }),
+        (err: unknown) => err instanceof Error && 'code' in err && (err as { code: string }).code === 'token_invalid',
+      );
+
+      globalThis.fetch = (async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(5000));
+              controller.enqueue(new Uint8Array(5000));
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      await assert.rejects(
+        () =>
+          exchangeHubAuthCode(badWindowRuntime, {
+            code: 'code-2',
+            callback: 'https://dktx.example.ts.net/api/auth/google/callback',
+            nonce: 'nonce-1234567890abcdef',
+            codeVerifier: 'verifier-1234567890abcdef',
+          }),
+        (err: unknown) => err instanceof Error && 'code' in err && (err as { code: string }).code === 'token_invalid',
+      );
+
+      globalThis.fetch = (async () =>
+        new Response(
+          new ReadableStream({
+            pull() {
+              throw new DOMException('The operation timed out.', 'TimeoutError');
+            },
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      await assert.rejects(
+        () =>
+          exchangeHubAuthCode(badWindowRuntime, {
+            code: 'code-3',
+            callback: 'https://dktx.example.ts.net/api/auth/google/callback',
+            nonce: 'nonce-1234567890abcdef',
+            codeVerifier: 'verifier-1234567890abcdef',
+          }),
+        (err: unknown) => err instanceof Error && 'code' in err && (err as { code: string }).code === 'hub_unreachable',
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

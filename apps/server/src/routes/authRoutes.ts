@@ -277,7 +277,7 @@ const DUMMY_PASSWORD_HASH = hashPassword('DummyFallbackPassword!2026');
 function sanitizeDeviceLabel(raw: unknown, userAgent: string): string {
   if (typeof raw === 'string') {
     const cleaned = raw
-      .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+      .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/g, '')
       .trim()
       .slice(0, 80);
     if (cleaned.length > 0) {
@@ -288,6 +288,22 @@ function sanitizeDeviceLabel(raw: unknown, userAgent: string): string {
   if (/Mac/i.test(userAgent)) return 'macOS Browser';
   if (/Linux/i.test(userAgent)) return 'Linux Browser';
   return 'Web Client';
+}
+
+function isUserGoogleLinkValid(
+  user: UserAuthRecord,
+  expectedSub: string | undefined,
+  expectedEmail: string | undefined,
+): boolean {
+  const cleanSub = (expectedSub ?? '').trim();
+  const cleanEmail = (expectedEmail ?? '').trim().toLowerCase();
+  if (!cleanSub || !cleanEmail) return false;
+  if (user.googleSub) {
+    return user.googleSub === cleanSub;
+  }
+  return Boolean(
+    user.googleEmail && user.googleEmail.trim().toLowerCase() === cleanEmail,
+  );
 }
 
 function extractClientChallenge(response: unknown): string | null {
@@ -1746,14 +1762,25 @@ export function createAuthRouter(
         return;
       }
 
+      const ua =
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent']
+          : '';
+      const webDeviceLabel = sanitizeDeviceLabel(undefined, ua);
+
       if (user.totpEnabled) {
         const mfaToken = generateRandomToken(24);
+        const expiresAtMs = Date.now() + 5 * 60_000;
         setChallenge(
           `gmfa:${mfaToken}`,
           {
             challenge: JSON.stringify({
               newlyPinned: lookup.newlyPinned,
               flow: 'hub_relay',
+              deviceLabel: webDeviceLabel,
+              googleSub: claims.sub,
+              verifiedEmail: claims.email,
+              expiresAtMs,
             }),
             userId: user.id,
             purpose: 'authenticate',
@@ -1774,16 +1801,12 @@ export function createAuthRouter(
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
-      const ua =
-        typeof req.headers['user-agent'] === 'string'
-          ? req.headers['user-agent']
-          : '';
       createIssuedSession(
         services,
         req,
         res,
         user.id,
-        sanitizeDeviceLabel(undefined, ua),
+        webDeviceLabel,
         false,
       );
 
@@ -1966,16 +1989,8 @@ export function createAuthRouter(
         return;
       }
 
-      const expectedSub = tx.googleSub ?? '';
-      const expectedEmail = (tx.verifiedEmail ?? '').trim().toLowerCase();
-      const subMatches = Boolean(currentUser.googleSub && expectedSub && currentUser.googleSub === expectedSub);
-      const emailMatches = Boolean(
-        !currentUser.googleSub &&
-          currentUser.googleEmail &&
-          expectedEmail &&
-          currentUser.googleEmail.trim().toLowerCase() === expectedEmail,
-      );
-      if (!subMatches && !emailMatches) {
+      const linkValid = isUserGoogleLinkValid(currentUser, tx.googleSub, tx.verifiedEmail);
+      if (!linkValid) {
         tx.status = 'error';
         tx.errorCode = 'not_allowlisted';
         clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
@@ -1988,8 +2003,14 @@ export function createAuthRouter(
         return;
       }
 
+      const expectedEmail = (tx.verifiedEmail ?? '').trim().toLowerCase();
       if (tx.pendingPinSub && !currentUser.googleSub) {
-        const pinned = services.repos.users.pinGoogleSub(currentUser.id, tx.pendingPinSub, expectedEmail);
+        let pinned: UserAuthRecord | null = null;
+        try {
+          pinned = services.repos.users.pinGoogleSub(currentUser.id, tx.pendingPinSub, expectedEmail);
+        } catch {
+          pinned = null;
+        }
         if (!pinned) {
           tx.status = 'error';
           tx.errorCode = 'sub_mismatch';
@@ -2081,16 +2102,7 @@ export function createAuthRouter(
         res.json({ status: 'error', error: 'account_locked' });
         return;
       }
-      const expectedSub = tx.googleSub ?? '';
-      const expectedEmail = (tx.verifiedEmail ?? '').trim().toLowerCase();
-      const linkStillValid = Boolean(
-        (user.googleSub && expectedSub && user.googleSub === expectedSub) ||
-          (!user.googleSub &&
-            user.googleEmail &&
-            expectedEmail &&
-            user.googleEmail.trim().toLowerCase() === expectedEmail),
-      );
-      if (!linkStillValid) {
+      if (!isUserGoogleLinkValid(user, tx.googleSub, tx.verifiedEmail)) {
         res.json({ status: 'error', error: 'not_allowlisted' });
         return;
       }
@@ -2099,6 +2111,7 @@ export function createAuthRouter(
 
       if (user.totpEnabled) {
         const mfaToken = generateRandomToken(24);
+        const expiresAtMs = Date.now() + 5 * 60_000;
         setChallenge(
           `gmfa:${mfaToken}`,
           {
@@ -2106,6 +2119,9 @@ export function createAuthRouter(
               newlyPinned: Boolean(tx.newlyPinned),
               flow: 'hub_relay_desktop',
               deviceLabel: approvedDeviceLabel,
+              googleSub: tx.googleSub,
+              verifiedEmail: tx.verifiedEmail,
+              expiresAtMs,
             }),
             userId: user.id,
             purpose: 'authenticate',
@@ -2155,6 +2171,13 @@ export function createAuthRouter(
   router.post(
     '/google/desktop-cancel',
     asyncRoute((req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const ipLimit = services.loginLimiter.check(`gdesk:cancel:${sourceIp}`, 60, 60_000);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
+        res.status(429).json({ error: 'Too many cancellation requests. Please wait.' });
+        return;
+      }
       pruneDesktopGoogleTx();
       const body = (req.body ?? {}) as { state?: unknown; pollToken?: unknown };
       const state = typeof body.state === 'string' ? body.state.trim() : '';
@@ -2233,29 +2256,62 @@ export function createAuthRouter(
             newlyPinned?: boolean;
             flow?: string;
             deviceLabel?: string;
+            googleSub?: string;
+            verifiedEmail?: string;
+            expiresAtMs?: number;
             attempts?: number;
           };
         } catch {
           return {};
         }
       })();
+      const remainingMfaMs =
+        typeof parsedChallenge.expiresAtMs === 'number'
+          ? parsedChallenge.expiresAtMs - Date.now()
+          : 5 * 60_000;
+      if (remainingMfaMs <= 0) {
+        res.status(401).json({ error: 'Google MFA session expired. Sign in with Google again.' });
+        return;
+      }
+
+      const runtime = resolveGoogleRuntimeConfig(services.config, services.repos.kvConfig);
+      if (!runtime.enabled || !isUserGoogleLinkValid(user, parsedChallenge.googleSub, parsedChallenge.verifiedEmail)) {
+        res.status(403).json({ error: 'Google sign-in is disabled or this account link is no longer valid.' });
+        return;
+      }
+
       const currentAttempts = typeof parsedChallenge.attempts === 'number' ? parsedChallenge.attempts : 0;
 
       const reStoreMfaChallenge = (nextAttempts: number) => {
+        const ttlMs = Math.max(1000, remainingMfaMs);
         setChallenge(
           `gmfa:${rawToken}`,
           {
             challenge: JSON.stringify({
               newlyPinned: Boolean(parsedChallenge.newlyPinned),
               flow: parsedChallenge.flow ?? 'hub_relay',
+              ...(parsedChallenge.deviceLabel ? { deviceLabel: parsedChallenge.deviceLabel } : {}),
+              ...(parsedChallenge.googleSub ? { googleSub: parsedChallenge.googleSub } : {}),
+              ...(parsedChallenge.verifiedEmail ? { verifiedEmail: parsedChallenge.verifiedEmail } : {}),
+              ...(typeof parsedChallenge.expiresAtMs === 'number'
+                ? { expiresAtMs: parsedChallenge.expiresAtMs }
+                : {}),
               attempts: nextAttempts,
             }),
             userId: user.id,
             purpose: 'authenticate',
           },
-          5 * 60_000,
+          ttlMs,
         );
-        setTransientCookie(req, res, services.config, GOOGLE_MFA_COOKIE, rawToken, 300, '/');
+        setTransientCookie(
+          req,
+          res,
+          services.config,
+          GOOGLE_MFA_COOKIE,
+          rawToken,
+          Math.max(1, Math.floor(ttlMs / 1000)),
+          '/',
+        );
       };
 
       if (!totpCode && !recoveryCode) {

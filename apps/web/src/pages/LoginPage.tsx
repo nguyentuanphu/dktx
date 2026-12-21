@@ -110,6 +110,11 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
         window.clearTimeout(desktopPollTimerRef.current);
         desktopPollTimerRef.current = null;
       }
+      const leftoverTx = activeDesktopTxRef.current;
+      activeDesktopTxRef.current = null;
+      if (leftoverTx) {
+        void api.cancelDesktopGoogleSignIn(leftoverTx).catch(() => {});
+      }
     };
   }, []);
 
@@ -610,7 +615,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                           return;
                         }
                         if (Date.now() - startedAt > 5 * 60_000) {
-                          stopDesktopGooglePolling();
+                          stopDesktopGooglePolling(true);
                           setError(GOOGLE_ERROR_MESSAGES.state_expired);
                           return;
                         }
@@ -843,7 +848,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                 </button>
               )}
 
-              <button type="submit" className="dktx-btn dktx-btn-secondary" disabled={busy}>
+              <button type="submit" className="dktx-btn dktx-btn-secondary" disabled={busy || desktopGoogleWaiting}>
                 {busy ? 'Signing in…' : 'Sign in (Local Break-Glass)'}
               </button>
             </form>

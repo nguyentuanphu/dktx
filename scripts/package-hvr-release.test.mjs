@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -84,21 +85,37 @@ test('package-hvr-release.mjs --linux-only builds prebuilt arch-neutral control-
   }
 });
 
-test('package-hvr-release.mjs --linux-only preserves pre-existing Windows artifacts and metadata in outDir', () => {
+test('package-hvr-release.mjs --linux-only preserves verified matching Windows artifacts and drops stale/mismatched metadata', () => {
   const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'dktx-linux-preserve-test-'));
   try {
+    const repoLockHash = createHash('sha256')
+      .update(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json')))
+      .digest('hex');
+    const exeBytes = Buffer.from('existing-win-exe', 'utf8');
+    const zipBytes = Buffer.from('existing-win-zip', 'utf8');
     const dummyExe = path.join(tmpOut, 'HVR.exe');
     const dummyZip = path.join(tmpOut, 'HVR-Windows-x64.zip');
-    fs.writeFileSync(dummyExe, 'existing-win-exe');
-    fs.writeFileSync(dummyZip, 'existing-win-zip');
+    fs.writeFileSync(dummyExe, exeBytes);
+    fs.writeFileSync(dummyZip, zipBytes);
+    fs.writeFileSync(path.join(tmpOut, 'hvr-manifest.json'), '{}');
+    fs.writeFileSync(path.join(tmpOut, 'hvr-manifest.json.sig'), '{}');
+
     const existingMeta = {
-      version: '0.2.0',
-      commit: 'prevcommit',
+      version: '0.2.99',
+      commit: 'testcommit1234',
       releaseDate: '2026-12-20',
-      lockfileSha256: 'a'.repeat(64),
+      lockfileSha256: repoLockHash,
       assets: {
-        windowsExe: { file: 'HVR.exe', sha256: 'b'.repeat(64), size: 16 },
-        windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'c'.repeat(64), size: 16 },
+        windowsExe: {
+          file: 'HVR.exe',
+          sha256: createHash('sha256').update(exeBytes).digest('hex'),
+          size: exeBytes.length,
+        },
+        windowsZip: {
+          file: 'HVR-Windows-x64.zip',
+          sha256: createHash('sha256').update(zipBytes).digest('hex'),
+          size: zipBytes.length,
+        },
       },
     };
     fs.writeFileSync(path.join(tmpOut, 'release-meta.json'), JSON.stringify(existingMeta, null, 2));
@@ -119,8 +136,9 @@ test('package-hvr-release.mjs --linux-only preserves pre-existing Windows artifa
     );
 
     assert.equal(fs.existsSync(dummyExe), true);
-    assert.equal(fs.readFileSync(dummyExe, 'utf8'), 'existing-win-exe');
     assert.equal(fs.existsSync(dummyZip), true);
+    assert.equal(fs.existsSync(path.join(tmpOut, 'hvr-manifest.json')), false);
+    assert.equal(fs.existsSync(path.join(tmpOut, 'hvr-manifest.json.sig')), false);
     assert.equal(fs.existsSync(path.join(tmpOut, 'HVR-linux-control-plane.tar.gz')), true);
 
     const updatedMeta = JSON.parse(fs.readFileSync(path.join(tmpOut, 'release-meta.json'), 'utf8'));
@@ -128,6 +146,46 @@ test('package-hvr-release.mjs --linux-only preserves pre-existing Windows artifa
     assert.deepEqual(updatedMeta.assets.windowsExe, existingMeta.assets.windowsExe);
     assert.deepEqual(updatedMeta.assets.windowsZip, existingMeta.assets.windowsZip);
     assert.equal(updatedMeta.assets.linuxTar.file, 'HVR-linux-control-plane.tar.gz');
+
+    // Now corrupt HVR.exe bytes and verify stale windowsExe is dropped while matching windowsZip is kept
+    fs.writeFileSync(dummyExe, 'tampered-win-exe-bytes');
+    execFileSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'scripts', 'package-hvr-release.mjs'),
+        '--linux-only',
+        '--tag',
+        '0.2.99',
+        '--commit',
+        'testcommit1234',
+        '--out',
+        tmpOut,
+      ],
+      { cwd: REPO_ROOT, stdio: 'pipe' },
+    );
+    const partialMeta = JSON.parse(fs.readFileSync(path.join(tmpOut, 'release-meta.json'), 'utf8'));
+    assert.equal(partialMeta.assets.windowsExe, undefined);
+    assert.deepEqual(partialMeta.assets.windowsZip, existingMeta.assets.windowsZip);
+
+    // Mismatched tag/commit rejects ALL stale Windows entries
+    execFileSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'scripts', 'package-hvr-release.mjs'),
+        '--linux-only',
+        '--tag',
+        '0.3.0',
+        '--commit',
+        'differentcommit',
+        '--out',
+        tmpOut,
+      ],
+      { cwd: REPO_ROOT, stdio: 'pipe' },
+    );
+    const freshTagMeta = JSON.parse(fs.readFileSync(path.join(tmpOut, 'release-meta.json'), 'utf8'));
+    assert.equal(freshTagMeta.assets.windowsExe, undefined);
+    assert.equal(freshTagMeta.assets.windowsZip, undefined);
+    assert.equal(freshTagMeta.assets.linuxTar.file, 'HVR-linux-control-plane.tar.gz');
   } finally {
     fs.rmSync(tmpOut, { recursive: true, force: true });
   }

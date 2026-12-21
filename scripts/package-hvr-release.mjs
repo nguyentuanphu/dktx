@@ -269,14 +269,38 @@ export function packageHvrRelease({
   if (linuxOnly) {
     fs.mkdirSync(outDir, { recursive: true });
     fs.rmSync(stageLinux, { recursive: true, force: true });
+    for (const staleSigned of ['hvr-manifest.json', 'hvr-manifest.json.sig']) {
+      fs.rmSync(path.join(outDir, staleSigned), { force: true });
+    }
     if (fs.existsSync(metaPath)) {
       try {
         const prev = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-        if (prev?.assets && typeof prev.assets === 'object') {
+        const sameReleaseContext =
+          prev?.version === tag &&
+          prev?.commit === commit &&
+          prev?.lockfileSha256 === lockfileMeta.sha256;
+        if (sameReleaseContext && prev?.assets && typeof prev.assets === 'object') {
           for (const key of ['windowsExe', 'windowsZip', 'windowsArm64Zip']) {
             const desc = prev.assets[key];
-            if (desc?.file && fs.existsSync(path.join(outDir, desc.file))) {
-              preservedWinAssets[key] = desc;
+            if (
+              desc &&
+              typeof desc.file === 'string' &&
+              desc.file.length > 0 &&
+              path.basename(desc.file) === desc.file &&
+              desc.file !== '.' &&
+              desc.file !== '..' &&
+              typeof desc.sha256 === 'string' &&
+              /^[0-9a-f]{64}$/i.test(desc.sha256) &&
+              Number.isSafeInteger(desc.size) &&
+              desc.size > 0
+            ) {
+              const candidatePath = path.join(outDir, desc.file);
+              if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+                const actual = sha256File(candidatePath);
+                if (actual.sha256 === desc.sha256.toLowerCase() && actual.size === desc.size) {
+                  preservedWinAssets[key] = { ...desc, sha256: actual.sha256 };
+                }
+              }
             }
           }
         }

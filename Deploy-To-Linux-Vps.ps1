@@ -78,15 +78,19 @@ try {
     (Test-Path (Join-Path $RepoRoot 'scripts\package-hvr-release.mjs'))
   )
 
+  if ($SourceOnly -and -not [string]::IsNullOrWhiteSpace($PrebuiltTarball)) {
+    throw 'Specify either -SourceOnly or -PrebuiltTarball, not both.'
+  }
+
   if (-not [string]::IsNullOrWhiteSpace($PrebuiltTarball)) {
-    if (-not (Test-Path $PrebuiltTarball -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $PrebuiltTarball -PathType Leaf)) {
       throw "Specified -PrebuiltTarball not found: $PrebuiltTarball"
     }
     $bundlePath = (Resolve-Path -LiteralPath $PrebuiltTarball).Path
     $deleteBundleOnExit = $false
     $isPrebuiltTarball = $true
     Write-Host "Using specified prebuilt tarball '$bundlePath' (skipping npm ci on VPS)..." -ForegroundColor Yellow
-  } elseif (-not $SourceOnly -and (Test-Path $siblingReleaseTar)) {
+  } elseif (-not $SourceOnly -and (Test-Path -LiteralPath $siblingReleaseTar -PathType Leaf)) {
     $bundlePath = $siblingReleaseTar
     $deleteBundleOnExit = $false
     $isPrebuiltTarball = $true
@@ -100,8 +104,8 @@ try {
     $stageOut = Join-Path $env:TEMP ("dktx-linux-stage-" + [guid]::NewGuid().ToString())
     & node (Join-Path $RepoRoot 'scripts\package-hvr-release.mjs') --linux-only --out $stageOut
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Copy-Item -Path (Join-Path $stageOut 'HVR-linux-control-plane.tar.gz') -Destination $bundlePath -Force
-  } elseif (-not $SourceOnly -and (Test-Path $localReleaseTar -PathType Leaf)) {
+    Copy-Item -LiteralPath (Join-Path $stageOut 'HVR-linux-control-plane.tar.gz') -Destination $bundlePath -Force
+  } elseif (-not $SourceOnly -and (Test-Path -LiteralPath $localReleaseTar -PathType Leaf)) {
     $bundlePath = $localReleaseTar
     $deleteBundleOnExit = $false
     $isPrebuiltTarball = $true
@@ -114,6 +118,7 @@ try {
 
   $expectedSha = (Get-FileHash -LiteralPath $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($isPrebuiltTarball) {
+    $tarInfo = Get-Item -LiteralPath $bundlePath
     $verifiedExpectedHex = ''
     if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
       $verifiedExpectedHex = $ExpectedSha256.Trim().ToLowerInvariant()
@@ -131,17 +136,23 @@ try {
       }
       if (Test-Path -LiteralPath $metaCandidate -PathType Leaf) {
         $metaDoc = Get-Content -LiteralPath $metaCandidate -Raw | ConvertFrom-Json
-        $metaSha = $metaDoc.assets.linuxTar.sha256
+        $metaLinux = $metaDoc.assets.linuxTar
+        $metaSha = $metaLinux.sha256
         if ($metaSha -is [string] -and $metaSha.Trim() -match '^[0-9a-fA-F]{64}$') {
+          if ($metaLinux.file -is [string] -and $metaLinux.file.Trim().Length -gt 0 -and $metaLinux.file.Trim() -ne $tarInfo.Name) {
+            throw "release-meta.json linuxTar filename mismatch: expected '$($metaLinux.file)', got '$($tarInfo.Name)'."
+          }
+          if ($null -ne $metaLinux.size -and ([long]$metaLinux.size) -ne $tarInfo.Length) {
+            throw "Prebuilt tarball byte length ($($tarInfo.Length)) does not match release-meta.json ($($metaLinux.size))."
+          }
           $verifiedExpectedHex = $metaSha.Trim().ToLowerInvariant()
           Write-Host "Comparing prebuilt tarball against release-meta.json ($metaCandidate)..." -ForegroundColor Gray
         } else {
           throw "release-meta.json at '$metaCandidate' is missing a valid assets.linuxTar.sha256 digest."
         }
       } else {
-        $tarName = (Get-Item -LiteralPath $bundlePath).Name
-        Write-Host "Prebuilt tarball local SHA-256: $expectedSha" -ForegroundColor Yellow
-        $promptSha = (Read-Host "Enter expected 64-char SHA-256 of '$tarName' to confirm upload").Trim().ToLowerInvariant()
+        $rawPrompt = Read-Host "Enter expected 64-char SHA-256 of '$($tarInfo.Name)' from release-meta.json or release notes to confirm upload"
+        $promptSha = if ($null -eq $rawPrompt) { '' } else { $rawPrompt.Trim().ToLowerInvariant() }
         if ($promptSha -notmatch '^[0-9a-f]{64}$') {
           throw 'Upload aborted: a valid 64-character hex SHA-256 confirmation is required when release-meta.json is absent.'
         }
@@ -164,7 +175,11 @@ try {
   $remoteArchive = "$remoteStageDir/dktx-deploy.tar.gz"
   Write-Host "Uploading bundle to $remoteTarget ($remoteStageDir) over Tailscale SSH..." -ForegroundColor Yellow
   & scp -P $SshPort $bundlePath "${remoteTarget}:${remoteArchive}"
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  if ($LASTEXITCODE -ne 0) {
+    $scpCode = $LASTEXITCODE
+    & ssh -p $SshPort $remoteTarget "rm -rf '$remoteStageDir'" 2>$null
+    exit $scpCode
+  }
 
   Write-Host "Verifying SHA-256 and unpacking as service user 'dktx' on $VpsHost..." -ForegroundColor Green
   $remoteCmd = @(
