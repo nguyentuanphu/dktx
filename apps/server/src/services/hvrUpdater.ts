@@ -457,11 +457,16 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
   }
 
   const rawFeedArm64Zip = feed.downloads?.windows_arm64_zip;
-  if (rawFeedArm64Zip !== undefined && rawFeedArm64Zip !== null) {
+  if (rawFeedArm64Zip !== undefined && rawFeedArm64Zip !== null && typeof rawFeedArm64Zip !== 'string') {
+    return makeFailure('Update feed windows_arm64_zip URL is invalid or unsafe.');
+  }
+  const trimmedFeedArm64Zip =
+    typeof rawFeedArm64Zip === 'string' ? rawFeedArm64Zip.trim() : '';
+  if (trimmedFeedArm64Zip.length > 0) {
     if (!arm64Asset) {
       return makeFailure('Update feed provides windows_arm64_zip without a signed manifest windowsArm64Zip asset.');
     }
-    if (!isSafeUpdateUrl(rawFeedArm64Zip, allowLoopback)) {
+    if (!isSafeUpdateUrl(trimmedFeedArm64Zip, allowLoopback)) {
       return makeFailure('Update feed windows_arm64_zip URL is invalid or unsafe.');
     }
   }
@@ -471,8 +476,8 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     : null;
   let windowsArm64ZipUrl: string | null = null;
   if (arm64Asset) {
-    if (typeof rawFeedArm64Zip === 'string' && isSafeUpdateUrl(rawFeedArm64Zip, allowLoopback)) {
-      windowsArm64ZipUrl = rawFeedArm64Zip.trim();
+    if (trimmedFeedArm64Zip.length > 0 && isSafeUpdateUrl(trimmedFeedArm64Zip, allowLoopback)) {
+      windowsArm64ZipUrl = trimmedFeedArm64Zip;
     } else if (windowsZipUrl) {
       windowsArm64ZipUrl = deriveSiblingArchiveUrl(windowsZipUrl, arm64Asset.file, allowLoopback);
     }

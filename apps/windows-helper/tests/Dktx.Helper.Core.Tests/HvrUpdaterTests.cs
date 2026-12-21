@@ -414,6 +414,10 @@ public sealed class HvrUpdaterTests
         Assert.DoesNotContain("npm ci", bundleScript);
         Assert.Contains("Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules", bundleScript);
         Assert.Contains("refusing unverified package install", bundleScript);
+        Assert.Contains("$loaderDst = Join-Path (Split-Path -Parent $exeDst) 'WebView2Loader.dll'", bundleScript);
+        Assert.Contains("Copy-Item -Path $stagedLoader -Destination $loaderDst -Force", bundleScript);
+        Assert.Contains("} else {", bundleScript);
+        Assert.Contains("Remove-Item -LiteralPath $loaderDst -Force", bundleScript);
     }
 
     [Fact]
@@ -603,8 +607,43 @@ public sealed class HvrUpdaterTests
             Assert.True(File.Exists(Path.Combine(stageDir, "0.2.20", "HVR-Windows-x64.zip")));
             Assert.Equal("x64-exe-payload", File.ReadAllText(x64Staged.StagedExePath!));
 
-            // 4. Arm64 falls back safely to x64 WindowsZip on legacy releases lacking windowsArm64Zip
-            explicitFeedArm64Url = null;
+            // 3b. Default targetArchitectureOverride=null follows RuntimeInformation.ProcessArchitecture
+            var defaultArchCheck = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem);
+            Assert.True(defaultArchCheck.Ok, defaultArchCheck.StatusMessage);
+            var expectedDefaultUrl = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+                ? "https://cdn.example/hvr/HVR-Windows-arm64.zip"
+                : "https://cdn.example/hvr/HVR-Windows-x64.zip";
+            Assert.Equal(expectedDefaultUrl, defaultArchCheck.DownloadZipUrl);
+
+            // 3c. Empty/whitespace windows_arm64_zip is treated uniformly as absent (derives sibling on Arm64, keeps x64 clean)
+            foreach (var emptyArm64Url in new[] { "", "   " })
+            {
+                explicitFeedArm64Url = emptyArm64Url;
+                var emptyFeedX64 = await HvrUpdater.CheckForUpdateAsync(
+                    "0.2.0",
+                    http,
+                    "https://hub.example/api/hvr/latest",
+                    signer.PublicPem,
+                    targetArchitectureOverride: Architecture.X64);
+                Assert.True(emptyFeedX64.Ok, emptyFeedX64.StatusMessage);
+                Assert.Equal("https://cdn.example/hvr/HVR-Windows-x64.zip", emptyFeedX64.DownloadZipUrl);
+
+                var emptyFeedArm64 = await HvrUpdater.CheckForUpdateAsync(
+                    "0.2.0",
+                    http,
+                    "https://hub.example/api/hvr/latest",
+                    signer.PublicPem,
+                    targetArchitectureOverride: Architecture.Arm64);
+                Assert.True(emptyFeedArm64.Ok, emptyFeedArm64.StatusMessage);
+                Assert.Equal("https://cdn.example/hvr/HVR-Windows-arm64.zip", emptyFeedArm64.DownloadZipUrl);
+            }
+
+            // 4. Arm64 falls back safely to x64 WindowsZip on legacy releases lacking windowsArm64Zip (including when feed has empty windows_arm64_zip: "")
+            explicitFeedArm64Url = "";
             serveLegacy = true;
             var fallbackCheck = await HvrUpdater.CheckForUpdateAsync(
                 "0.2.0",
@@ -615,6 +654,15 @@ public sealed class HvrUpdaterTests
             Assert.True(fallbackCheck.Ok, fallbackCheck.StatusMessage);
             Assert.Equal("https://cdn.example/hvr/HVR-Windows-x64.zip", fallbackCheck.DownloadZipUrl);
             Assert.Equal(x64Hash, fallbackCheck.ExpectedZipSha256);
+
+            var legacyX64EmptyFeedCheck = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem,
+                targetArchitectureOverride: Architecture.X64);
+            Assert.True(legacyX64EmptyFeedCheck.Ok, legacyX64EmptyFeedCheck.StatusMessage);
+            Assert.Equal("https://cdn.example/hvr/HVR-Windows-x64.zip", legacyX64EmptyFeedCheck.DownloadZipUrl);
         }
         finally
         {
@@ -695,7 +743,8 @@ public sealed class HvrUpdaterTests
         Assert.False(badHash.Ok);
         Assert.False(badHash.ManifestVerified);
 
-        // Zero / negative size on windowsArm64Zip
+        // Zero / negative / oversized (> 250 MiB) size on windowsArm64Zip and windowsZip
+        const long oversizedBytes = (250L * 1024 * 1024) + 1;
         var badSize = await RunCaseAsync(
             new
             {
@@ -706,6 +755,39 @@ public sealed class HvrUpdaterTests
             },
             new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" });
         Assert.False(badSize.Ok);
+
+        var oversizedArm64 = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = validHash, size = oversizedBytes },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" });
+        Assert.False(oversizedArm64.Ok);
+
+        var badWindowsZipFile = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "../evil.zip", sha256 = validHash, size = 20 },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" },
+            arch: Architecture.X64);
+        Assert.False(badWindowsZipFile.Ok);
+
+        var oversizedWindowsZip = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = oversizedBytes },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" },
+            arch: Architecture.X64);
+        Assert.False(oversizedWindowsZip.Ok);
 
         // Filename traversal / slash / non-.zip rejections
         foreach (var badFile in new[] { "../evil.zip", "sub/HVR-Windows-arm64.zip", "sub\\HVR.zip", "HVR..zip", "HVR-Windows-arm64.exe", ".zip" })

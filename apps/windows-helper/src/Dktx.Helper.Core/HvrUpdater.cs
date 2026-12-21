@@ -248,6 +248,11 @@ public static partial class HvrUpdater
         return false;
     }
 
+    /// <summary>
+    /// Downloads and cryptographically verifies the signed HVR release manifest and selects the update
+    /// package matching <paramref name="targetArchitectureOverride"/> or <see cref="RuntimeInformation.ProcessArchitecture"/>
+    /// (so framework-dependent <c>--self-contained false</c> installs stay matched to their installed .NET Desktop Runtime ABI).
+    /// </summary>
     public static async Task<HvrUpdateCheckResult> CheckForUpdateAsync(
         string currentVersion,
         HttpClient httpClient,
@@ -421,19 +426,17 @@ public static partial class HvrUpdater
             !string.Equals(manifest.KeyId.Trim(), expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(manifest.LockfileSha256) ||
             !Sha256Regex().IsMatch(manifest.LockfileSha256) ||
-            manifest.Assets?.WindowsZip is null ||
-            !Sha256Regex().IsMatch(manifest.Assets.WindowsZip.Sha256) ||
-            manifest.Assets.WindowsZip.Size <= 0)
+            !IsValidZipAsset(manifest.Assets?.WindowsZip))
         {
             return Failure(currentVersion, "Signed manifest contents failed structural validation.");
         }
 
-        if (manifest.Assets.WindowsArm64Zip is not null && !IsValidZipAsset(manifest.Assets.WindowsArm64Zip))
+        if (manifest.Assets!.WindowsArm64Zip is not null && !IsValidZipAsset(manifest.Assets.WindowsArm64Zip))
         {
             return Failure(currentVersion, "Signed manifest windowsArm64Zip asset failed validation.");
         }
 
-        var hasFeedArm64Zip = feed.Downloads?.WindowsArm64Zip is not null;
+        var hasFeedArm64Zip = !string.IsNullOrWhiteSpace(feed.Downloads?.WindowsArm64Zip);
         if (hasFeedArm64Zip && manifest.Assets.WindowsArm64Zip is null)
         {
             return Failure(currentVersion, "Update feed provided windows_arm64_zip without a signed windowsArm64Zip manifest asset.");
@@ -444,7 +447,7 @@ public static partial class HvrUpdater
             return Failure(currentVersion, "ARM64 update package URL is missing or uses an unsafe scheme.");
         }
 
-        var targetArch = targetArchitectureOverride ?? RuntimeInformation.OSArchitecture;
+        var targetArch = targetArchitectureOverride ?? RuntimeInformation.ProcessArchitecture;
         HvrAssetDescriptor selectedAsset;
         string? zipUrl;
 

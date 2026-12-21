@@ -116,14 +116,15 @@ test('verifyHvrRemoteRelease supports windowsArm64Zip via sibling derivation, ex
     );
   }
 
-  // 3. Backward-compatible legacy manifest/feed without windowsArm64Zip
-  {
+  // 3. Backward-compatible legacy manifest/feed without windowsArm64Zip (including empty/whitespace windows_arm64_zip)
+  for (const emptyArm64 of [undefined, null, '', '   ']) {
     const { windowsArm64Zip: _omit, ...legacyAssets } = validAssets;
     const { pubPem, fetchImpl } = createSignedFeedFetch({
       assets: legacyAssets,
       downloads: {
         windows_zip: 'https://cdn.example/hvr/HVR-Windows-x64.zip',
         linux_tar: 'https://cdn.example/hvr/HVR-linux-control-plane.tar.gz',
+        ...(emptyArm64 !== undefined ? { windows_arm64_zip: emptyArm64 } : {}),
       },
     });
     const res = await verifyHvrRemoteRelease({
@@ -135,6 +136,24 @@ test('verifyHvrRemoteRelease supports windowsArm64Zip via sibling derivation, ex
     assert.equal(res.status.manifestVerified, true);
     assert.equal(res.status.downloads?.windowsZip, 'https://cdn.example/hvr/HVR-Windows-x64.zip');
     assert.equal(res.status.downloads?.windowsArm64Zip, null);
+  }
+
+  // 4. Dual-arch manifest with empty/whitespace windows_arm64_zip derives sibling URL cleanly
+  for (const emptyArm64 of ['', '   ']) {
+    const { pubPem, fetchImpl } = createSignedFeedFetch({
+      assets: validAssets,
+      downloads: {
+        windows_zip: 'https://cdn.example/hvr/HVR-Windows-x64.zip',
+        windows_arm64_zip: emptyArm64,
+      },
+    });
+    const res = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      trustedPublicKeyPem: pubPem,
+      fetchImpl,
+    });
+    assert.equal(res.status.ok, true);
+    assert.equal(res.status.downloads?.windowsArm64Zip, 'https://cdn.example/hvr/HVR-Windows-arm64.zip');
   }
 });
 
@@ -214,8 +233,8 @@ test('verifyHvrRemoteRelease and deriveSiblingArchiveUrl fail closed on invalid 
     assert.match(res.status.statusMessage, /windowsArm64Zip/i);
   }
 
-  // Feed advertises non-HTTPS windows_arm64_zip
-  {
+  // Feed advertises non-HTTPS or non-string windows_arm64_zip
+  for (const badArm64Url of ['http://cdn.example/hvr/HVR-Windows-arm64.zip', 12345]) {
     const { pubPem, fetchImpl } = createSignedFeedFetch({
       assets: {
         ...baseAssets,
@@ -223,7 +242,7 @@ test('verifyHvrRemoteRelease and deriveSiblingArchiveUrl fail closed on invalid 
       },
       downloads: {
         windows_zip: 'https://cdn.example/hvr/HVR-Windows-x64.zip',
-        windows_arm64_zip: 'http://cdn.example/hvr/HVR-Windows-arm64.zip',
+        windows_arm64_zip: badArm64Url,
       },
     });
     const res = await verifyHvrRemoteRelease({

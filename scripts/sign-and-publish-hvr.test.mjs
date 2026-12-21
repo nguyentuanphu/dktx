@@ -10,6 +10,7 @@ import { packageHvrRelease } from './package-hvr-release.mjs';
 import {
   DEFAULT_KEY_ID_PATH,
   HVR_SIGN_DOMAIN,
+  MAX_ARCHIVE_BYTES,
   PINNED_HVR_KEY_ID,
   getExpectedHvrKeyId,
   normalizeManifestAssets,
@@ -364,6 +365,38 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
           windowsArm64Zip: { file: 'HVR-Windows-arm64.zip', sha256: 'bad', size: 20 },
         }),
       /invalid windowsArm64Zip/i,
+    );
+    assert.throws(
+      () =>
+        normalizeManifestAssets({
+          windowsArm64Zip: {
+            file: 'HVR-Windows-arm64.zip',
+            sha256: 'b'.repeat(64),
+            size: MAX_ARCHIVE_BYTES + 1,
+          },
+        }),
+      /invalid windowsArm64Zip/i,
+    );
+    assert.throws(
+      () =>
+        normalizeManifestAssets({
+          windowsZip: {
+            file: 'HVR-Windows-x64.zip',
+            sha256: 'a'.repeat(64),
+            size: MAX_ARCHIVE_BYTES + 1,
+          },
+        }),
+      /invalid windowsZip/i,
+    );
+    assert.equal(
+      normalizeManifestAssets({
+        windowsZip: {
+          file: 'HVR-Windows-x64.zip',
+          sha256: 'A'.repeat(64),
+          size: MAX_ARCHIVE_BYTES,
+        },
+      }).windowsZip.sha256,
+      'a'.repeat(64),
     );
     assert.equal(
       'windowsArm64Zip' in

@@ -191,37 +191,50 @@ function formatSafeHubError(prefix, status, data, secretsToRedact) {
   return `${prefix} failed (HTTP ${status}): ${safeDetail}`;
 }
 
+export const MAX_ARCHIVE_BYTES = 250 * 1024 * 1024;
+
+const ARCHIVE_ASSET_SPECS = [
+  ['windowsExe', '.exe'],
+  ['windowsZip', '.zip'],
+  ['windowsArm64Zip', '.zip'],
+  ['linuxTar', '.tar.gz'],
+];
+
+function validateArchiveDescriptor(desc, key, requiredExt) {
+  if (
+    !desc ||
+    typeof desc !== 'object' ||
+    Array.isArray(desc) ||
+    typeof desc.file !== 'string' ||
+    desc.file.includes('..') ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(desc.file) ||
+    !desc.file.toLowerCase().endsWith(requiredExt) ||
+    desc.file.length <= requiredExt.length ||
+    typeof desc.sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(desc.sha256) ||
+    typeof desc.size !== 'number' ||
+    !Number.isSafeInteger(desc.size) ||
+    desc.size <= 0 ||
+    desc.size > MAX_ARCHIVE_BYTES
+  ) {
+    throw new Error(`release-meta.json contains an invalid ${key} asset descriptor.`);
+  }
+  return {
+    file: desc.file,
+    sha256: desc.sha256.toLowerCase(),
+    size: desc.size,
+  };
+}
+
 export function normalizeManifestAssets(rawAssets) {
   if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets)) {
     throw new Error('release-meta.json is missing valid assets metadata.');
   }
   const out = {};
-  for (const key of ['windowsExe', 'windowsZip', 'linuxTar']) {
+  for (const [key, requiredExt] of ARCHIVE_ASSET_SPECS) {
     if (rawAssets[key] !== undefined && rawAssets[key] !== null) {
-      out[key] = rawAssets[key];
+      out[key] = validateArchiveDescriptor(rawAssets[key], key, requiredExt);
     }
-  }
-  if (rawAssets.windowsArm64Zip !== undefined && rawAssets.windowsArm64Zip !== null) {
-    const arm = rawAssets.windowsArm64Zip;
-    if (
-      typeof arm !== 'object' ||
-      Array.isArray(arm) ||
-      typeof arm.file !== 'string' ||
-      arm.file.includes('..') ||
-      !/^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$/i.test(arm.file) ||
-      typeof arm.sha256 !== 'string' ||
-      !/^[0-9a-f]{64}$/i.test(arm.sha256) ||
-      typeof arm.size !== 'number' ||
-      !Number.isSafeInteger(arm.size) ||
-      arm.size <= 0
-    ) {
-      throw new Error('release-meta.json contains an invalid windowsArm64Zip asset descriptor.');
-    }
-    out.windowsArm64Zip = {
-      file: arm.file,
-      sha256: arm.sha256.toLowerCase(),
-      size: arm.size,
-    };
   }
   return out;
 }

@@ -28,7 +28,6 @@ const SKIP_DIRS = new Set([
 ]);
 
 const SKIP_FILES = new Set([
-  '.git', // Worktree gitdir pointer file (cannot be committed; matches SKIP_DIRS)
   '.env',
   '.env.local',
   '.DS_Store',
@@ -139,7 +138,10 @@ const IPV4_RE = /(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])/g
 const VERSION_CONTEXT_RE =
   /(?:AssemblyVersion|FileVersion|PackageVersion|TargetPlatform\w*Version|InformationalVersion|xmlns|oid|"version"\s*:|<Version>)/i;
 
-function shouldSkipFile(relPath, name) {
+export function shouldSkipFile(relPath, name) {
+  const normalizedRel = String(relPath ?? '').replaceAll('\\', '/');
+  // Skip only the repository-root .git worktree pointer file (matches SKIP_DIRS), never subdirectory .git files.
+  if (normalizedRel === '.git') return true;
   if (SKIP_FILES.has(name)) return true;
   if (name.startsWith('.env.') && name !== '.env.example') return true;
   if (name.endsWith('.sqlite-wal') || name.endsWith('.sqlite-shm') || name.endsWith('.user') || name.endsWith('.log')) {
@@ -150,18 +152,17 @@ function shouldSkipFile(relPath, name) {
   // Never allow real .pem/.key/.rdp files in the workspace root/subdirs except if ignored above;
   // Wait: if someone tries to commit a .pem/.key file, flag its existence unless ignored?
   // Note .pem/.key/.rdp are in .gitignore; let's still scan text .pem/.key/.rdp if present? No, private keys match PEM_PRIVATE_KEY_RE.
-  void relPath;
   return false;
 }
 
-function walkWorkspace(dir, results = []) {
+export function walkWorkspace(dir, results = [], repoRoot = REPO_ROOT) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
-    const relPath = path.relative(REPO_ROOT, fullPath).replaceAll('\\', '/');
+    const relPath = path.relative(repoRoot, fullPath).replaceAll('\\', '/');
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
-      walkWorkspace(fullPath, results);
+      walkWorkspace(fullPath, results, repoRoot);
     } else if (entry.isFile()) {
       if (shouldSkipFile(relPath, entry.name)) continue;
       results.push({ fullPath, relPath });
