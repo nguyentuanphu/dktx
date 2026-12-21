@@ -24,6 +24,7 @@ CADDY_CERT_DIR="/etc/caddy/certs"
 PINNED_NODE_VERSION="v24.24.0"
 PINNED_NODE_SHA256_X64="e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
 PINNED_NODE_SHA256_ARM64="1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+export PATH="/usr/local/bin:$PATH"
 PORT="${PORT:-3001}"
 SKIP_PKG_INSTALL="${DKTX_SKIP_PKG_INSTALL:-0}"
 FORCE_PINNED_NODE="${DKTX_FORCE_PINNED_NODE:-0}"
@@ -121,6 +122,8 @@ install_node24_if_needed() {
   if [ -x "$node_base/bin/corepack" ]; then
     ln -sf "$node_base/bin/corepack" /usr/local/bin/corepack
   fi
+  export PATH="/usr/local/bin:$PATH"
+  hash -r
 }
 
 install_caddy_if_needed() {
@@ -131,7 +134,8 @@ install_caddy_if_needed() {
   echo "Installing Caddy (for automatic Tailscale *.ts.net HTTPS certificates)..."
   if [ "$OS_ID" = "ubuntu" ] || [ "$OS_ID" = "debian" ] || echo "$OS_LIKE" | grep -qi "debian"; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg || true
+    apt-get update -y
+    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
     chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
@@ -169,6 +173,7 @@ fi
 
 if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
   mkdir -p "$INSTALL_DIR"
+  rm -rf "$INSTALL_DIR/packages/shared/dist" "$INSTALL_DIR/apps/server/dist" "$INSTALL_DIR/apps/web/dist" "$INSTALL_DIR/node_modules"
   if [ -f "$SOURCE_DIR/apps/server/dist/src/index.js" ] && [ -f "$SOURCE_DIR/apps/web/dist/index.html" ] && [ -d "$SOURCE_DIR/node_modules/@dktx/shared" ]; then
     tar -C "$SOURCE_DIR" --exclude='./.git' --exclude='./data' -cf - . | tar -C "$INSTALL_DIR" -xf -
   else
@@ -217,9 +222,11 @@ DKTX_RP_ID=$TS_DNS
 DKTX_RP_ORIGIN=https://$TS_DNS
 DKTX_COOKIE_SECURE=true
 EOF
+  chown root:root "$ENV_FILE"
   chmod 600 "$ENV_FILE"
 fi
 
+NODE_BIN="$(command -v node)"
 cat >/etc/systemd/system/dktx.service <<EOF
 [Unit]
 Description=dktx Multi-Account OCI & Private Fleet Control Plane
@@ -232,7 +239,7 @@ User=dktx
 Group=dktx
 WorkingDirectory=$INSTALL_DIR
 EnvironmentFile=$ENV_FILE
-ExecStart=$(command -v node) $INSTALL_DIR/apps/server/dist/src/index.js
+ExecStart=$NODE_BIN $INSTALL_DIR/apps/server/dist/src/index.js
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -245,7 +252,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now dktx.service
+systemctl enable dktx.service
+systemctl restart dktx.service
 
 if command -v caddy >/dev/null 2>&1; then
   mkdir -p /etc/caddy "$CADDY_CERT_DIR"

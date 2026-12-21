@@ -85,13 +85,40 @@ function getProdDependencyEntries() {
   return Array.from(entries.values());
 }
 
+function findNativeNodeAddons(rootDir) {
+  const found = [];
+  if (!fs.existsSync(rootDir)) return found;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && entry.name.endsWith('.node')) {
+        found.push(path.relative(rootDir, full).replaceAll('\\', '/'));
+      }
+    }
+  }
+  return found;
+}
+
 function stageProdNodeModules(stageRoot, prodDepEntries) {
   const dstNm = path.join(stageRoot, 'node_modules');
   fs.mkdirSync(dstNm, { recursive: true });
 
-  for (const entry of prodDepEntries) {
+  const sorted = [...prodDepEntries].sort(
+    (a, b) => a.relTarget.length - b.relTarget.length,
+  );
+  const copiedPrefixes = [];
+  for (const entry of sorted) {
     if (!fs.existsSync(entry.srcDir)) continue;
+    const norm = entry.relTarget.replaceAll('\\', '/');
+    if (copiedPrefixes.some((p) => norm.startsWith(`${p}/node_modules/`))) {
+      continue;
+    }
     copyTree(entry.srcDir, path.join(stageRoot, entry.relTarget));
+    copiedPrefixes.push(norm);
   }
 
   // Materialize @dktx/shared directly (no broken symlinks across ZIP/tar extraction)
@@ -99,6 +126,11 @@ function stageProdNodeModules(stageRoot, prodDepEntries) {
   fs.mkdirSync(sharedDst, { recursive: true });
   fs.copyFileSync(path.join(REPO_ROOT, 'packages', 'shared', 'package.json'), path.join(sharedDst, 'package.json'));
   copyTree(path.join(REPO_ROOT, 'packages', 'shared', 'dist'), path.join(sharedDst, 'dist'));
+
+  const nativeAddons = findNativeNodeAddons(dstNm);
+  if (nativeAddons.length > 0) {
+    throw new Error(`Refusing platform-specific native .node addons in bundled runtime node_modules: ${nativeAddons.join(', ')}`);
+  }
 }
 
 function createZipArchive(sourceDir, outZipPath) {

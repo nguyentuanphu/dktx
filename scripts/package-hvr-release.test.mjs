@@ -31,7 +31,11 @@ test('install-linux-vps.sh pins official Node v24.24.0 arm64/x64 SHA-256 and set
   assert.match(installer, /chown root:dktx "\$ENV_DIR"/);
   assert.match(installer, /chmod 750 "\$ENV_DIR"/);
   assert.match(installer, /chmod 600 "\$MASTER_KEY_FILE"/);
-  assert.match(installer, /gnupg/);
+  assert.match(installer, /export PATH="\/usr\/local\/bin:\$PATH"/);
+  assert.match(installer, /hash -r/);
+  assert.match(installer, /apt-get update -y[\s\S]*?gnupg/);
+  assert.match(installer, /rm -rf "\$INSTALL_DIR\/packages\/shared\/dist"/);
+  assert.match(installer, /systemctl restart dktx\.service/);
 
   // ci-smoke-linux-vps.sh must also stay LF-only
   const smokeScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'ci-smoke-linux-vps.sh'), 'utf8');

@@ -31,6 +31,9 @@ $inputUser = (Read-Host "SSH username on Linux VPS [$SshUser]").Trim()
 if (-not [string]::IsNullOrWhiteSpace($inputUser)) {
   $SshUser = $inputUser
 }
+if ($SshUser -notmatch '^[a-z_][a-z0-9._-]{0,31}$') {
+  throw "Invalid Linux SSH username '$SshUser'."
+}
 
 function Test-PrivateMeshHost([string]$hostText) {
   $h = $hostText.Trim().ToLowerInvariant()
@@ -55,6 +58,7 @@ if (-not (Test-PrivateMeshHost $VpsHost)) {
 }
 
 $bundlePath = Join-Path $env:TEMP ("dktx-deploy-" + [guid]::NewGuid().ToString() + '.tar.gz')
+$stageOut = ''
 $deleteBundleOnExit = $true
 try {
   $localReleaseTar = Join-Path $RepoRoot 'dist\release\HVR-linux-control-plane.tar.gz'
@@ -72,7 +76,7 @@ try {
   )
 
   if (-not [string]::IsNullOrWhiteSpace($PrebuiltTarball)) {
-    if (-not (Test-Path $PrebuiltTarball)) {
+    if (-not (Test-Path $PrebuiltTarball -PathType Leaf)) {
       throw "Specified -PrebuiltTarball not found: $PrebuiltTarball"
     }
     $bundlePath = (Resolve-Path $PrebuiltTarball).Path
@@ -92,8 +96,7 @@ try {
     & node (Join-Path $RepoRoot 'scripts\package-hvr-release.mjs') --linux-only --out $stageOut
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Copy-Item -Path (Join-Path $stageOut 'HVR-linux-control-plane.tar.gz') -Destination $bundlePath -Force
-    Remove-Item -Path $stageOut -Recurse -Force -ErrorAction SilentlyContinue
-  } elseif (-not $SourceOnly -and (Test-Path $localReleaseTar)) {
+  } elseif (-not $SourceOnly -and (Test-Path $localReleaseTar -PathType Leaf)) {
     $bundlePath = $localReleaseTar
     $deleteBundleOnExit = $false
     Write-Host 'Using existing dist/release/HVR-linux-control-plane.tar.gz (skipping npm ci on VPS)...' -ForegroundColor Yellow
@@ -126,6 +129,7 @@ try {
     "chmod 0644 '$remoteArchive'",
     "if ! id -u dktx >/dev/null 2>&1; then sudo useradd --system --no-create-home --shell /usr/sbin/nologin dktx; fi",
     "sudo mkdir -p /opt/dktx",
+    "sudo rm -rf /opt/dktx/packages/shared/dist /opt/dktx/apps/server/dist /opt/dktx/apps/web/dist /opt/dktx/node_modules",
     "sudo chown -R dktx:dktx /opt/dktx",
     "sudo -u dktx tar -C /opt/dktx -xzf '$remoteArchive' --no-same-owner --no-same-permissions",
     "rm -rf '$remoteStageDir'",
@@ -140,5 +144,8 @@ try {
 } finally {
   if ($deleteBundleOnExit) {
     Remove-Item -Path $bundlePath -Force -ErrorAction SilentlyContinue
+  }
+  if (-not [string]::IsNullOrWhiteSpace($stageOut)) {
+    Remove-Item -Path $stageOut -Recurse -Force -ErrorAction SilentlyContinue
   }
 }

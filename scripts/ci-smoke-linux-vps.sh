@@ -9,6 +9,8 @@ set -euo pipefail
 MODE=""
 IMAGE=""
 TARBALL=""
+_SMOKE_WORK_DIR=""
+_SMOKE_BACKUP_NODE=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -43,32 +45,48 @@ if [ "$ARCH" != "aarch64" ] && [ "$ARCH" != "arm64" ]; then
 fi
 
 if grep -q $'\r' "$(dirname "${BASH_SOURCE[0]}")/install-linux-vps.sh"; then
-  echo "ERROR: scripts/install-linux-vps.sh contains CRLF line endings." >&2
+  echo "ERROR: repo scripts/install-linux-vps.sh contains CRLF line endings." >&2
   exit 1
 fi
 
-run_vm_smoke() {
-  local work_dir cert_dir src_dir log_file backup_node=""
-  work_dir="$(mktemp -d /tmp/hvr-vm-smoke-XXXXXX)"
-  cert_dir="$work_dir/certs"
-  src_dir="$work_dir/src"
-  log_file="$work_dir/install.log"
-  mkdir -p "$cert_dir" "$src_dir"
+cleanup_vm() {
+  sudo systemctl stop dktx.service caddy.service dktx-tailscale-cert.timer >/dev/null 2>&1 || true
+  sudo systemctl disable dktx.service dktx-tailscale-cert.timer >/dev/null 2>&1 || true
+  sudo rm -f /etc/systemd/system/dktx.service /etc/systemd/system/dktx-tailscale-cert.service /etc/systemd/system/dktx-tailscale-cert.timer
+  sudo systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ -f /etc/caddy/Caddyfile ]; then
+    sudo sed -i '\|import /etc/caddy/dktx.caddy|d' /etc/caddy/Caddyfile || true
+  fi
+  sudo rm -rf /opt/dktx /var/lib/dktx /etc/dktx /etc/caddy/dktx.caddy /etc/caddy/certs /usr/local/bin/tailscale
+  if [ -n "$_SMOKE_BACKUP_NODE" ] && [ -e "$_SMOKE_BACKUP_NODE" ]; then
+    sudo mv "$_SMOKE_BACKUP_NODE" /usr/local/bin/node
+  fi
+  if [ -n "$_SMOKE_WORK_DIR" ]; then
+    rm -rf "$_SMOKE_WORK_DIR"
+  fi
+}
 
-  cleanup_vm() {
-    sudo systemctl stop dktx.service caddy.service dktx-tailscale-cert.timer >/dev/null 2>&1 || true
-    sudo systemctl disable dktx.service dktx-tailscale-cert.timer >/dev/null 2>&1 || true
-    sudo rm -f /etc/systemd/system/dktx.service /etc/systemd/system/dktx-tailscale-cert.service /etc/systemd/system/dktx-tailscale-cert.timer
-    sudo systemctl daemon-reload >/dev/null 2>&1 || true
-    sudo rm -rf /opt/dktx /var/lib/dktx /etc/dktx /etc/caddy/dktx.caddy /etc/caddy/certs /usr/local/bin/tailscale
-    if [ -n "$backup_node" ] && [ -e "$backup_node" ]; then
-      sudo mv "$backup_node" /usr/local/bin/node
-    fi
-    rm -rf "$work_dir"
-  }
+cleanup_container() {
+  if [ -n "$_SMOKE_WORK_DIR" ]; then
+    rm -rf "$_SMOKE_WORK_DIR"
+  fi
+}
+
+run_vm_smoke() {
+  local cert_dir src_dir log_file
+  _SMOKE_WORK_DIR="$(mktemp -d /tmp/hvr-vm-smoke-XXXXXX)"
+  cert_dir="$_SMOKE_WORK_DIR/certs"
+  src_dir="$_SMOKE_WORK_DIR/src"
+  log_file="$_SMOKE_WORK_DIR/install.log"
+  mkdir -p "$cert_dir" "$src_dir"
   trap cleanup_vm EXIT
 
   tar -xzf "$TARBALL" -C "$src_dir"
+  if grep -q $'\r' "$src_dir/scripts/install-linux-vps.sh"; then
+    echo "ERROR: unpacked tarball scripts/install-linux-vps.sh contains CRLF line endings." >&2
+    exit 1
+  fi
+
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$cert_dir/smoke.key" \
     -out "$cert_dir/smoke.crt" \
@@ -77,8 +95,8 @@ run_vm_smoke() {
     -addext "subjectAltName=DNS:smoke-arm64.tailnet.ts.net" >/dev/null 2>&1
 
   if [ -e /usr/local/bin/node ]; then
-    backup_node="/tmp/hvr-orig-node-$$"
-    sudo mv /usr/local/bin/node "$backup_node"
+    _SMOKE_BACKUP_NODE="/tmp/hvr-orig-node-$$"
+    sudo mv /usr/local/bin/node "$_SMOKE_BACKUP_NODE"
   fi
 
   sudo tee /usr/local/bin/tailscale >/dev/null <<EOF
@@ -123,20 +141,26 @@ EOF
   [ "$(sudo systemctl is-active dktx.service)" = "active" ]
   [ "$(sudo systemctl is-active caddy.service)" = "active" ]
 
-  local key_stat token_stat env_stat
+  local key_stat token_stat env_dir_stat env_file_stat cert_dir_stat
   key_stat="$(sudo stat -c '%a %U:%G' /etc/dktx/keys/master.key)"
   token_stat="$(sudo stat -c '%a %U:%G' /etc/dktx/keys/bootstrap.token)"
-  env_stat="$(sudo stat -c '%a %U:%G' /etc/dktx)"
-  echo "Permissions: env=($env_stat) key=($key_stat) token=($token_stat)"
+  env_dir_stat="$(sudo stat -c '%a %U:%G' /etc/dktx)"
+  env_file_stat="$(sudo stat -c '%a %U:%G' /etc/dktx/dktx.env)"
+  cert_dir_stat="$(sudo stat -c '%a' /etc/caddy/certs)"
+  echo "Permissions: env_dir=($env_dir_stat) env_file=($env_file_stat) key=($key_stat) token=($token_stat) certs=($cert_dir_stat)"
   [ "$key_stat" = "600 dktx:dktx" ]
   [ "$token_stat" = "600 dktx:dktx" ]
-  [ "$env_stat" = "750 root:dktx" ]
+  [ "$env_dir_stat" = "750 root:dktx" ]
+  [ "$env_file_stat" = "600 root:root" ]
+  [ "$cert_dir_stat" = "750" ]
   sudo test ! -e /var/lib/dktx/master.key
+  sudo test -r /etc/caddy/certs/smoke-arm64.tailnet.ts.net.crt
 
+  # Use runner-owned $cert_dir/smoke.crt because /etc/caddy/certs is locked down 0750 root:caddy
   local h1 h2 h3
   h1="$(curl -fsS http://127.0.0.1:3001/health)"
   h2="$(curl -fsS http://127.0.0.1:3001/api/health)"
-  h3="$(curl -fsS --resolve smoke-arm64.tailnet.ts.net:443:127.0.0.1 --cacert /etc/caddy/certs/smoke-arm64.tailnet.ts.net.crt https://smoke-arm64.tailnet.ts.net/health)"
+  h3="$(curl -fsS --resolve smoke-arm64.tailnet.ts.net:443:127.0.0.1 --cacert "$cert_dir/smoke.crt" https://smoke-arm64.tailnet.ts.net/health)"
   echo "Health /health: $h1"
   echo "Health /api/health: $h2"
   echo "HTTPS Caddy /health: $h3"
@@ -145,7 +169,7 @@ EOF
   printf '%s' "$h3" | grep -q '"ok":true'
 
   local web_status
-  web_status="$(curl -sS -o /dev/null -w '%{http_code}' --resolve smoke-arm64.tailnet.ts.net:443:127.0.0.1 --cacert /etc/caddy/certs/smoke-arm64.tailnet.ts.net.crt https://smoke-arm64.tailnet.ts.net/)"
+  web_status="$(curl -sS -o /dev/null -w '%{http_code}' --resolve smoke-arm64.tailnet.ts.net:443:127.0.0.1 --cacert "$cert_dir/smoke.crt" https://smoke-arm64.tailnet.ts.net/)"
   echo "HTTPS Caddy GET / status: $web_status"
   [ "$web_status" = "200" ]
   echo "=== [VM Smoke] PASSED ==="
@@ -157,14 +181,19 @@ run_container_smoke() {
     exit 2
   fi
 
-  local work_dir cert_dir src_dir
-  work_dir="$(mktemp -d /tmp/hvr-ctr-smoke-XXXXXX)"
-  cert_dir="$work_dir/certs"
-  src_dir="$work_dir/src"
+  local cert_dir src_dir
+  _SMOKE_WORK_DIR="$(mktemp -d /tmp/hvr-ctr-smoke-XXXXXX)"
+  cert_dir="$_SMOKE_WORK_DIR/certs"
+  src_dir="$_SMOKE_WORK_DIR/src"
   mkdir -p "$cert_dir" "$src_dir"
-  trap 'rm -rf "$work_dir"' EXIT
+  trap cleanup_container EXIT
 
   tar -xzf "$TARBALL" -C "$src_dir"
+  if grep -q $'\r' "$src_dir/scripts/install-linux-vps.sh"; then
+    echo "ERROR: unpacked tarball scripts/install-linux-vps.sh contains CRLF line endings." >&2
+    exit 1
+  fi
+
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$cert_dir/smoke.key" \
     -out "$cert_dir/smoke.crt" \
@@ -283,6 +312,8 @@ fi
 
 [ "$(stat -c '%a' /etc/dktx/keys/master.key)" = "600" ]
 [ "$(stat -c '%a' /etc/dktx/keys/bootstrap.token)" = "600" ]
+[ "$(stat -c '%a' /etc/dktx/dktx.env)" = "600" ]
+[ "$(stat -c '%U:%G' /etc/dktx/dktx.env)" = "root:root" ]
 [ "$(stat -c '%a' /etc/dktx)" = "750" ]
 
 h1="$(curl -fsS http://127.0.0.1:3001/health)"
