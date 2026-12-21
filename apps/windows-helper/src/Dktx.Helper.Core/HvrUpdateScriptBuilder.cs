@@ -86,29 +86,43 @@ if (Test-Path -LiteralPath $stagedLoader) {{
     }}
   }}
 }}
-if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 'apps\server\package.json'))) {{
+function Get-Sha256Hex($p) {{
+  $resolved = (Resolve-Path -LiteralPath $p).ProviderPath
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {{
+    $fs = [System.IO.File]::OpenRead($resolved)
+    try {{
+      return ([System.BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-', '').ToLowerInvariant()
+    }} finally {{
+      $fs.Dispose()
+    }}
+  }} finally {{
+    $sha.Dispose()
+  }}
+}}
+if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path -LiteralPath (Join-Path $wsDst 'apps\server\package.json'))) {{
   $stagedLock = Join-Path $staged 'package-lock.json'
   $dstLock = Join-Path $wsDst 'package-lock.json'
   $stagedNodeModules = Join-Path $staged 'node_modules'
-  if (-not (Test-Path $stagedNodeModules)) {{
-    $prevHash = if (Test-Path $dstLock) {{ (Get-FileHash -Path $dstLock -Algorithm SHA256).Hash }} else {{ '' }}
-    $newHash = if (Test-Path $stagedLock) {{ (Get-FileHash -Path $stagedLock -Algorithm SHA256).Hash }} else {{ '' }}
-    if ([string]::IsNullOrWhiteSpace($prevHash) -or $prevHash -ne $newHash -or -not (Test-Path (Join-Path $wsDst 'node_modules'))) {{
+  if (-not (Test-Path -LiteralPath $stagedNodeModules)) {{
+    $prevHash = if (Test-Path -LiteralPath $dstLock) {{ Get-Sha256Hex $dstLock }} else {{ '' }}
+    $newHash = if (Test-Path -LiteralPath $stagedLock) {{ Get-Sha256Hex $stagedLock }} else {{ '' }}
+    if ([string]::IsNullOrWhiteSpace($prevHash) -or $prevHash -ne $newHash -or -not (Test-Path -LiteralPath (Join-Path $wsDst 'node_modules'))) {{
       throw 'Updated bundle does not contain pre-packaged node_modules and lockfile differs; refusing unverified package install.'
     }}
   }}
   foreach ($rel in @('version.json', 'VERSION', 'package.json', 'package-lock.json', 'README.md', 'Start-Dktx-Local.cmd', 'Start-Dktx-Local.ps1', 'Deploy-To-Linux-Vps.cmd', 'Deploy-To-Linux-Vps.ps1')) {{
     $srcFile = Join-Path $staged $rel
-    if (Test-Path $srcFile) {{
-      Copy-Item -Path $srcFile -Destination (Join-Path $wsDst $rel) -Force
+    if (Test-Path -LiteralPath $srcFile) {{
+      Copy-Item -LiteralPath $srcFile -Destination (Join-Path $wsDst $rel) -Force
     }}
   }}
   foreach ($relDir in @('packages\shared\dist', 'apps\server\dist', 'apps\web\dist')) {{
     $srcDir = Join-Path $staged $relDir
-    if (Test-Path $srcDir) {{
+    if (Test-Path -LiteralPath $srcDir) {{
       $dstDir = Join-Path $wsDst $relDir
-      if (Test-Path $dstDir) {{
-        Remove-Item -Path $dstDir -Recurse -Force
+      if (Test-Path -LiteralPath $dstDir) {{
+        Remove-Item -LiteralPath $dstDir -Recurse -Force
       }}
       New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
       Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
@@ -116,22 +130,22 @@ if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 
   }}
   foreach ($relDir in @('scripts', 'docs')) {{
     $srcDir = Join-Path $staged $relDir
-    if (Test-Path $srcDir) {{
+    if (Test-Path -LiteralPath $srcDir) {{
       $dstDir = Join-Path $wsDst $relDir
       New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
       Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
     }}
   }}
-  if (Test-Path $stagedNodeModules) {{
+  if (Test-Path -LiteralPath $stagedNodeModules) {{
     $dstNodeModules = Join-Path $wsDst 'node_modules'
-    if (Test-Path $dstNodeModules) {{
-      Remove-Item -Path $dstNodeModules -Recurse -Force
+    if (Test-Path -LiteralPath $dstNodeModules) {{
+      Remove-Item -LiteralPath $dstNodeModules -Recurse -Force
     }}
-    Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules -Recurse -Force
+    Copy-Item -LiteralPath $stagedNodeModules -Destination $dstNodeModules -Recurse -Force
   }}
 }}
 Start-Process -FilePath $exeDst | Out-Null
-Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 ";
     }
 }

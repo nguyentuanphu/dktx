@@ -414,7 +414,9 @@ public sealed class HvrUpdaterTests
 
         Assert.Contains("$wsDst = 'C:\\Apps\\HVR'", bundleScript);
         Assert.DoesNotContain("npm ci", bundleScript);
-        Assert.Contains("Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules", bundleScript);
+        Assert.DoesNotContain("Get-FileHash", bundleScript);
+        Assert.Contains("Get-Sha256Hex", bundleScript);
+        Assert.Contains("Copy-Item -LiteralPath $stagedNodeModules -Destination $dstNodeModules", bundleScript);
         Assert.Contains("refusing unverified package install", bundleScript);
         Assert.Contains("$loaderDst = Join-Path $exeDir 'WebView2Loader.dll'", bundleScript);
         Assert.Contains("if (Test-Path -LiteralPath $stagedLoader)", bundleScript);
@@ -445,6 +447,8 @@ public sealed class HvrUpdaterTests
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             };
+            // Simulate polluted/empty PSModulePath (e.g. pwsh parent process on Windows CI) so module-backed cmdlets fail loudly.
+            psi.Environment["PSModulePath"] = string.Empty;
             using var proc = Process.Start(psi)!;
             var stdout = proc.StandardOutput.ReadToEnd();
             var stderr = proc.StandardError.ReadToEnd();
@@ -542,6 +546,80 @@ public sealed class HvrUpdaterTests
             var cleanRes = RunPsScript(cleanScriptPath);
             Assert.True(cleanRes.ExitCode == 0, $"Clean bundle update failed ({cleanRes.ExitCode}): {cleanRes.Stderr}\n{cleanRes.Stdout}");
             Assert.False(File.Exists(cleanLoaderPath));
+
+            // 4. Staged WebView2Loader.dll copies cleanly when unlocked and warns non-fatally when locked
+            var stagedLoaderCopyDir = Path.Combine(tempRoot, "staged-with-loader");
+            var loaderTargetDir = Path.Combine(tempRoot, "loader-target-bundle");
+            Directory.CreateDirectory(Path.Combine(stagedLoaderCopyDir, "apps", "server", "dist"));
+            Directory.CreateDirectory(Path.Combine(loaderTargetDir, "apps", "server", "dist"));
+            Directory.CreateDirectory(Path.Combine(loaderTargetDir, "node_modules", "pkg"));
+            CopyExecutable(hostnameExe, Path.Combine(stagedLoaderCopyDir, "HVR.exe"));
+            File.WriteAllText(Path.Combine(stagedLoaderCopyDir, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(stagedLoaderCopyDir, "apps", "server", "dist", "index.js"), "// with-loader");
+            File.WriteAllText(Path.Combine(stagedLoaderCopyDir, "WebView2Loader.dll"), "new-arm64-loader");
+
+            CopyExecutable(hostnameExe, Path.Combine(loaderTargetDir, "HVR.exe"));
+            File.WriteAllText(Path.Combine(loaderTargetDir, "version.json"), "{\"version\":\"0.2.0\"}");
+            File.WriteAllText(Path.Combine(loaderTargetDir, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(loaderTargetDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+
+            var copyLoaderScriptPath = Path.Combine(tempRoot, "apply-copy-loader.ps1");
+            File.WriteAllText(
+                copyLoaderScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, stagedLoaderCopyDir, Path.Combine(loaderTargetDir, "HVR.exe"), loaderTargetDir),
+                new UTF8Encoding(false));
+            var copyLoaderRes = RunPsScript(copyLoaderScriptPath);
+            Assert.True(copyLoaderRes.ExitCode == 0, $"Staged loader copy failed ({copyLoaderRes.ExitCode}): {copyLoaderRes.Stderr}\n{copyLoaderRes.Stdout}");
+            Assert.Equal("new-arm64-loader", File.ReadAllText(Path.Combine(loaderTargetDir, "WebView2Loader.dll")));
+
+            // 4b. Locked destination WebView2Loader.dll during copy warns non-fatally and continues workspace sync
+            File.WriteAllText(Path.Combine(loaderTargetDir, "apps", "server", "dist", "index.js"), "// pre-locked-copy");
+            var lockedCopyScriptPath = Path.Combine(tempRoot, "apply-copy-loader-locked.ps1");
+            File.WriteAllText(
+                lockedCopyScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, stagedLoaderCopyDir, Path.Combine(loaderTargetDir, "HVR.exe"), loaderTargetDir),
+                new UTF8Encoding(false));
+            using (var copyLock = new FileStream(Path.Combine(loaderTargetDir, "WebView2Loader.dll"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var copyLockedRes = RunPsScript(lockedCopyScriptPath);
+                Assert.True(copyLockedRes.ExitCode == 0, $"Locked staged loader copy failed ({copyLockedRes.ExitCode}): {copyLockedRes.Stderr}\n{copyLockedRes.Stdout}");
+                Assert.Contains("Failed to update WebView2Loader.dll", copyLockedRes.Stdout + copyLockedRes.Stderr);
+            }
+            Assert.Equal("// with-loader", File.ReadAllText(Path.Combine(loaderTargetDir, "apps", "server", "dist", "index.js")));
+
+            // 5. <wsDst>\dist\HVR-arm64 dev layout fallback cleans up stale WebView2Loader.dll safely
+            var devWsDir = Path.Combine(tempRoot, "dev-ws");
+            var devExeDir = Path.Combine(devWsDir, "dist", "HVR-arm64");
+            Directory.CreateDirectory(Path.Combine(devWsDir, "apps", "server", "dist"));
+            Directory.CreateDirectory(Path.Combine(devWsDir, "node_modules", "pkg"));
+            Directory.CreateDirectory(devExeDir);
+            CopyExecutable(hostnameExe, Path.Combine(devExeDir, "HVR.exe"));
+            File.WriteAllText(Path.Combine(devWsDir, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(devWsDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+            var devLoaderPath = Path.Combine(devExeDir, "WebView2Loader.dll");
+            File.WriteAllText(devLoaderPath, "stale-dev-loader");
+
+            var devScriptPath = Path.Combine(tempRoot, "apply-dev-layout.ps1");
+            File.WriteAllText(
+                devScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, lockedStagedDir, Path.Combine(devExeDir, "HVR.exe"), devWsDir),
+                new UTF8Encoding(false));
+            var devRes = RunPsScript(devScriptPath);
+            Assert.True(devRes.ExitCode == 0, $"Dev layout update failed ({devRes.ExitCode}): {devRes.Stderr}\n{devRes.Stdout}");
+            Assert.False(File.Exists(devLoaderPath));
+
+            // 6. Lockfile mismatch without bundled node_modules fails closed cleanly via Get-Sha256Hex
+            File.WriteAllText(Path.Combine(devWsDir, "package-lock.json"), "{\"lockfileVersion\":3,\"name\":\"different\"}");
+            File.WriteAllText(Path.Combine(devWsDir, "apps", "server", "dist", "index.js"), "// keep-unchanged");
+            var mismatchScriptPath = Path.Combine(tempRoot, "apply-lock-mismatch.ps1");
+            File.WriteAllText(
+                mismatchScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, lockedStagedDir, Path.Combine(devExeDir, "HVR.exe"), devWsDir),
+                new UTF8Encoding(false));
+            var mismatchRes = RunPsScript(mismatchScriptPath);
+            Assert.NotEqual(0, mismatchRes.ExitCode);
+            Assert.Contains("lockfile differs", mismatchRes.Stdout + mismatchRes.Stderr);
+            Assert.Equal("// keep-unchanged", File.ReadAllText(Path.Combine(devWsDir, "apps", "server", "dist", "index.js")));
         }
         finally
         {
