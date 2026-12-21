@@ -439,6 +439,10 @@ internal sealed class HvrMainWindow : Form
         core.Settings.IsGeneralAutofillEnabled = false;
         core.Settings.IsPasswordAutosaveEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = true;
+        if (!core.Settings.UserAgent.Contains("DktxHvrDesktop/", StringComparison.Ordinal))
+        {
+            core.Settings.UserAgent = $"{core.Settings.UserAgent} DktxHvrDesktop/1";
+        }
 #if !DEBUG
         core.Settings.AreDevToolsEnabled = false;
 #endif

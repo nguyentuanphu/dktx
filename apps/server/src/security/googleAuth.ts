@@ -1,5 +1,19 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { GoogleAuthConfigSummary } from '@dktx/shared';
+import {
+  createHash,
+  createPublicKey,
+  randomBytes,
+  timingSafeEqual,
+  verify as edVerify,
+  type KeyObject,
+} from 'node:crypto';
+import type { Request } from 'express';
+import {
+  DEFAULT_HVR_HUB_ORIGIN,
+  HVR_HUB_AUTH_PURPOSE,
+  HVR_HUB_AUTH_SIGN_DOMAIN,
+  isLoopbackHost,
+  type GoogleAuthConfigSummary,
+} from '@dktx/shared';
 import type { ServerConfig } from '../config.js';
 import type {
   KvConfigRepository,
@@ -7,59 +21,81 @@ import type {
   UsersRepository,
 } from '../db/repositories.js';
 
-// Process-local single-use ID token replay cache (bounded by token expiration).
-// Note: because this cache is in memory, consumed token digests reset on server restart;
-// short Google `exp` windows, server-bound single-use OAuth `nonce`, and mandatory TOTP/Passkey MFA
-// provide defense-in-depth across restarts on this single-node control plane.
-const consumedGoogleTokenDigests = new Map<string, number>();
+// Fail-closed placeholder pins until the dedicated Hub 'hvr-auth' Ed25519 key is generated
+// on hnmo.au and its public key / keyId are committed here (separate from admin-auth, hub-link,
+// and the HVR release manifest key). Override cleanly in tests or host env via
+// DKTX_HUB_AUTH_KEY_ID + DKTX_HUB_AUTH_PUBLIC_KEY_PEM.
+export const PINNED_HVR_AUTH_KEY_ID = 'REPLACE_WITH_LIVE_HUB_HVR_AUTH_KEY_ID';
+export const PINNED_HVR_AUTH_PUBLIC_KEY_PEM = 'REPLACE_WITH_LIVE_HUB_HVR_AUTH_PUBLIC_KEY_PEM';
+const PLACEHOLDER_MARKER = 'REPLACE_WITH_LIVE_HUB';
 
-function recordSingleUseGoogleToken(idToken: string, expSec: number, jti?: unknown): boolean {
+export const KV_GOOGLE_ENABLED = 'auth.google.enabled';
+export const KV_GOOGLE_CLIENT_ID_LEGACY = 'auth.google.client_id';
+export const KV_GOOGLE_CLIENT_SECRET_LEGACY = 'auth.google.client_secret';
+
+const SAFE_TOKEN_RE = /^[A-Za-z0-9._~-]{16,256}$/;
+const MAX_EXCHANGE_RESPONSE_BYTES = 8 * 1024;
+const MAX_ASSERTION_LIFETIME_SEC = 600;
+
+// Bounded single-use assertion replay cache across active short-lived Hub assertions.
+const consumedAssertionDigests = new Map<string, number>();
+
+function recordSingleUseAssertion(
+  rawDigestInput: string,
+  expSec: number,
+  jti: string,
+  nonce: string,
+): boolean {
   const nowSec = Math.floor(Date.now() / 1000);
-  if (consumedGoogleTokenDigests.size > 1000) {
-    for (const [k, exp] of consumedGoogleTokenDigests) {
-      if (exp <= nowSec) consumedGoogleTokenDigests.delete(k);
+  if (consumedAssertionDigests.size > 1000) {
+    for (const [k, exp] of consumedAssertionDigests) {
+      if (exp <= nowSec) consumedAssertionDigests.delete(k);
     }
   }
 
-  const tokenDigest = createHash('sha256').update(idToken).digest('hex');
-  if (consumedGoogleTokenDigests.has(tokenDigest)) {
-    return false;
-  }
-
-  const jtiKey =
-    typeof jti === 'string' && jti.trim().length > 0
-      ? `jti:${createHash('sha256').update(jti.trim()).digest('hex')}`
-      : null;
-  if (jtiKey && consumedGoogleTokenDigests.has(jtiKey)) {
+  const assertionDigest = createHash('sha256').update(rawDigestInput).digest('hex');
+  const jtiKey = `jti:${createHash('sha256').update(jti.trim()).digest('hex')}`;
+  const nonceKey = `nonce:${createHash('sha256').update(nonce).digest('hex')}`;
+  if (
+    consumedAssertionDigests.has(assertionDigest) ||
+    consumedAssertionDigests.has(jtiKey) ||
+    consumedAssertionDigests.has(nonceKey)
+  ) {
     return false;
   }
 
   const expiry = Math.max(expSec + 60, nowSec + 300);
-  consumedGoogleTokenDigests.set(tokenDigest, expiry);
-  if (jtiKey) {
-    consumedGoogleTokenDigests.set(jtiKey, expiry);
-  }
+  consumedAssertionDigests.set(assertionDigest, expiry);
+  consumedAssertionDigests.set(jtiKey, expiry);
+  consumedAssertionDigests.set(nonceKey, expiry);
   return true;
 }
 
-export const KV_GOOGLE_ENABLED = 'auth.google.enabled';
-export const KV_GOOGLE_CLIENT_ID = 'auth.google.client_id';
-export const KV_GOOGLE_CLIENT_SECRET = 'auth.google.client_secret';
+export class HubAuthExchangeError extends Error {
+  public readonly code: string;
+  public readonly statusCode: number | null;
 
-const VALID_GOOGLE_ISSUERS = new Set([
-  'accounts.google.com',
-  'https://accounts.google.com',
-]);
+  constructor(code: string, message: string, statusCode: number | null = null) {
+    super(message);
+    this.name = 'HubAuthExchangeError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
 
-export interface GoogleOAuthRuntimeConfig {
+export interface GoogleHubRuntimeConfig {
   enabled: boolean;
-  clientId: string;
-  clientSecret: string;
-  hasClientSecret: boolean;
+  ready: boolean;
+  hubOrigin: string;
+  hubIssuer: string;
+  startUrl: string;
+  exchangeUrl: string;
+  publicKeyUrl: string;
   redirectUri: string;
-  authUrl: string;
-  tokenUrl: string;
-  tokenInfoUrl: string;
+  keyPinned: boolean;
+  keyId: string | null;
+  publicKeyPem: string | null;
+  publicKeyObj: KeyObject | null;
 }
 
 export interface VerifiedGoogleClaims {
@@ -67,6 +103,13 @@ export interface VerifiedGoogleClaims {
   email: string;
   emailVerified: boolean;
   name?: string;
+}
+
+export interface HubAuthExchangeResponse {
+  ok?: unknown;
+  keyId?: unknown;
+  payloadB64?: unknown;
+  signatureB64?: unknown;
 }
 
 export type GoogleAllowlistLookupResult =
@@ -83,53 +126,195 @@ export type GoogleAllowlistLookupResult =
       status: 'not_allowlisted';
     };
 
+let loggedEnvKeyOverrideWarning = false;
+
+function tryLoadPinnedEd25519Key(
+  rawPem: string,
+  explicitKeyId?: string,
+): { keyId: string; publicKeyPem: string; publicKeyObj: KeyObject } | null {
+  const trimmedPem = rawPem.trim();
+  if (!trimmedPem || trimmedPem.includes(PLACEHOLDER_MARKER)) {
+    return null;
+  }
+
+  const trimmedKeyId = (explicitKeyId ?? '').trim();
+  if (trimmedKeyId.includes(PLACEHOLDER_MARKER)) {
+    return null;
+  }
+
+  try {
+    const publicKeyObj = createPublicKey(trimmedPem);
+    if (publicKeyObj.asymmetricKeyType !== 'ed25519') {
+      return null;
+    }
+    const spkiDer = publicKeyObj.export({ type: 'spki', format: 'der' });
+    const computedKeyId = createHash('sha256')
+      .update(spkiDer)
+      .digest('hex')
+      .slice(0, 16);
+    const effectiveKeyId = trimmedKeyId || computedKeyId;
+    return {
+      keyId: effectiveKeyId,
+      publicKeyPem: trimmedPem,
+      publicKeyObj,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHubBaseOrigin(rawOrigin: string): string {
+  const fallback = DEFAULT_HVR_HUB_ORIGIN;
+  const trimmed = rawOrigin.trim().replace(/\/+$/, '');
+  if (!trimmed) return fallback;
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp = parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname);
+    if (!isHttps && !isLocalHttp) {
+      return fallback;
+    }
+    return parsed.origin;
+  } catch {
+    return fallback;
+  }
+}
+
 /**
- * Resolves effective Google Sign-In configuration from encrypted runtime `kv_config`
- * entries with environment variable fallback.
+ * Resolves effective Hub-relayed Google Sign-In settings.
+ * Hub Sign-In is enabled by default without requiring any host Google OAuth Client ID/Secret,
+ * while failing closed on actual auth calls until a valid non-placeholder Hub Ed25519 key is pinned.
  */
 export function resolveGoogleRuntimeConfig(
   config: ServerConfig,
   kvConfig: KvConfigRepository,
-): GoogleOAuthRuntimeConfig {
+  callbackOriginOverride?: string,
+): GoogleHubRuntimeConfig {
   const kvEnabled = kvConfig.get(KV_GOOGLE_ENABLED);
-  const kvClientId = kvConfig.get(KV_GOOGLE_CLIENT_ID);
-  const kvClientSecret = kvConfig.get(KV_GOOGLE_CLIENT_SECRET);
+  const enabled = kvEnabled !== null ? kvEnabled === 'true' : true;
 
-  const clientId = (kvClientId ?? config.googleClientId ?? '').trim();
-  const clientSecret = (kvClientSecret ?? config.googleClientSecret ?? '').trim();
-  const enabledFlag =
-    kvEnabled !== null ? kvEnabled === 'true' : Boolean(config.googleClientId);
-  const enabled = Boolean(enabledFlag && clientId.length > 0);
-  const redirectUri = `${config.rpOrigin.replace(/\/+$/, '')}/api/auth/google/callback`;
+  const hubOrigin = normalizeHubBaseOrigin(config.hubOrigin || DEFAULT_HVR_HUB_ORIGIN);
+  const hubIssuer = (config.hubIssuer ?? hubOrigin).trim().replace(/\/+$/, '') || hubOrigin;
+
+  const envPub = (process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM || '').trim();
+  if (envPub && !loggedEnvKeyOverrideWarning) {
+    loggedEnvKeyOverrideWarning = true;
+    console.warn(
+      '[hvr-auth] SECURITY WARNING: Admin-only DKTX_HUB_AUTH_PUBLIC_KEY_PEM override is active; overriding pinned Hub identity public key.',
+    );
+  }
+
+  const rawPem = (config.hubAuthPublicKeyPem ?? (envPub || PINNED_HVR_AUTH_PUBLIC_KEY_PEM)).trim();
+  const rawKeyId = (
+    config.hubAuthKeyId ??
+    process.env.DKTX_HUB_AUTH_KEY_ID ??
+    PINNED_HVR_AUTH_KEY_ID
+  ).trim();
+  const key = tryLoadPinnedEd25519Key(rawPem, rawKeyId || undefined);
+
+  const baseOrigin = (callbackOriginOverride ?? config.rpOrigin).replace(/\/+$/, '');
+  const redirectUri = `${baseOrigin}/api/auth/google/callback`;
 
   return {
     enabled,
-    clientId,
-    clientSecret,
-    hasClientSecret: clientSecret.length > 0,
+    ready: Boolean(enabled && key),
+    hubOrigin,
+    hubIssuer,
+    startUrl: `${hubOrigin}/api/hvr-auth/start`,
+    exchangeUrl: `${hubOrigin}/api/hvr-auth/exchange`,
+    publicKeyUrl: `${hubOrigin}/api/hvr-auth/public-key`,
     redirectUri,
-    authUrl: config.googleAuthUrl,
-    tokenUrl: config.googleTokenUrl,
-    tokenInfoUrl: config.googleTokenInfoUrl,
+    keyPinned: Boolean(key),
+    keyId: key?.keyId ?? null,
+    publicKeyPem: key?.publicKeyPem ?? null,
+    publicKeyObj: key?.publicKeyObj ?? null,
   };
 }
 
 /**
- * Projects runtime Google OAuth settings to a safe public summary without exposing secrets.
+ * Resolves a request's callback origin strictly against pre-configured trusted origins
+ * (plus localhost/127.0.0.1 loopback equivalence when rpOrigin itself is loopback HTTP)
+ * so cookie origin always matches without trusting spoofed Host headers.
+ */
+export function resolveTrustedCallbackOrigin(
+  config: ServerConfig,
+  req: Pick<Request, 'headers' | 'socket'>,
+): string {
+  const defaultOrigin = config.rpOrigin.replace(/\/+$/, '');
+  const trusted = new Set<string>([defaultOrigin]);
+
+  const addLoopbackEquivalents = (originStr: string) => {
+    try {
+      const u = new URL(originStr);
+      if (!isLoopbackHost(u.hostname)) return;
+      const portPart = u.port ? `:${u.port}` : '';
+      trusted.add(`${u.protocol}//localhost${portPart}`);
+      trusted.add(`${u.protocol}//127.0.0.1${portPart}`);
+    } catch {
+      // Ignore malformed origin entry
+    }
+  };
+
+  addLoopbackEquivalents(defaultOrigin);
+  for (const rawAllowed of config.allowedOrigins) {
+    try {
+      const clean = new URL(rawAllowed.trim()).origin;
+      trusted.add(clean);
+      addLoopbackEquivalents(clean);
+    } catch {
+      // Ignore invalid origin entry
+    }
+  }
+
+  const originHeader =
+    typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader && trusted.has(originHeader)) {
+    return originHeader;
+  }
+
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (hostHeader) {
+    const isEncrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    const scheme = isEncrypted ? 'https' : 'http';
+    const candidate = `${scheme}://${hostHeader}`;
+    if (trusted.has(candidate)) {
+      return candidate;
+    }
+    // Check configured scheme for that exact host in trusted set (e.g. TLS proxy)
+    for (const allowedOrigin of trusted) {
+      try {
+        const u = new URL(allowedOrigin);
+        if (u.host.toLowerCase() === hostHeader.toLowerCase()) {
+          return u.origin;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  return defaultOrigin;
+}
+
+/**
+ * Projects runtime Hub-relayed Google Sign-In settings to a safe public summary.
  */
 export function toGoogleConfigSummary(
-  runtime: GoogleOAuthRuntimeConfig,
+  runtime: GoogleHubRuntimeConfig,
 ): GoogleAuthConfigSummary {
   return {
     enabled: runtime.enabled,
-    clientId: runtime.clientId,
-    hasClientSecret: runtime.hasClientSecret,
+    ready: runtime.ready,
+    mode: 'hub_relay',
+    hubOrigin: runtime.hubOrigin,
+    keyPinned: runtime.keyPinned,
+    keyId: runtime.keyId,
     redirectUri: runtime.redirectUri,
   };
 }
 
 /**
- * Generates PKCE verifier/challenge and anti-CSRF `state` and `nonce` values.
+ * Generates PKCE S256 verifier/challenge (43 chars base64url) and Hub-compatible `state` and `nonce`.
  */
 export function createPkceStateBundle(): {
   codeVerifier: string;
@@ -142,36 +327,40 @@ export function createPkceStateBundle(): {
     .update(codeVerifier)
     .digest('base64url');
   const state = randomBytes(24).toString('base64url');
-  const nonce = randomBytes(16).toString('base64url');
+  const nonce = randomBytes(24).toString('base64url');
   return { codeVerifier, codeChallenge, state, nonce };
 }
 
 /**
- * Builds the Google OAuth 2.0 Authorization Code + PKCE redirect URL.
+ * Builds the `hnmo.au` Hub Google Sign-In relay redirect URL (`GET /api/hvr-auth/start`).
  */
-export function buildGoogleAuthorizationUrl(
-  runtime: GoogleOAuthRuntimeConfig,
+export function buildHubGoogleStartUrl(
+  runtime: GoogleHubRuntimeConfig,
   params: {
     codeChallenge: string;
     state: string;
     nonce: string;
+    callbackUri?: string;
   },
 ): string {
-  const url = new URL(runtime.authUrl);
-  url.searchParams.set('client_id', runtime.clientId);
-  url.searchParams.set('redirect_uri', runtime.redirectUri);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', 'openid email profile');
-  url.searchParams.set('code_challenge', params.codeChallenge);
-  url.searchParams.set('code_challenge_method', 'S256');
+  if (
+    !SAFE_TOKEN_RE.test(params.state) ||
+    !SAFE_TOKEN_RE.test(params.nonce) ||
+    !SAFE_TOKEN_RE.test(params.codeChallenge)
+  ) {
+    throw new Error('Invalid OAuth state, nonce, or PKCE code_challenge token.');
+  }
+  const url = new URL(runtime.startUrl);
+  url.searchParams.set('callback', params.callbackUri ?? runtime.redirectUri);
   url.searchParams.set('state', params.state);
   url.searchParams.set('nonce', params.nonce);
-  url.searchParams.set('prompt', 'select_account');
+  url.searchParams.set('code_challenge', params.codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
   return url.toString();
 }
 
 /**
- * Constant-time string comparison for OAuth anti-CSRF state tokens.
+ * Constant-time string comparison for OAuth state and nonce tokens.
  */
 export function constantTimeStringEquals(a: string, b: string): boolean {
   const ab = Buffer.from(a, 'utf8');
@@ -203,126 +392,319 @@ export function readRequestCookie(
   return null;
 }
 
-/**
- * Exchanges an OAuth authorization code + PKCE verifier at Google's token endpoint
- * and returns the resulting OpenID Connect `id_token`.
- */
-export async function exchangeGoogleAuthCode(
-  runtime: GoogleOAuthRuntimeConfig,
-  code: string,
-  codeVerifier: string,
-): Promise<{ idToken: string }> {
-  const form = new URLSearchParams({
-    code,
-    client_id: runtime.clientId,
-    redirect_uri: runtime.redirectUri,
-    grant_type: 'authorization_code',
-    code_verifier: codeVerifier,
-  });
-  if (runtime.clientSecret) {
-    form.set('client_secret', runtime.clientSecret);
+function mapHubExchangeFailureCode(
+  status: number,
+  rawCode: unknown,
+  rawError: unknown,
+): string {
+  const codeText =
+    typeof rawCode === 'string'
+      ? rawCode.trim().toLowerCase()
+      : typeof rawError === 'string'
+        ? rawError.trim().toLowerCase()
+        : '';
+
+  if (codeText === 'account_disabled' || codeText === 'account-disabled') {
+    return 'account_disabled';
   }
-
-  const res = await fetch(runtime.tokenUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-    },
-    body: form.toString(),
-    signal: AbortSignal.timeout(8_000),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Google token exchange failed (${res.status}).`);
+  if (
+    codeText === 'bad_origin' ||
+    codeText === 'bad-origin' ||
+    codeText === 'invalid_callback' ||
+    codeText === 'unregistered_origin' ||
+    codeText === 'origin_not_registered' ||
+    codeText === 'origin_unregistered'
+  ) {
+    return 'bad_origin';
   }
-
-  const payload = (await res.json()) as { id_token?: unknown };
-  if (typeof payload.id_token !== 'string' || !payload.id_token.trim()) {
-    throw new Error('Google token response did not include id_token.');
+  if (
+    codeText === 'auth_failed' ||
+    codeText === 'sign_in_failed' ||
+    codeText === 'sign-in-failed'
+  ) {
+    return 'auth_failed';
   }
-
-  return { idToken: payload.id_token.trim() };
+  if (codeText === 'code_expired' || codeText === 'expired') {
+    return 'state_expired';
+  }
+  if (status === 429) {
+    return 'rate_limited';
+  }
+  if (status >= 500) {
+    return 'hub_unreachable';
+  }
+  return 'token_invalid';
 }
 
 /**
- * Verifies a Google ID token via Google's `tokeninfo` endpoint (mirroring HNMO Portal.cs),
- * enforcing mandatory issuer (`iss`), mandatory expiration (`exp`), mandatory single-use `nonce`,
- * single-use token replay rejection, audience match, and verified email.
+ * Exchanges a single-use opaque Hub relay code (`POST /api/hvr-auth/exchange`) for a
+ * domain-separated Ed25519-signed HVR identity assertion.
  */
-export async function verifyGoogleIdToken(
-  runtime: GoogleOAuthRuntimeConfig,
-  idToken: string,
-  expectedNonce: string,
-): Promise<VerifiedGoogleClaims> {
-  if (!runtime.clientId) {
-    throw new Error('Google Client ID is not configured.');
+export async function exchangeHubAuthCode(
+  runtime: GoogleHubRuntimeConfig,
+  params: {
+    code: string;
+    callback: string;
+    nonce: string;
+    codeVerifier: string;
+  },
+): Promise<HubAuthExchangeResponse> {
+  if (!runtime.keyPinned || !runtime.keyId || !runtime.publicKeyObj) {
+    throw new HubAuthExchangeError(
+      'hub_key_not_pinned',
+      'Hub identity public key is not pinned on this Control Plane.',
+    );
   }
-  if (!expectedNonce || !expectedNonce.trim()) {
-    throw new Error('Single-use Google OAuth nonce is required.');
+  if (!params.codeVerifier || !SAFE_TOKEN_RE.test(params.codeVerifier)) {
+    throw new HubAuthExchangeError('token_invalid', 'Mandatory PKCE S256 verifier is missing.');
   }
-  const verifyUrl = new URL(runtime.tokenInfoUrl);
-  verifyUrl.searchParams.set('id_token', idToken);
 
-  const res = await fetch(verifyUrl, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    redirect: 'error',
-    signal: AbortSignal.timeout(8_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(runtime.exchangeUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      redirect: 'error',
+      body: JSON.stringify({
+        code: params.code,
+        callback: params.callback,
+        nonce: params.nonce,
+        verifier: params.codeVerifier,
+      }),
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (err) {
+    throw new HubAuthExchangeError(
+      'hub_unreachable',
+      err instanceof Error
+        ? `Cannot reach ${runtime.hubOrigin}: ${err.message}`
+        : `Cannot reach ${runtime.hubOrigin}.`,
+    );
+  }
+
+  const rawText = await res.text();
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_EXCHANGE_RESPONSE_BYTES) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub exchange response exceeded maximum allowed size.',
+      res.status,
+    );
+  }
+
+  let parsed: Record<string, unknown> = {};
+  if (rawText.trim().length > 0) {
+    try {
+      const dec = JSON.parse(rawText) as unknown;
+      if (dec && typeof dec === 'object' && !Array.isArray(dec)) {
+        parsed = dec as Record<string, unknown>;
+      }
+    } catch {
+      parsed = {};
+    }
+  }
 
   if (!res.ok) {
-    throw new Error(`Google ID token rejected (${res.status}).`);
+    const mappedCode = mapHubExchangeFailureCode(
+      res.status,
+      parsed.code,
+      parsed.error,
+    );
+    const msg =
+      typeof parsed.message === 'string'
+        ? parsed.message
+        : typeof parsed.error === 'string'
+          ? parsed.error
+          : `Hub exchange rejected (${res.status}).`;
+    throw new HubAuthExchangeError(mappedCode, msg, res.status);
   }
 
-  const claims = (await res.json()) as {
-    sub?: unknown;
-    aud?: unknown;
-    email?: unknown;
-    email_verified?: unknown;
-    iss?: unknown;
-    exp?: unknown;
-    nonce?: unknown;
-    jti?: unknown;
-    name?: unknown;
-  };
+  return parsed as HubAuthExchangeResponse;
+}
+
+/**
+ * Verifies an Ed25519-signed HVR identity assertion against the compiled/configured Hub pin,
+ * strictly checking key ID, domain prefix (`HNMO-HVR-IDENTITY-V1\n`), purpose (`hvr-google-signin-v1`),
+ * issuer, callback audience, constant-time nonce, validity window (`nbf`/`exp`), verified email, and replay.
+ */
+export function verifyHubIdentityAssertion(
+  runtime: GoogleHubRuntimeConfig,
+  envelope: HubAuthExchangeResponse,
+  expected: {
+    expectedCallback: string;
+    expectedNonce: string;
+  },
+): VerifiedGoogleClaims {
+  if (!runtime.keyPinned || !runtime.keyId || !runtime.publicKeyObj) {
+    throw new HubAuthExchangeError(
+      'hub_key_not_pinned',
+      'Hub Google identity public key is not pinned.',
+    );
+  }
+  if (!expected.expectedNonce || !expected.expectedNonce.trim()) {
+    throw new HubAuthExchangeError('token_invalid', 'Single-use nonce is required.');
+  }
+  if (envelope.ok !== true) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub exchange response was not ok.');
+  }
+
+  const envKeyId = typeof envelope.keyId === 'string' ? envelope.keyId.trim() : '';
+  if (!envKeyId || envKeyId.toLowerCase() !== runtime.keyId.toLowerCase()) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion keyId does not match pinned HVR Hub key.',
+    );
+  }
+
+  const payloadB64 = typeof envelope.payloadB64 === 'string' ? envelope.payloadB64.trim() : '';
+  const signatureB64 =
+    typeof envelope.signatureB64 === 'string' ? envelope.signatureB64.trim() : '';
+  if (!payloadB64 || !signatureB64) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion is missing payloadB64 or signatureB64.',
+    );
+  }
+
+  const sigBytes = Buffer.from(signatureB64, 'base64url');
+  if (sigBytes.length !== 64 || sigBytes.toString('base64url') !== signatureB64) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion Ed25519 signature encoding is invalid.',
+    );
+  }
+
+  const payloadBytes = Buffer.from(payloadB64, 'base64url');
+  if (
+    payloadBytes.length === 0 ||
+    payloadBytes.length > MAX_EXCHANGE_RESPONSE_BYTES ||
+    payloadBytes.toString('base64url') !== payloadB64
+  ) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion payload encoding is invalid.',
+    );
+  }
+
+  const signedMessage = Buffer.concat([
+    Buffer.from(HVR_HUB_AUTH_SIGN_DOMAIN, 'utf8'),
+    payloadBytes,
+  ]);
+  if (!edVerify(null, signedMessage, runtime.publicKeyObj, sigBytes)) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion Ed25519 signature verification failed.',
+    );
+  }
+
+  let claims: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(payloadBytes.toString('utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not object');
+    }
+    claims = parsed as Record<string, unknown>;
+  } catch {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion payload is not valid JSON.',
+    );
+  }
+
+  if (claims.schemaVersion !== 1) {
+    throw new HubAuthExchangeError('token_invalid', 'Unsupported assertion schemaVersion.');
+  }
+  if (claims.purpose !== HVR_HUB_AUTH_PURPOSE) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion purpose mismatch (cross-purpose token refused).',
+    );
+  }
+
+  const claimKeyId = typeof claims.keyId === 'string' ? claims.keyId.trim() : '';
+  if (!claimKeyId || claimKeyId.toLowerCase() !== runtime.keyId.toLowerCase()) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Signed claim keyId does not match pinned HVR Hub key.',
+    );
+  }
+
+  const iss = typeof claims.iss === 'string' ? claims.iss.trim().replace(/\/+$/, '') : '';
+  if (!iss || iss !== runtime.hubIssuer) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion issuer mismatch.',
+    );
+  }
+
+  const aud = typeof claims.aud === 'string' ? claims.aud.trim() : '';
+  if (!aud || aud !== expected.expectedCallback) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion callback audience mismatch.',
+    );
+  }
+
+  const claimNonce = typeof claims.nonce === 'string' ? claims.nonce : '';
+  if (!claimNonce || !constantTimeStringEquals(claimNonce, expected.expectedNonce)) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion nonce mismatch.',
+    );
+  }
+
+  if (claims.emailVerified !== true) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub Google email must be verified.',
+    );
+  }
 
   const sub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
-  const aud = typeof claims.aud === 'string' ? claims.aud.trim() : '';
   const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
-  const emailVerified =
-    claims.email_verified === true || claims.email_verified === 'true';
-
   if (!sub || !email || !email.includes('@')) {
-    throw new Error('Google token is missing required subject or email claim.');
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion is missing sub or verified email.',
+    );
   }
-  if (aud !== runtime.clientId) {
-    throw new Error('Google token audience mismatch.');
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof claims.iat !== 'number' || !Number.isFinite(claims.iat)) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion missing iat.');
   }
-  if (!emailVerified) {
-    throw new Error('Google email address must be verified.');
+  if (typeof claims.nbf !== 'number' || !Number.isFinite(claims.nbf)) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion missing nbf.');
   }
-  if (typeof claims.iss !== 'string' || !VALID_GOOGLE_ISSUERS.has(claims.iss)) {
-    throw new Error('Google token is missing or has an invalid issuer.');
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion missing exp.');
   }
-  if (
-    claims.exp === undefined ||
-    claims.exp === null ||
-    (typeof claims.exp !== 'number' &&
-      (typeof claims.exp !== 'string' || claims.exp.trim().length === 0))
-  ) {
-    throw new Error('Google token is missing a required expiration claim.');
+
+  if (nowSec + 30 < claims.nbf) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion is not yet valid (nbf).');
   }
-  const expSec = Number(claims.exp);
-  if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000) - 30) {
-    throw new Error('Google token has expired or has an invalid expiration.');
+  if (claims.exp <= nowSec - 30) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion has expired (exp).');
   }
-  const tokenNonce = typeof claims.nonce === 'string' ? claims.nonce : '';
-  if (!tokenNonce || !constantTimeStringEquals(tokenNonce, expectedNonce)) {
-    throw new Error('Google token nonce mismatch.');
+  if (claims.exp < claims.iat || claims.exp - claims.iat > MAX_ASSERTION_LIFETIME_SEC) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion validity window is outside permitted bounds.',
+    );
   }
-  if (!recordSingleUseGoogleToken(idToken, expSec, claims.jti)) {
-    throw new Error('Google token replay detected; sign in again.');
+
+  const jti = typeof claims.jti === 'string' ? claims.jti.trim() : '';
+  if (!jti) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion missing jti.');
+  }
+
+  if (!recordSingleUseAssertion(`${payloadB64}.${signatureB64}`, claims.exp, jti, claimNonce)) {
+    throw new HubAuthExchangeError(
+      'token_invalid',
+      'Hub identity assertion replay detected; sign in again.',
+    );
   }
 
   return {
@@ -335,7 +717,8 @@ export async function verifyGoogleIdToken(
 
 /**
  * Matches verified Google claims against explicitly allowlisted `dktx` users only.
- * Never auto-provisions new users. Pins immutable `google_sub` on first pre-bound email match.
+ * Links by pinned `google_sub`, pre-bound `google_email`, or unbound email `loginName`.
+ * Never auto-provisions arbitrary unknown Google accounts.
  */
 export function matchAndPinAllowlistedGoogleUser(
   usersRepo: UsersRepository,
@@ -347,18 +730,27 @@ export function matchAndPinAllowlistedGoogleUser(
   }
 
   const byEmail = usersRepo.findByGoogleEmail(claims.email);
-  if (!byEmail) {
-    return { status: 'not_allowlisted' };
+  if (byEmail) {
+    if (byEmail.googleSub && byEmail.googleSub !== claims.sub) {
+      return { status: 'sub_mismatch', user: byEmail };
+    }
+    const pinned = usersRepo.pinGoogleSub(byEmail.id, claims.sub, claims.email);
+    if (!pinned) {
+      return { status: 'sub_mismatch', user: byEmail };
+    }
+    return { status: 'matched', user: pinned, newlyPinned: true };
   }
 
-  if (byEmail.googleSub && byEmail.googleSub !== claims.sub) {
-    return { status: 'sub_mismatch', user: byEmail };
+  // Fallback for local users created with an email loginName before googleEmail was set.
+  if (claims.email.includes('@')) {
+    const byLogin = usersRepo.findByLoginName(claims.email);
+    if (byLogin && !byLogin.googleSub && !byLogin.googleEmail) {
+      const pinned = usersRepo.pinGoogleSub(byLogin.id, claims.sub, claims.email);
+      if (pinned) {
+        return { status: 'matched', user: pinned, newlyPinned: true };
+      }
+    }
   }
 
-  const pinned = usersRepo.pinGoogleSub(byEmail.id, claims.sub, claims.email);
-  if (!pinned) {
-    return { status: 'sub_mismatch', user: byEmail };
-  }
-
-  return { status: 'matched', user: pinned, newlyPinned: true };
+  return { status: 'not_allowlisted' };
 }

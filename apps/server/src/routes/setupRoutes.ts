@@ -361,7 +361,7 @@ export function createSetupRouter(
           realOracleAccountsCount,
           sandboxAccountsCount,
           pairedDevicesCount,
-          googleAuthEnabled: googleRuntime.enabled,
+          googleAuthEnabled: Boolean(googleRuntime.enabled && googleRuntime.keyPinned),
           hnmoLinksCount,
         },
         localSecurity,

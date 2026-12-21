@@ -257,15 +257,16 @@ export interface UserProfile {
 
 export interface GoogleAuthConfigSummary {
   enabled: boolean;
-  clientId: string;
-  hasClientSecret: boolean;
+  ready: boolean;
+  mode: 'hub_relay';
+  hubOrigin: string;
+  keyPinned: boolean;
+  keyId: string | null;
   redirectUri: string;
 }
 
 export interface GoogleAuthConfigUpdateInput {
   enabled: boolean;
-  clientId: string;
-  clientSecret?: string;
 }
 
 export interface TailscaleAclFinding {

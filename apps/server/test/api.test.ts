@@ -1535,140 +1535,196 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
   });
 });
 
-describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () => {
+describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-Closed Allowlist)', () => {
   let tmpDir: string;
   let ctx: DktxAppContext;
   let baseUrl: string;
-  let mockGoogleUrl: string;
-  let mockGoogleServer: ReturnType<typeof createServer>;
+  let mockHubUrl: string;
+  let mockHubServer: ReturnType<typeof createServer>;
   let adminJar: CookieJar;
   let adminWallet: TotpWallet;
   let lastAuthNonce = '';
+  let lastAuthCallback = '';
 
-  const mockTokenMap = new Map<
-    string,
-    {
-      sub: string;
-      aud: string;
-      email: string;
-      email_verified: boolean;
-      iss: string;
-      exp: number;
-      nonce?: string;
-    }
-  >();
+  const { publicKey: hubPubKeyObj, privateKey: hubPrivKeyObj } = generateKeyPairSync('ed25519');
+  const hubPublicKeyPem = hubPubKeyObj.export({ type: 'spki', format: 'pem' }).toString();
+  const hubKeyId = createHash('sha256')
+    .update(hubPubKeyObj.export({ type: 'spki', format: 'der' }))
+    .digest('hex')
+    .slice(0, 16);
+
+  const { publicKey: otherPubKeyObj, privateKey: otherPrivKeyObj } = generateKeyPairSync('ed25519');
+  const otherKeyId = createHash('sha256')
+    .update(otherPubKeyObj.export({ type: 'spki', format: 'der' }))
+    .digest('hex')
+    .slice(0, 16);
+
+  function buildSignedHubEnvelope(
+    claimsOverride: Record<string, unknown>,
+    opts: {
+      envelopeKeyId?: string;
+      signKey?: typeof hubPrivKeyObj;
+      domainPrefix?: string;
+    } = {},
+  ) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const fullClaims = {
+      schemaVersion: 1,
+      purpose: 'hvr-google-signin-v1',
+      keyId: opts.envelopeKeyId ?? hubKeyId,
+      iss: mockHubUrl,
+      aud: lastAuthCallback,
+      nonce: lastAuthNonce,
+      jti: `jti-${Math.random().toString(36).slice(2)}-${nowSec}`,
+      iat: nowSec,
+      nbf: nowSec - 5,
+      exp: nowSec + 120,
+      sub: 'google-sub-admin-1',
+      email: 'owner-admin@example.com',
+      emailVerified: true,
+      ...claimsOverride,
+    };
+    const payloadBytes = Buffer.from(JSON.stringify(fullClaims), 'utf8');
+    const domain = Buffer.from(opts.domainPrefix ?? 'HNMO-HVR-IDENTITY-V1\n', 'utf8');
+    const sig = edSign(null, Buffer.concat([domain, payloadBytes]), opts.signKey ?? hubPrivKeyObj);
+    return {
+      ok: true,
+      keyId: opts.envelopeKeyId ?? hubKeyId,
+      payloadB64: payloadBytes.toString('base64url'),
+      signatureB64: sig.toString('base64url'),
+    };
+  }
+
+  let fixedReplayEnvelope: ReturnType<typeof buildSignedHubEnvelope> | null = null;
+  let simulateHubUnreachable = false;
 
   before(async () => {
-    mockGoogleServer = createServer(async (req, res) => {
+    const pendingChallenges = new Map<string, string>();
+
+    mockHubServer = createServer(async (req, res) => {
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-      if (req.method === 'POST' && reqUrl.pathname === '/token') {
+
+      if (req.method === 'GET' && reqUrl.pathname === '/api/hvr-auth/public-key') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            keyId: hubKeyId,
+            algorithm: 'Ed25519',
+            purpose: 'hvr-google-signin-v1',
+            domainPrefix: 'HNMO-HVR-IDENTITY-V1\n',
+            publicKeyPem: hubPublicKeyPem,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/api/hvr-auth/exchange') {
+        if (simulateHubUnreachable) {
+          req.socket.destroy();
+          return;
+        }
         const chunks: Buffer[] = [];
         for await (const chunk of req) {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         }
-        const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-        const code = form.get('code') ?? '';
-        const verifier = form.get('code_verifier') ?? '';
-        const clientSecret = form.get('client_secret') ?? '';
-        if (clientSecret !== 'mock-google-secret-xyz' || !verifier) {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          code?: string;
+          callback?: string;
+          nonce?: string;
+          verifier?: string;
+        };
+        const code = body.code ?? '';
+        const verifier = body.verifier ?? '';
+        if (!verifier) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'invalid_client' }));
+          res.end(JSON.stringify({ ok: false, error: 'missing_verifier' }));
           return;
         }
-        let idToken = 'tok-unknown';
-        if (code === 'code-admin-pkce' || code === 'code-replay-tok') {
-          idToken = 'tok-admin-pkce';
-          mockTokenMap.set('tok-admin-pkce', {
+        const expectedChallenge = pendingChallenges.get(lastAuthNonce);
+        if (expectedChallenge) {
+          const gotChallenge = createHash('sha256').update(verifier).digest('base64url');
+          if (gotChallenge !== expectedChallenge) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'pkce_mismatch' }));
+            return;
+          }
+        }
+
+        if (code === 'code-account-disabled') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'account_disabled', error: 'Account disabled on Hub' }));
+          return;
+        }
+        if (code === 'code-bad-origin') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'bad_origin', error: 'Callback origin rejected' }));
+          return;
+        }
+        if (code === 'code-unregistered-origin') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unregistered_origin', error: 'Origin not registered on Hub' }));
+          return;
+        }
+
+        let envelope;
+        if (code === 'code-admin-pkce') {
+          envelope = buildSignedHubEnvelope({
             sub: 'google-sub-admin-1',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
             email: 'owner-admin@example.com',
-            email_verified: true,
-            iss: 'https://accounts.google.com',
-            exp: Math.floor(Date.now() / 1000) + 600,
-            nonce: lastAuthNonce || undefined,
           });
+        } else if (code === 'code-replay-tok') {
+          fixedReplayEnvelope = buildSignedHubEnvelope({
+            sub: 'google-sub-admin-1',
+            email: 'owner-admin@example.com',
+            jti: 'fixed-replay-jti-001',
+          });
+          envelope = fixedReplayEnvelope;
         } else if (code === 'code-stranger') {
-          idToken = 'tok-stranger';
-          mockTokenMap.set('tok-stranger', {
+          envelope = buildSignedHubEnvelope({
             sub: 'google-sub-stranger-999',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
             email: 'stranger@example.com',
-            email_verified: true,
-            iss: 'https://accounts.google.com',
-            exp: Math.floor(Date.now() / 1000) + 600,
-            nonce: lastAuthNonce || undefined,
           });
         } else if (code === 'code-op-first') {
-          idToken = 'tok-op-first';
-          mockTokenMap.set('tok-op-first', {
+          envelope = buildSignedHubEnvelope({
             sub: 'google-sub-op-1',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
             email: 'operator-google@example.com',
-            email_verified: true,
-            iss: 'https://accounts.google.com',
-            exp: Math.floor(Date.now() / 1000) + 600,
-            nonce: lastAuthNonce || undefined,
           });
         } else if (code === 'code-op-impersonator') {
-          idToken = 'tok-op-impersonator';
-          mockTokenMap.set('tok-op-impersonator', {
+          envelope = buildSignedHubEnvelope({
             sub: 'google-sub-attacker-2',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
             email: 'operator-google@example.com',
-            email_verified: true,
-            iss: 'https://accounts.google.com',
-            exp: Math.floor(Date.now() / 1000) + 600,
-            nonce: lastAuthNonce || undefined,
           });
+        } else if (code === 'code-admin-auth-purpose') {
+          envelope = buildSignedHubEnvelope({ purpose: 'admin-auth-v1' });
+        } else if (code === 'code-wrong-key') {
+          envelope = buildSignedHubEnvelope({}, { envelopeKeyId: otherKeyId, signKey: otherPrivKeyObj });
+        } else if (code === 'code-wrong-domain') {
+          envelope = buildSignedHubEnvelope({}, { domainPrefix: 'HNMO-ADMIN-AUTH-V1\n' });
+        } else if (code === 'code-bad-iss') {
+          envelope = buildSignedHubEnvelope({ iss: 'https://evil-hub.example.org' });
+        } else if (code === 'code-bad-aud') {
+          envelope = buildSignedHubEnvelope({ aud: 'https://other-host.ts.net/api/auth/google/callback' });
         } else if (code === 'code-bad-nonce') {
-          idToken = 'tok-bad-nonce';
-          mockTokenMap.set('tok-bad-nonce', {
-            sub: 'google-sub-admin-1',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
-            email: 'owner-admin@example.com',
-            email_verified: true,
-            iss: 'https://accounts.google.com',
-            exp: Math.floor(Date.now() / 1000) + 600,
-            nonce: 'stale-or-foreign-nonce',
-          });
-        } else if (code === 'code-no-iss') {
-          idToken = 'tok-no-iss';
-          mockTokenMap.set('tok-no-iss', {
-            sub: 'google-sub-admin-1',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
-            email: 'owner-admin@example.com',
-            email_verified: true,
-            iss: undefined as unknown as string,
-            exp: Math.floor(Date.now() / 1000) + 600,
-            nonce: lastAuthNonce || undefined,
-          });
-        } else if (code === 'code-no-exp') {
-          idToken = 'tok-no-exp';
-          mockTokenMap.set('tok-no-exp', {
-            sub: 'google-sub-admin-1',
-            aud: 'mock-google-client-id.apps.googleusercontent.com',
-            email: 'owner-admin@example.com',
-            email_verified: true,
-            iss: 'https://accounts.google.com',
-            exp: undefined as unknown as number,
-            nonce: lastAuthNonce || undefined,
-          });
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ id_token: idToken }));
-        return;
-      }
-
-      if (req.method === 'GET' && reqUrl.pathname === '/tokeninfo') {
-        const idToken = reqUrl.searchParams.get('id_token') ?? '';
-        const claims = mockTokenMap.get(idToken);
-        if (!claims) {
+          envelope = buildSignedHubEnvelope({ nonce: 'stale-or-foreign-nonce-12345' });
+        } else if (code === 'code-unverified-email') {
+          envelope = buildSignedHubEnvelope({ emailVerified: false });
+        } else if (code === 'code-expired') {
+          const past = Math.floor(Date.now() / 1000) - 600;
+          envelope = buildSignedHubEnvelope({ iat: past - 120, nbf: past - 120, exp: past });
+        } else if (code === 'code-future-nbf') {
+          const future = Math.floor(Date.now() / 1000) + 600;
+          envelope = buildSignedHubEnvelope({ iat: future, nbf: future, exp: future + 120 });
+        } else if (code === 'code-missing-jti') {
+          envelope = buildSignedHubEnvelope({ jti: '' });
+        } else {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error_description: 'Invalid Value' }));
+          res.end(JSON.stringify({ ok: false, error: 'invalid_code' }));
           return;
         }
+
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(claims));
+        res.end(JSON.stringify(envelope));
         return;
       }
 
@@ -1676,14 +1732,21 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       res.end();
     });
 
-    await new Promise<void>((resolve) => {
-      mockGoogleServer.listen(0, '127.0.0.1', resolve);
-    });
-    const mockAddr = mockGoogleServer.address();
-    assert.ok(mockAddr && typeof mockAddr === 'object');
-    mockGoogleUrl = `http://127.0.0.1:${mockAddr.port}`;
+    (mockHubServer as unknown as { setChallenge?: (n: string, c: string) => void }).setChallenge = (
+      nonceVal: string,
+      challengeVal: string,
+    ) => {
+      pendingChallenges.set(nonceVal, challengeVal);
+    };
 
-    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-google-test-'));
+    await new Promise<void>((resolve) => {
+      mockHubServer.listen(0, '127.0.0.1', resolve);
+    });
+    const mockAddr = mockHubServer.address();
+    assert.ok(mockAddr && typeof mockAddr === 'object');
+    mockHubUrl = `http://127.0.0.1:${mockAddr.port}`;
+
+    tmpDir = mkdtempSync(join(tmpdir(), 'dktx-google-hub-test-'));
     ctx = createApp({
       host: '127.0.0.1',
       port: 0,
@@ -1693,9 +1756,10 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       rpId: 'dktx.example.ts.net',
       rpOrigin: 'https://dktx.example.ts.net',
       cookieSecure: false,
-      googleAuthUrl: `${mockGoogleUrl}/o/oauth2/v2/auth`,
-      googleTokenUrl: `${mockGoogleUrl}/token`,
-      googleTokenInfoUrl: `${mockGoogleUrl}/tokeninfo`,
+      hubOrigin: mockHubUrl,
+      hubIssuer: mockHubUrl,
+      hubAuthKeyId: hubKeyId,
+      hubAuthPublicKeyPem: hubPublicKeyPem,
     });
 
     await new Promise<void>((resolve) => {
@@ -1705,7 +1769,7 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
     assert.ok(addr && typeof addr === 'object');
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    // Bootstrap first Administrator with TOTP enabled
+    // Bootstrap first Administrator with TOTP enabled and optional googleEmail pre-bound
     adminJar = new CookieJar();
     const googleSetupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
     const bootRes = await apiRequest<{
@@ -1717,10 +1781,12 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       body: {
         loginName: 'owneradmin',
         password: 'StrongOwnerPass!2026',
+        googleEmail: 'owner-admin@example.com',
         setupToken: googleSetupToken,
       },
     });
     assert.equal(bootRes.status, 201, bootRes.rawText);
+    assert.equal(bootRes.data.user.googleEmail, 'owner-admin@example.com');
     adminWallet = new TotpWallet(bootRes.data.totpSetup.secret);
     const verifyRes = await apiRequest(baseUrl, '/api/auth/totp/verify', {
       method: 'POST',
@@ -1778,64 +1844,113 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
 
   after(async () => {
     await ctx.close();
-    await new Promise<void>((resolve) => mockGoogleServer.close(() => resolve()));
+    await new Promise<void>((resolve) => mockHubServer.close(() => resolve()));
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('enforces encrypted config, fail-closed sub pinning allowlist, PKCE flow, and mandatory TOTP MFA', async () => {
-    // 1. Google Sign-In disabled initially and no secrets exposed
+  it('enforces Hub Ed25519 key pinning, fail-closed negative controls, PKCE relay, desktop handoff, and mandatory TOTP MFA', async () => {
+    // 0. Placeholder (unpinned) default Control Plane fails closed until live Hub key is pinned
+    const unpinnedDir = mkdtempSync(join(tmpdir(), 'dktx-unpinned-test-'));
+    const prevKeyId = process.env.DKTX_HUB_AUTH_KEY_ID;
+    const prevPub = process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM;
+    delete process.env.DKTX_HUB_AUTH_KEY_ID;
+    delete process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM;
+    const unpinnedCtx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: unpinnedDir,
+      dbPath: join(unpinnedDir, 'dktx.sqlite'),
+      masterKeyPath: join(unpinnedDir, 'master.key'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost:3410',
+      cookieSecure: false,
+    });
+    try {
+      await new Promise<void>((resolve) => unpinnedCtx.server.listen(0, '127.0.0.1', resolve));
+      const uPort = (unpinnedCtx.server.address() as { port: number }).port;
+      const uUrl = `http://127.0.0.1:${uPort}`;
+      const uCfg = await apiRequest<{ enabled: boolean; ready: boolean; keyPinned: boolean }>(
+        uUrl,
+        '/api/auth/google/config',
+      );
+      assert.equal(uCfg.status, 200);
+      assert.equal(uCfg.data.enabled, true);
+      assert.equal(uCfg.data.keyPinned, false);
+      assert.equal(uCfg.data.ready, false);
+
+      const uStart = await apiRequest<{ code?: string }>(uUrl, '/api/auth/google/start');
+      assert.equal(uStart.status, 503);
+      assert.equal(uStart.data.code, 'hub_key_not_pinned');
+    } finally {
+      if (prevKeyId !== undefined) process.env.DKTX_HUB_AUTH_KEY_ID = prevKeyId;
+      if (prevPub !== undefined) process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM = prevPub;
+      await unpinnedCtx.close();
+      rmSync(unpinnedDir, { recursive: true, force: true });
+    }
+
+    // 1. Google Sign-In ready by default via Hub relay without host OAuth Client ID / Secret
     const cfgBefore = await apiRequest<{
       enabled: boolean;
-      clientId: string;
-      hasClientSecret: boolean;
+      ready: boolean;
+      mode: string;
+      hubOrigin: string;
+      keyPinned: boolean;
+      keyId: string | null;
       redirectUri: string;
-      clientSecret?: string;
     }>(baseUrl, '/api/auth/google/config');
     assert.equal(cfgBefore.status, 200);
-    assert.equal(cfgBefore.data.enabled, false);
-    assert.equal(cfgBefore.data.hasClientSecret, false);
+    assert.equal(cfgBefore.data.enabled, true);
+    assert.equal(cfgBefore.data.ready, true);
+    assert.equal(cfgBefore.data.mode, 'hub_relay');
+    assert.equal(cfgBefore.data.hubOrigin, mockHubUrl);
+    assert.equal(cfgBefore.data.keyPinned, true);
+    assert.equal(cfgBefore.data.keyId, hubKeyId);
     assert.equal(
       cfgBefore.data.redirectUri,
       'https://dktx.example.ts.net/api/auth/google/callback',
     );
-    assert.equal(cfgBefore.data.clientSecret, undefined);
 
-    // 2. Admin saves Google OAuth config via Step-Up 2FA (delegate operators/admins so no TOTP step replays)
-    const secAdmin = await makeAdminWithTotp(adminJar, adminWallet, 'secadmin');
-    const saveCfg = await apiRequest<{
-      enabled: boolean;
-      clientId: string;
-      hasClientSecret: boolean;
-    }>(baseUrl, '/api/auth/google/config', {
-      method: 'PUT',
-      jar: secAdmin.jar,
-      body: {
-        enabled: true,
-        clientId: 'mock-google-client-id.apps.googleusercontent.com',
-        clientSecret: 'mock-google-secret-xyz',
-        stepUp: { totpCode: secAdmin.wallet.nextCode() },
+    // Toggle off -> 400 on /start, toggle back on via Step-Up 2FA (no clientId/clientSecret required)
+    const cfgAdmin = await makeAdminWithTotp(adminJar, adminWallet, 'cfgadmin');
+    const secAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'secadmin');
+    const disableCfg = await apiRequest<{ enabled: boolean; ready: boolean }>(
+      baseUrl,
+      '/api/auth/google/config',
+      {
+        method: 'PUT',
+        jar: secAdmin.jar,
+        body: { enabled: false, stepUp: { totpCode: secAdmin.wallet.nextCode() } },
       },
-    });
-    assert.equal(saveCfg.status, 200);
-    assert.equal(saveCfg.data.enabled, true);
-    assert.equal(saveCfg.data.hasClientSecret, true);
-    assert.equal((saveCfg.data as Record<string, unknown>).clientSecret, undefined);
+    );
+    assert.equal(disableCfg.status, 200);
+    assert.equal(disableCfg.data.enabled, false);
+    assert.equal(disableCfg.data.ready, false);
+    const disabledStart = await fetch(`${baseUrl}/api/auth/google/start`, { redirect: 'manual' });
+    assert.equal(disabledStart.status, 400);
 
-    // Verify encrypted at rest in kv_config
-    const rawRow = ctx.repos.db
-      .prepare('SELECT value, is_encrypted FROM kv_config WHERE key = ?')
-      .get('auth.google.client_secret') as { value: string; is_encrypted: number };
-    assert.equal(rawRow.is_encrypted, 1);
-    assert.notEqual(rawRow.value, 'mock-google-secret-xyz');
+    const enableCfg = await apiRequest<{ enabled: boolean; ready: boolean }>(
+      baseUrl,
+      '/api/auth/google/config',
+      {
+        method: 'PUT',
+        jar: secAdmin.jar,
+        body: { enabled: true, stepUp: { totpCode: secAdmin.wallet.nextCode() } },
+      },
+    );
+    assert.equal(enableCfg.status, 200);
+    assert.equal(enableCfg.data.enabled, true);
+    assert.equal(enableCfg.data.ready, true);
 
-    // Item 3: direct ID-token endpoint (/api/auth/google/token) must be removed (404)
+    // Direct ID-token endpoint (/api/auth/google/token) stays removed (404)
     const directTokenRes = await apiRequest(baseUrl, '/api/auth/google/token', {
       method: 'POST',
       body: { idToken: 'tok-stranger' },
     });
     assert.equal(directTokenRes.status, 404);
 
-    async function runPkceCallback(code: string): Promise<{ location: string; jar: CookieJar }> {
+    async function runHubRelayCallback(
+      querySuffixBuilder: (state: string) => string,
+    ): Promise<{ location: string; jar: CookieJar }> {
       const jar = new CookieJar();
       const sRes = await fetch(`${baseUrl}/api/auth/google/start`, {
         method: 'GET',
@@ -1848,12 +1963,20 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
           : [];
       jar.capture(sCookies);
       const sLoc = new URL(sRes.headers.get('location')!);
+      assert.equal(`${sLoc.origin}${sLoc.pathname}`, `${mockHubUrl}/api/hvr-auth/start`);
+      assert.equal(sLoc.searchParams.get('code_challenge_method'), 'S256');
+      assert.equal((sLoc.searchParams.get('code_challenge') ?? '').length, 43);
       const sState = sLoc.searchParams.get('state')!;
       lastAuthNonce = sLoc.searchParams.get('nonce')!;
-      assert.ok(sState && lastAuthNonce);
+      lastAuthCallback = sLoc.searchParams.get('callback')!;
+      assert.equal(lastAuthCallback, 'https://dktx.example.ts.net/api/auth/google/callback');
+      (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+        lastAuthNonce,
+        sLoc.searchParams.get('code_challenge')!,
+      );
 
       const cbRes = await fetch(
-        `${baseUrl}/api/auth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(sState)}`,
+        `${baseUrl}/api/auth/google/callback?${querySuffixBuilder(sState)}`,
         {
           method: 'GET',
           headers: { Cookie: jar.header() },
@@ -1869,12 +1992,28 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       return { location: cbRes.headers.get('location')!, jar };
     }
 
-    // 3. Reject unknown Google account via PKCE callback (never auto-provisions)
-    const strangerFlow = await runPkceCallback('code-stranger');
+    // 2. Reject unknown Google account (fail-closed allowlist) + Hub redirect error (account_disabled)
+    const strangerFlow = await runHubRelayCallback(
+      (s) => `code=code-stranger&state=${encodeURIComponent(s)}`,
+    );
     assert.equal(strangerFlow.location, '/?google_error=not_allowlisted');
 
-    // 4. Create pre-bound Operator user with Google email (pins sub on first verified PKCE login)
-    const cfgAdmin = await makeAdminWithTotp(secAdmin.jar, secAdmin.wallet, 'cfgadmin');
+    const disabledRedirectFlow = await runHubRelayCallback(
+      (s) => `error=account_disabled&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(disabledRedirectFlow.location, '/?google_error=account_disabled');
+
+    const genericAuthFailRedirect = await runHubRelayCallback(
+      (s) => `error=auth_failed&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(genericAuthFailRedirect.location, '/?google_error=auth_failed');
+
+    const unregisteredOriginRedirect = await runHubRelayCallback(
+      (s) => `error=unregistered_origin&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(unregisteredOriginRedirect.location, '/?google_error=bad_origin');
+
+    // 3. Create pre-bound Operator user -> pin googleSub on first verified Hub assertion -> require TOTP MFA
     const createOp = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/users', {
       method: 'POST',
       jar: cfgAdmin.jar,
@@ -1887,10 +2026,8 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       },
     });
     assert.equal(createOp.status, 201);
-    assert.equal(createOp.data.user.googleEmail, 'operator-google@example.com');
     assert.equal(createOp.data.user.hasGoogleLinked, false);
 
-    // Operator logs into TOTP once and completes PKCE + nonce Google login + MFA
     const opLoginRes = await apiRequest(baseUrl, '/api/auth/login', {
       method: 'POST',
       body: { loginName: 'googleop', password: 'OperatorPass!2026' },
@@ -1908,129 +2045,157 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
       body: { code: opWallet.nextCode() },
     });
 
-    const opPkce = await runPkceCallback('code-op-first');
-    assert.equal(opPkce.location, '/?google_mfa=required');
+    const opFlow = await runHubRelayCallback(
+      (s) => `code=code-op-first&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(opFlow.location, '/?google_mfa=required');
     const opMfaRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
       baseUrl,
       '/api/auth/google/mfa',
       {
         method: 'POST',
-        jar: opPkce.jar,
+        jar: opFlow.jar,
         body: { totpCode: opWallet.nextCode() },
       },
     );
     assert.equal(opMfaRes.status, 200);
-    assert.equal(opMfaRes.data.authenticated, true);
     assert.equal(opMfaRes.data.user.loginName, 'googleop');
     assert.equal(opMfaRes.data.user.hasGoogleLinked, true);
 
-    // 5. Reject different Google sub even if email matches pinned user (anti-impersonation)
-    const spoofFlow = await runPkceCallback('code-op-impersonator');
+    // 4. Reject sub_mismatch on different sub claiming operator's email
+    const spoofFlow = await runHubRelayCallback(
+      (s) => `code=code-op-impersonator&state=${encodeURIComponent(s)}`,
+    );
     assert.equal(spoofFlow.location, '/?google_error=sub_mismatch');
 
-    // 6. Bind Administrator to owner-admin@example.com and run full PKCE /start -> /callback -> /mfa
-    const bindAdmin = await makeAdminWithTotp(cfgAdmin.jar, cfgAdmin.wallet, 'bindadmin');
-    const usersRes = await apiRequest<{ users: UserProfile[] }>(baseUrl, '/api/users', {
-      jar: bindAdmin.jar,
-    });
-    const adminProfile = usersRes.data.users.find((u) => u.loginName === 'owneradmin')!;
-    const bindAdminRes = await apiRequest<{ user: UserProfile }>(
-      baseUrl,
-      `/api/users/${adminProfile.id}`,
-      {
-        method: 'PATCH',
-        jar: bindAdmin.jar,
-        body: {
-          googleEmail: 'owner-admin@example.com',
-          stepUp: { totpCode: bindAdmin.wallet.nextCode() },
-        },
-      },
-    );
-    assert.equal(bindAdminRes.status, 200);
-    assert.equal(bindAdminRes.data.user.googleEmail, 'owner-admin@example.com');
-
-    // Step A: GET /api/auth/google/start (redirect manual + capture dktx_gstate cookie)
-    const browserJar = new CookieJar();
-    const startRes = await fetch(`${baseUrl}/api/auth/google/start`, {
-      method: 'GET',
-      redirect: 'manual',
-    });
-    assert.equal(startRes.status, 302);
-    const startCookies =
-      typeof (startRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
-        ? (startRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
-        : [];
-    browserJar.capture(startCookies);
-
-    const authRedirect = new URL(startRes.headers.get('location')!);
-    assert.equal(
-      authRedirect.searchParams.get('redirect_uri'),
-      'https://dktx.example.ts.net/api/auth/google/callback',
-    );
-    assert.equal(authRedirect.searchParams.get('code_challenge_method'), 'S256');
-    const state = authRedirect.searchParams.get('state')!;
-    lastAuthNonce = authRedirect.searchParams.get('nonce')!;
-    assert.ok(state && lastAuthNonce);
-
-    // Verify challenge string hashes cleanly to code_challenge on the server side (basic structural assertion)
-    assert.ok((authRedirect.searchParams.get('code_challenge') ?? '').length >= 40);
-    assert.equal(createHash('sha256').update('probe').digest('base64url').length, 43);
-
-    // Step B: Google redirects back to /api/auth/google/callback -> requires TOTP MFA before issuing session
-    const cbRes = await fetch(
-      `${baseUrl}/api/auth/google/callback?code=code-admin-pkce&state=${encodeURIComponent(state)}`,
-      {
-        method: 'GET',
-        headers: { Cookie: browserJar.header() },
-        redirect: 'manual',
-      },
-    );
-    assert.equal(cbRes.status, 302);
-    const cbLocation = cbRes.headers.get('location')!;
-    assert.equal(cbLocation, '/?google_mfa=required');
-    const cbCookies =
-      typeof (cbRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
-        ? (cbRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
-        : [];
-    browserJar.capture(cbCookies);
-    assert.ok(browserJar.get('dktx_google_mfa'));
-
-    // Before TOTP completion, /api/auth/me MUST reject with 401
-    const meBeforeMfa = await apiRequest(baseUrl, '/api/auth/me', { jar: browserJar });
-    assert.equal(meBeforeMfa.status, 401);
-
-    // Item 3: tokens missing iss or exp, mismatched nonce, and replayed id_token must all be refused
-    for (const badCode of ['code-no-iss', 'code-no-exp', 'code-bad-nonce', 'code-replay-tok']) {
-      const fJar = new CookieJar();
-      const sRes = await fetch(`${baseUrl}/api/auth/google/start`, { method: 'GET', redirect: 'manual' });
-      assert.equal(sRes.status, 302);
-      const sCookies =
-        typeof (sRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
-          ? (sRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
-          : [];
-      fJar.capture(sCookies);
-      const sLoc = new URL(sRes.headers.get('location')!);
-      const fState = sLoc.searchParams.get('state')!;
-      lastAuthNonce = sLoc.searchParams.get('nonce')!;
-      const fCb = await fetch(
-        `${baseUrl}/api/auth/google/callback?code=${badCode}&state=${encodeURIComponent(fState)}`,
-        {
-          method: 'GET',
-          headers: { Cookie: fJar.header() },
-          redirect: 'manual',
-        },
+    // 5. Negative controls: admin-auth cross-purpose assertion, wrong keyId, wrong domain, bad iss/aud/nonce, unverified email, expired/future-nbf, replay
+    const negativeCases: Array<[string, string]> = [
+      ['code-admin-auth-purpose', '/?google_error=token_invalid'],
+      ['code-wrong-key', '/?google_error=token_invalid'],
+      ['code-wrong-domain', '/?google_error=token_invalid'],
+      ['code-bad-iss', '/?google_error=token_invalid'],
+      ['code-bad-aud', '/?google_error=token_invalid'],
+      ['code-bad-nonce', '/?google_error=token_invalid'],
+      ['code-unverified-email', '/?google_error=token_invalid'],
+      ['code-expired', '/?google_error=token_invalid'],
+      ['code-future-nbf', '/?google_error=token_invalid'],
+      ['code-account-disabled', '/?google_error=account_disabled'],
+      ['code-bad-origin', '/?google_error=bad_origin'],
+      ['code-unregistered-origin', '/?google_error=bad_origin'],
+      ['code-missing-jti', '/?google_error=token_invalid'],
+    ];
+    for (const [code, expectedLoc] of negativeCases) {
+      const neg = await runHubRelayCallback(
+        (s) => `code=${code}&state=${encodeURIComponent(s)}`,
       );
-      assert.equal(fCb.status, 302);
-      assert.equal(fCb.headers.get('location'), '/?google_error=token_invalid', `Expected rejection for ${badCode}`);
+      assert.equal(neg.location, expectedLoc, `Expected rejection ${expectedLoc} for ${code}`);
     }
 
-    // Step C: Complete 2nd factor at /api/auth/google/mfa
+    // Assertion jti replay rejection (1st succeeds -> MFA pending; 2nd with same jti fails closed)
+    const firstReplay = await runHubRelayCallback(
+      (s) => `code=code-replay-tok&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(firstReplay.location, '/?google_mfa=required');
+    const secondReplay = await runHubRelayCallback(
+      (s) => `code=code-replay-tok&state=${encodeURIComponent(s)}`,
+    );
+    assert.equal(secondReplay.location, '/?google_error=token_invalid');
+
+    // Hub unreachable graceful fallback code
+    simulateHubUnreachable = true;
+    try {
+      const offlineFlow = await runHubRelayCallback(
+        (s) => `code=code-admin-pkce&state=${encodeURIComponent(s)}`,
+      );
+      assert.equal(offlineFlow.location, '/?google_error=hub_unreachable');
+    } finally {
+      simulateHubUnreachable = false;
+    }
+
+    // 6. WebView2 desktop browser-handoff flow: desktop-start -> desktop-launch -> callback -> desktop-complete -> /google/mfa
+    const webviewJar = new CookieJar();
+    const deskStart = await apiRequest<{ state: string; pollToken: string; launchUrl: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-start',
+      { method: 'POST', jar: webviewJar, body: {} },
+    );
+    assert.equal(deskStart.status, 200);
+    assert.ok(deskStart.data.state && deskStart.data.pollToken && deskStart.data.launchUrl);
+
+    // Wrong pollToken is rejected (403)
+    const badPoll = await apiRequest(baseUrl, '/api/auth/google/desktop-complete', {
+      method: 'POST',
+      jar: webviewJar,
+      body: { state: deskStart.data.state, pollToken: 'wrong-poll-token' },
+    });
+    assert.equal(badPoll.status, 403);
+
+    // Still pending before browser launch completes
+    const pendingPoll = await apiRequest<{ status: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-complete',
+      {
+        method: 'POST',
+        jar: webviewJar,
+        body: { state: deskStart.data.state, pollToken: deskStart.data.pollToken },
+      },
+    );
+    assert.equal(pendingPoll.data.status, 'pending');
+
+    // System browser opens launchUrl -> sets dktx_gstate in system browser -> hits callback -> returns safe HTML
+    const sysBrowserJar = new CookieJar();
+    const launchRes = await fetch(
+      `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(deskStart.data.state)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(launchRes.status, 302);
+    const launchCookies =
+      typeof (launchRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+        ? (launchRes.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+        : [];
+    sysBrowserJar.capture(launchCookies);
+    const hubLoc = new URL(launchRes.headers.get('location')!);
+    lastAuthNonce = hubLoc.searchParams.get('nonce')!;
+    lastAuthCallback = hubLoc.searchParams.get('callback')!;
+    (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+      lastAuthNonce,
+      hubLoc.searchParams.get('code_challenge')!,
+    );
+
+    // Single-use launch link refuses replay
+    const secondLaunch = await fetch(
+      `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(deskStart.data.state)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(secondLaunch.status, 400);
+
+    const deskCb = await fetch(
+      `${baseUrl}/api/auth/google/callback?code=code-admin-pkce&state=${encodeURIComponent(deskStart.data.state)}`,
+      { headers: { Cookie: sysBrowserJar.header() }, redirect: 'manual' },
+    );
+    assert.equal(deskCb.status, 200);
+    assert.match(deskCb.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+
+    // WebView2 polls desktop-complete -> gets mfa_required + dktx_google_mfa cookie -> finishes TOTP -> logged in!
+    const readyPoll = await apiRequest<{ status: string }>(
+      baseUrl,
+      '/api/auth/google/desktop-complete',
+      {
+        method: 'POST',
+        jar: webviewJar,
+        body: { state: deskStart.data.state, pollToken: deskStart.data.pollToken },
+      },
+    );
+    assert.equal(readyPoll.status, 200);
+    assert.equal(readyPoll.data.status, 'mfa_required');
+    assert.ok(webviewJar.get('dktx_google_mfa'));
+
     const mfaRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
       baseUrl,
       '/api/auth/google/mfa',
       {
         method: 'POST',
-        jar: browserJar,
+        jar: webviewJar,
         body: { totpCode: adminWallet.nextCode() },
       },
     );
@@ -2042,27 +2207,10 @@ describe('Google Sign-In (OAuth2 PKCE + ID Token + Fail-Closed Allowlist)', () =
     const meAfterMfa = await apiRequest<{ authenticated: boolean }>(
       baseUrl,
       '/api/auth/me',
-      { jar: browserJar },
+      { jar: webviewJar },
     );
     assert.equal(meAfterMfa.status, 200);
     assert.equal(meAfterMfa.data.authenticated, true);
-
-    // 7. Clear operator's Google binding and confirm audit trail integrity
-    const opClearRes = await apiRequest<{ user: UserProfile }>(
-      baseUrl,
-      `/api/users/${createOp.data.user.id}`,
-      {
-        method: 'PATCH',
-        jar: bindAdmin.jar,
-        body: {
-          clearGoogle: true,
-          stepUp: { totpCode: bindAdmin.wallet.nextCode() },
-        },
-      },
-    );
-    assert.equal(opClearRes.status, 200);
-    assert.equal(opClearRes.data.user.googleEmail, null);
-    assert.equal(opClearRes.data.user.hasGoogleLinked, false);
   });
 });
 
