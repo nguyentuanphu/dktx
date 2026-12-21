@@ -69,8 +69,6 @@ type PendingSecurityDialog =
   | {
       kind: 'update_google_config';
       enabled: boolean;
-      clientId: string;
-      clientSecret?: string;
       title: string;
       description: string;
       confirmLabel: string;
@@ -182,8 +180,6 @@ export function AuditSecurityPage({
   const [editingGoogleEmail, setEditingGoogleEmail] = useState('');
   const [googleConfig, setGoogleConfig] = useState<GoogleAuthConfigSummary | null>(null);
   const [googleEnabled, setGoogleEnabled] = useState(false);
-  const [googleClientId, setGoogleClientId] = useState('');
-  const [googleClientSecret, setGoogleClientSecret] = useState('');
 
   // Admin: Audit log & hash chain
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
@@ -241,7 +237,6 @@ export function AuditSecurityPage({
       if (gCfg) {
         setGoogleConfig(gCfg);
         setGoogleEnabled(gCfg.enabled);
-        setGoogleClientId(gCfg.clientId);
       }
     } catch (err) {
       setBanner({
@@ -522,19 +517,15 @@ export function AuditSecurityPage({
       } else if (pendingDialog.kind === 'update_google_config') {
         const saved = await api.updateGoogleAuthConfig({
           enabled: pendingDialog.enabled,
-          clientId: pendingDialog.clientId,
-          ...(pendingDialog.clientSecret ? { clientSecret: pendingDialog.clientSecret } : {}),
           stepUp: proof,
         });
         setGoogleConfig(saved);
         setGoogleEnabled(saved.enabled);
-        setGoogleClientId(saved.clientId);
-        setGoogleClientSecret('');
         setBanner({
           kind: 'success',
           text: saved.enabled
-            ? 'Google Sign-In enabled and configuration saved.'
-            : 'Google Sign-In settings saved (currently disabled).',
+            ? 'Google Sign-In via hnmo.au enabled.'
+            : 'Google Sign-In disabled (local Break-Glass login remains active).',
         });
       } else if (pendingDialog.kind === 'pair_device') {
         const res = await api.pairDevice({
@@ -914,31 +905,51 @@ export function AuditSecurityPage({
         )}
       </section>
 
-      {/* Google Sign-In OAuth Configuration (Admin) */}
+      {/* Google Sign-In via hnmo.au Hub Relay (Admin) */}
       {isAdmin && (
         <section className="dktx-card" aria-label="Google Sign-In Settings">
           <div className="dktx-card-header">
             <div>
-              <h2 className="dktx-card-title">Google Sign-In (OIDC + Pinned Sub Allowlist)</h2>
+              <h2 className="dktx-card-title">Unified Google Sign-In via hnmo.au</h2>
               <div className="dktx-hint">
-                Optional SSO layered with strict allowlist matching and Step-Up TOTP/Passkey. Unknown Google accounts are rejected.
+                Off by default on fresh installs and upgrades until enabled below by an Administrator. Uses one Hub Google host account across hnmo.au, HNMO Admin Panel, and HVR with zero per-host Google OAuth Client ID/Secret required; only users with an admin-bound <code>Google Email</code> (+ 2FA/Passkey) can sign in.
               </div>
             </div>
-            <span className={googleConfig?.enabled ? 'dktx-badge dktx-badge-ok' : 'dktx-badge'}>
-              {googleConfig?.enabled ? 'Enabled' : 'Disabled'}
+            <span
+              className={
+                googleConfig?.ready
+                  ? 'dktx-badge dktx-badge-ok'
+                  : googleConfig?.enabled
+                    ? 'dktx-badge dktx-badge-warn'
+                    : 'dktx-badge'
+              }
+            >
+              {googleConfig?.ready
+                ? 'Ready (Hub Key Pinned)'
+                : googleConfig?.enabled
+                  ? 'Awaiting Hub Key Pin'
+                  : 'Disabled'}
             </span>
           </div>
 
           {googleConfig && (
             <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 12, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
               <div>
-                <strong>Authorized Redirect URI (Google Cloud Console):</strong>
+                <strong>Identity Relay Hub:</strong> <code className="dktx-code">{googleConfig.hubOrigin}</code>{' '}
+                {googleConfig.keyPinned && googleConfig.keyId ? (
+                  <span className="dktx-hint">(Pinned Key ID: <code>{googleConfig.keyId}</code>)</span>
+                ) : (
+                  <span className="dktx-hint">(Key not yet pinned; Local Break-Glass Admin Login remains active)</span>
+                )}
               </div>
-              <code className="dktx-code" style={{ wordBreak: 'break-all' }}>
-                {googleConfig.redirectUri}
-              </code>
-              <div className="dktx-hint">
-                Requires HTTPS on Tailscale MagicDNS (<code>https://&lt;node&gt;.&lt;tailnet&gt;.ts.net</code> via <code>tailscale cert</code>) or <code>https://localhost</code>.
+              <div>
+                <strong>Control Plane Callback:</strong>{' '}
+                <code className="dktx-code" style={{ wordBreak: 'break-all' }}>
+                  {googleConfig.redirectUri}
+                </code>
+              </div>
+              <div className="dktx-hint" style={{ fontSize: 12 }}>
+                When approving a sign-in, hnmo.au shows/verifies this receiving HVR callback origin and records this Control Plane host/VPS IP for the code exchange in your hnmo.au sign-in history.
               </div>
             </div>
           )}
@@ -946,65 +957,33 @@ export function AuditSecurityPage({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (googleEnabled && !googleClientId.trim()) {
-                setBanner({ kind: 'error', text: 'Google OAuth Client ID is required when enabling Google Sign-In.' });
-                return;
-              }
               setStepUpError(null);
               setPendingDialog({
                 kind: 'update_google_config',
                 enabled: googleEnabled,
-                clientId: googleClientId.trim(),
-                clientSecret: googleClientSecret.trim() || undefined,
                 title: 'Update Google Sign-In Settings',
                 description: googleEnabled
-                  ? 'Enable Google Sign-In using allowlisted user accounts + Step-Up 2FA.'
-                  : 'Save disabled Google Sign-In configuration.',
+                  ? 'Enable Google Sign-In via hnmo.au Hub relay for allowlisted users + Step-Up 2FA.'
+                  : 'Disable Google Sign-In via hnmo.au (Local Break-Glass Admin + Passkey login stays enabled).',
                 confirmLabel: 'Save Google Settings',
               });
             }}
             style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              display: 'flex',
+              flexWrap: 'wrap',
               gap: 12,
-              alignItems: 'end',
+              alignItems: 'center',
+              justifyContent: 'space-between',
             }}
           >
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 8 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <input
                 type="checkbox"
                 checked={googleEnabled}
                 onChange={(e) => setGoogleEnabled(e.target.checked)}
               />
-              <span>Enable Google Sign-In</span>
+              <span>Enable Google Sign-In via hnmo.au</span>
             </label>
-
-            <div className="dktx-field">
-              <label htmlFor="google-client-id" className="dktx-label">
-                Google OAuth Client ID
-              </label>
-              <input
-                id="google-client-id"
-                type="text"
-                className="dktx-input"
-                placeholder="1234567890-abc.apps.googleusercontent.com"
-                value={googleClientId}
-                onChange={(e) => setGoogleClientId(e.target.value)}
-              />
-            </div>
-
-            <SafeSecretInput
-              id="google-client-secret"
-              label={
-                googleConfig?.hasClientSecret
-                  ? 'Google Client Secret (stored encrypted — leave blank to keep)'
-                  : 'Google Client Secret'
-              }
-              value={googleClientSecret}
-              onChange={setGoogleClientSecret}
-              placeholder={googleConfig?.hasClientSecret ? '•••••••• (unchanged)' : 'GOCSPX-...'}
-              securityHint="Encrypted with AES-256-GCM at rest"
-            />
 
             <button type="submit" className="dktx-btn dktx-btn-primary">
               Save Google Settings (2FA)

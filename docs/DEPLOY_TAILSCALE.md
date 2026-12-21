@@ -263,17 +263,13 @@ https://<dktx-host>.<your-tailnet>.ts.net {
    }
    ```
 
-### Optional Step 5b: Enable Google Sign-In Over Tailscale MagicDNS (`*.ts.net`)
+### Optional Step 5b: Google Sign-In via `hnmo.au` Hub Relay (Tailscale MagicDNS & Localhost)
 
-Google OAuth **rejects** raw Tailscale IP addresses (`100.64.x.y`), so HTTPS via MagicDNS (`https://<dktx-host>.<your-tailnet>.ts.net`) is required:
+`dktx` uses the **unified `hnmo.au` Hub OAuth relay** — you do **not** need a Google Cloud Console project or per-host OAuth Client ID/Secret:
 
-1. In Google Cloud Console -> **APIs & Services -> Credentials**, create an **OAuth 2.0 Client ID** (`Web application`).
-2. Add your exact Authorized Redirect URI shown in `dktx` **Audit & Security -> Google Sign-In Settings**:
-   ```text
-   https://<dktx-host>.<your-tailnet>.ts.net/api/auth/google/callback
-   ```
-3. In `dktx` (`Audit & Security -> Google Sign-In Settings`), enter your Client ID and encrypted Client Secret via `SafeSecretInput`, enable Google Sign-In, and bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login). Note: the single-use Google `id_token`/`jti` replay cache is held in process memory and resets on server restart (protected additionally by short token lifetimes, per-session OAuth `nonce`, and mandatory second-factor TOTP/Passkey MFA).
-4. Set `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net` in `/etc/dktx/dktx.env` so `dktx` constructs the exact Tailscale redirect URI for Google OAuth, Passkeys, and Web Push.
+1. Ensure `DKTX_RP_ORIGIN=https://<dktx-host>.<your-tailnet>.ts.net` is set in `/etc/dktx/dktx.env` so `dktx` constructs the exact callback URL (`https://<dktx-host>.<your-tailnet>.ts.net/api/auth/google/callback`) for Google Sign-In, Passkeys, and Web Push (or `http://localhost:3410` for local PC Mode L testing).
+2. In `dktx` (`Audit & Security -> Unified Google Sign-In (hnmo.au Hub)`), enable the Hub relay toggle (off by default on fresh installs and upgrades) and confirm the pinned `'hvr-auth'` Ed25519 key status is active (`config/hvr-auth-key-id.txt`).
+3. Pre-bind allowed users' `Google Email` addresses in **User & Role Management** (unknown Google accounts are rejected with `403`, and `google_sub` pins automatically on first verified login). Note: the single-use `hvr-auth` assertion `jti` replay cache is held in process memory and resets on server restart (protected additionally by PKCE, per-session OAuth `nonce`, strict `iat`/`nbf`/`exp` bounds, and mandatory second-factor TOTP/Passkey MFA while keeping Local Break-Glass Admin Login active).
 
 ---
 

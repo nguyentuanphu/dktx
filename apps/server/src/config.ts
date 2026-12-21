@@ -1,5 +1,9 @@
 import path from 'node:path';
-import { extractTailnetSuffix, normalizeTailnetSuffix } from '@dktx/shared';
+import {
+  DEFAULT_HVR_HUB_ORIGIN,
+  extractTailnetSuffix,
+  normalizeTailnetSuffix,
+} from '@dktx/shared';
 
 export interface ServerConfig {
   host: string;
@@ -19,11 +23,10 @@ export interface ServerConfig {
   safetyLockDefaultSeconds: number;
   cookieSecure: boolean;
   vapidSubject: string;
-  googleClientId?: string;
-  googleClientSecret?: string;
-  googleAuthUrl: string;
-  googleTokenUrl: string;
-  googleTokenInfoUrl: string;
+  hubOrigin: string;
+  hubIssuer?: string;
+  hubAuthKeyId?: string;
+  hubAuthPublicKeyPem?: string;
   hnmoBackupMaxBytes?: number;
   hnmoBackupBodyTimeoutMs?: number;
   hnmoBackupTotalTimeoutMs?: number;
@@ -158,28 +161,23 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     readOptionalEnv(process.env.DKTX_VAPID_SUBJECT) ??
     'mailto:admin@localhost.invalid';
 
-  const googleClientId =
-    overrides.googleClientId ??
-    readOptionalEnv(process.env.DKTX_GOOGLE_CLIENT_ID);
+  const hubOrigin = (
+    overrides.hubOrigin ??
+    readOptionalEnv(process.env.DKTX_HUB_ORIGIN) ??
+    DEFAULT_HVR_HUB_ORIGIN
+  ).replace(/\/+$/, '');
 
-  const googleClientSecret =
-    overrides.googleClientSecret ??
-    readOptionalEnv(process.env.DKTX_GOOGLE_CLIENT_SECRET);
+  const hubIssuer =
+    overrides.hubIssuer ??
+    readOptionalEnv(process.env.DKTX_HUB_ISSUER);
 
-  const googleAuthUrl =
-    overrides.googleAuthUrl ??
-    readOptionalEnv(process.env.DKTX_GOOGLE_AUTH_URL) ??
-    'https://accounts.google.com/o/oauth2/v2/auth';
+  const hubAuthKeyId =
+    overrides.hubAuthKeyId ??
+    readOptionalEnv(process.env.DKTX_HUB_AUTH_KEY_ID);
 
-  const googleTokenUrl =
-    overrides.googleTokenUrl ??
-    readOptionalEnv(process.env.DKTX_GOOGLE_TOKEN_URL) ??
-    'https://oauth2.googleapis.com/token';
-
-  const googleTokenInfoUrl =
-    overrides.googleTokenInfoUrl ??
-    readOptionalEnv(process.env.DKTX_GOOGLE_TOKENINFO_URL) ??
-    'https://oauth2.googleapis.com/tokeninfo';
+  const hubAuthPublicKeyPem =
+    overrides.hubAuthPublicKeyPem ??
+    readOptionalEnv(process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM);
 
   const hnmoBackupMaxBytes =
     overrides.hnmoBackupMaxBytes ??
@@ -229,11 +227,10 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     safetyLockDefaultSeconds,
     cookieSecure,
     vapidSubject,
-    googleClientId,
-    googleClientSecret,
-    googleAuthUrl,
-    googleTokenUrl,
-    googleTokenInfoUrl,
+    hubOrigin,
+    hubIssuer,
+    hubAuthKeyId,
+    hubAuthPublicKeyPem,
     hnmoBackupMaxBytes,
     hnmoBackupBodyTimeoutMs,
     hnmoBackupTotalTimeoutMs,

@@ -74,6 +74,7 @@ function findWebDistDir(): string | null {
 
 export interface CreateAppOptions {
   onLocalDataErased?: () => void;
+  desktopGoogleTxTtlMs?: number;
 }
 
 /**
@@ -173,6 +174,7 @@ export function createApp(
   app.use(securityHeadersMiddleware());
   app.use(hostValidationMiddleware(config, getBoundPort));
   app.use(express.json({ limit: '512kb' }));
+  app.use(express.urlencoded({ extended: false, limit: '32kb' }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (
@@ -204,7 +206,12 @@ export function createApp(
 
   app.use('/api', csrfProtection(config, getBoundPort));
 
-  app.use('/api/auth', createAuthRouter(services));
+  app.use(
+    '/api/auth',
+    createAuthRouter(services, {
+      desktopGoogleTxTtlMs: appOptions.desktopGoogleTxTtlMs,
+    }),
+  );
   app.use('/api', createUsersDevicesRouter(services));
   app.use('/api', createAccountRouter(services));
   app.use('/api/instances', createInstanceRouter(services));

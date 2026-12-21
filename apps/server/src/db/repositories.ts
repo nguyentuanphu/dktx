@@ -441,22 +441,28 @@ export class UsersRepository {
     const normalizedEmail =
       googleEmail !== undefined ? googleEmail?.trim().toLowerCase() || null : undefined;
 
+    let changes: number | bigint = 0;
     if (normalizedEmail !== undefined) {
-      this.db
+      const info = this.db
         .prepare(
           `UPDATE users
            SET google_sub = ?, google_email = ?, updated_at = ?
            WHERE id = ? AND (google_sub IS NULL OR google_sub = ?)`,
         )
         .run(sub, normalizedEmail, now, id, sub);
+      changes = info.changes;
     } else {
-      this.db
+      const info = this.db
         .prepare(
           `UPDATE users
            SET google_sub = ?, updated_at = ?
            WHERE id = ? AND (google_sub IS NULL OR google_sub = ?)`,
         )
         .run(sub, now, id, sub);
+      changes = info.changes;
+    }
+    if (Number(changes) === 0) {
+      return null;
     }
     return this.findById(id);
   }

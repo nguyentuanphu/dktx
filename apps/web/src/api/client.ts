@@ -435,6 +435,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
       setupToken: string;
       loginName: string;
       password: string;
+      googleEmail?: string;
       deviceLabel?: string;
     }): Promise<BootstrapResponse> {
       const { data } = await request<unknown>('/api/auth/bootstrap', {
@@ -507,6 +508,50 @@ export function createApiClient(options: ApiClientOptions = {}) {
       });
       const rec = asRecord(data);
       return isUserProfileLike(rec?.user) ? rec.user : (data as UserProfile);
+    },
+
+    async startDesktopGoogleSignIn(input?: {
+      deviceLabel?: string;
+    }): Promise<{
+      state: string;
+      pollToken: string;
+      userCode: string;
+      deviceLabel: string;
+      launchUrl: string;
+    }> {
+      const { data } = await request<{
+        state: string;
+        pollToken: string;
+        userCode: string;
+        deviceLabel: string;
+        launchUrl: string;
+      }>('/api/auth/google/desktop-start', {
+        method: 'POST',
+        body: input?.deviceLabel ? { deviceLabel: input.deviceLabel } : {},
+      });
+      return data;
+    },
+
+    async pollDesktopGoogleSignIn(input: {
+      state: string;
+      pollToken: string;
+      deviceLabel?: string;
+    }): Promise<{
+      status: 'pending' | 'mfa_required' | 'authenticated' | 'error' | 'expired';
+      user?: UserProfile;
+      error?: string;
+    }> {
+      const { data } = await request<unknown>('/api/auth/google/desktop-complete', {
+        method: 'POST',
+        body: input,
+      });
+      const rec = asRecord(data);
+      const user = isUserProfileLike(rec?.user) ? rec.user : undefined;
+      return {
+        status: (rec?.status as 'pending' | 'mfa_required' | 'authenticated' | 'error' | 'expired') ?? 'error',
+        user,
+        error: typeof rec?.error === 'string' ? rec.error : undefined,
+      };
     },
 
     async unlinkOwnGoogle(stepUp: StepUpProof): Promise<UserProfile> {

@@ -21,6 +21,7 @@ import { loadConfig } from '../src/config.js';
 import { openDatabase } from '../src/db/database.js';
 import { createRepositories } from '../src/db/repositories.js';
 import { CryptoVault } from '../src/security/cryptoVault.js';
+import { resolveTrustedCallbackOrigin } from '../src/security/googleAuth.js';
 import {
   AlertEngine,
   checkTlsCertExpiry,
@@ -1756,4 +1757,53 @@ test('HelperSshTicketService issues Ed25519-signed tickets bound to private-mesh
   } finally {
     db.close();
   }
+});
+
+test('resolveTrustedCallbackOrigin preserves loopback/allowlist origins and rejects spoofed Host/Origin headers', () => {
+  const cfg = loadConfig({
+    dataDir: 'memory',
+    dbPath: ':memory:',
+    masterKeyPath: 'memory-key',
+    rpOrigin: 'http://localhost:3410',
+    allowedOrigins: ['https://dktx-host.tailnet.ts.net'],
+  });
+
+  // Loopback equivalence: 127.0.0.1 matches localhost:3410 so OAuth state cookie matches
+  assert.equal(
+    resolveTrustedCallbackOrigin(cfg, {
+      headers: { host: '127.0.0.1:3410' },
+      socket: {} as net.Socket,
+    }),
+    'http://127.0.0.1:3410',
+  );
+
+  // Configured allowlist origin (including behind TLS reverse proxy where socket.encrypted may be false)
+  assert.equal(
+    resolveTrustedCallbackOrigin(cfg, {
+      headers: { host: 'dktx-host.tailnet.ts.net' },
+      socket: {} as net.Socket,
+    }),
+    'https://dktx-host.tailnet.ts.net',
+  );
+
+  // Spoofed Host header and foreign Origin header are rejected -> falls back to rpOrigin
+  assert.equal(
+    resolveTrustedCallbackOrigin(cfg, {
+      headers: {
+        origin: 'https://evil.example',
+        host: 'attacker.example:3410',
+      },
+      socket: {} as net.Socket,
+    }),
+    'http://localhost:3410',
+  );
+  assert.equal(
+    resolveTrustedCallbackOrigin(cfg, {
+      headers: {
+        host: 'evil.example',
+      },
+      socket: { encrypted: true } as unknown as net.Socket,
+    }),
+    'http://localhost:3410',
+  );
 });
