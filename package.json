@@ -12,7 +12,7 @@
     "build": "npm run build --workspace=packages/shared && npm run build --workspace=apps/server && npm run build --workspace=apps/web",
     "build:hvr": "npm run build && npm run helper:publish",
     "typecheck": "npm run build --workspace=packages/shared && npm run typecheck --workspace=packages/shared && npm run typecheck --workspace=apps/server && npm run typecheck --workspace=apps/web",
-    "test": "node --test scripts/check-hygiene.test.mjs scripts/sign-and-publish-hvr.test.mjs && npm run test --workspace=packages/shared && npm run test --workspace=apps/server && npm run test --workspace=apps/web",
+    "test": "node --test scripts/check-hygiene.test.mjs scripts/sign-and-publish-hvr.test.mjs && npm run test --workspace=packages/shared && npm run test --workspace=apps/server && npm run test --workspace=apps/web && node --test scripts/package-hvr-release.test.mjs",
     "hygiene": "node scripts/check-hygiene.mjs",
     "start": "npm run start --workspace=apps/server",
     "dev:server": "npm run dev --workspace=apps/server",
@@ -21,7 +21,8 @@
     "helper:test": "dotnet test apps/windows-helper/Dktx.Helper.sln -c Release",
     "helper:run": "dotnet run --project apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj",
     "helper:publish": "dotnet publish apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o dist/HVR",
-    "release:pack": "node scripts/package-hvr-release.mjs"
+    "release:pack": "node scripts/package-hvr-release.mjs",
+    "release:pack:linux": "node scripts/package-hvr-release.mjs --linux-only"
   },
   "engines": {
     "node": ">=24.0.0"

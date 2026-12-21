@@ -309,6 +309,16 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     });
     assert.equal(noCsrf.status, 403);
 
+    const apiHealthRes = await apiRequest<{ ok: boolean; service: string }>(baseUrl, '/api/health');
+    assert.equal(apiHealthRes.status, 200);
+    assert.equal(apiHealthRes.data.ok, true);
+    assert.equal(apiHealthRes.data.service, 'dktx-control-plane');
+
+    const rootHealthRes = await apiRequest<{ ok: boolean; service: string }>(baseUrl, '/health');
+    assert.equal(rootHealthRes.status, 200);
+    assert.equal(rootHealthRes.data.ok, true);
+    assert.equal(rootHealthRes.data.service, 'dktx-control-plane');
+
     // Mismatched Origin on POST must fail 403
     const badOrigin = await apiRequest(baseUrl, '/api/auth/bootstrap', {
       method: 'POST',
