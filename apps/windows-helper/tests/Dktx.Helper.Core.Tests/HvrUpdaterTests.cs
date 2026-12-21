@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -401,8 +402,9 @@ public sealed class HvrUpdaterTests
             targetExe: @"C:\Apps\HVR\HVR.exe",
             workspaceDir: null);
 
-        Assert.Contains("Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force", standaloneScript);
+        Assert.Contains("Copy-Item -LiteralPath (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force", standaloneScript);
         Assert.Contains("$wsDst = ''", standaloneScript);
+        Assert.Contains("$isHelperBundleLayout", standaloneScript);
 
         var bundleScript = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
             waitPid: 4242,
@@ -414,10 +416,151 @@ public sealed class HvrUpdaterTests
         Assert.DoesNotContain("npm ci", bundleScript);
         Assert.Contains("Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules", bundleScript);
         Assert.Contains("refusing unverified package install", bundleScript);
-        Assert.Contains("$loaderDst = Join-Path (Split-Path -Parent $exeDst) 'WebView2Loader.dll'", bundleScript);
-        Assert.Contains("Copy-Item -Path $stagedLoader -Destination $loaderDst -Force", bundleScript);
-        Assert.Contains("} else {", bundleScript);
-        Assert.Contains("Remove-Item -LiteralPath $loaderDst -Force", bundleScript);
+        Assert.Contains("$loaderDst = Join-Path $exeDir 'WebView2Loader.dll'", bundleScript);
+        Assert.Contains("if (Test-Path -LiteralPath $stagedLoader)", bundleScript);
+        Assert.Contains("Copy-Item -LiteralPath $stagedLoader -Destination $loaderDst -Force -ErrorAction Stop", bundleScript);
+        Assert.Contains("} elseif ($isHelperBundleLayout -and (Test-Path -LiteralPath $loaderDst)) {", bundleScript);
+        Assert.Contains("Remove-Item -LiteralPath $loaderDst -Force -ErrorAction Stop", bundleScript);
+        Assert.Contains("Write-Warning \"Failed to remove stale WebView2Loader.dll:", bundleScript);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var hostnameExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "hostname.exe");
+        if (!File.Exists(hostnameExe))
+        {
+            return;
+        }
+
+        static (int ExitCode, string Stdout, string Stderr) RunPsScript(string scriptPath)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            using var proc = Process.Start(psi)!;
+            var stdout = proc.StandardOutput.ReadToEnd();
+            var stderr = proc.StandardError.ReadToEnd();
+            Assert.True(proc.WaitForExit(30_000), "Updater PowerShell script timed out.");
+            return (proc.ExitCode, stdout, stderr);
+        }
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dktx-script-exec-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            static void CopyExecutable(string src, string dst)
+            {
+                File.Copy(src, dst, overwrite: true);
+                File.SetAttributes(dst, FileAttributes.Normal);
+            }
+
+            const string lockJson = "{\"lockfileVersion\":3,\"name\":\"dktx\"}";
+
+            // 1. Helper bundle with locked stale WebView2Loader.dll: retries, warns non-fatally, updates workspace, exits 0
+            var lockedBundleDir = Path.Combine(tempRoot, "locked-bundle");
+            var lockedStagedDir = Path.Combine(tempRoot, "locked-staged");
+            Directory.CreateDirectory(Path.Combine(lockedBundleDir, "apps", "server", "dist"));
+            Directory.CreateDirectory(Path.Combine(lockedBundleDir, "node_modules", "pkg"));
+            Directory.CreateDirectory(Path.Combine(lockedStagedDir, "apps", "server", "dist"));
+            CopyExecutable(hostnameExe, Path.Combine(lockedBundleDir, "HVR.exe"));
+            File.WriteAllText(Path.Combine(lockedBundleDir, "version.json"), "{\"version\":\"0.2.0\"}");
+            File.WriteAllText(Path.Combine(lockedBundleDir, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(lockedBundleDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+            File.WriteAllText(Path.Combine(lockedBundleDir, "apps", "server", "dist", "index.js"), "// old");
+            var lockedLoaderPath = Path.Combine(lockedBundleDir, "WebView2Loader.dll");
+            File.WriteAllText(lockedLoaderPath, "locked-stale-loader");
+
+            CopyExecutable(hostnameExe, Path.Combine(lockedStagedDir, "HVR.exe"));
+            File.WriteAllText(Path.Combine(lockedStagedDir, "version.json"), "{\"version\":\"0.2.99\"}");
+            File.WriteAllText(Path.Combine(lockedStagedDir, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(lockedStagedDir, "apps", "server", "dist", "index.js"), "// updated-locked");
+
+            var lockedScriptPath = Path.Combine(tempRoot, "apply-locked.ps1");
+            File.WriteAllText(
+                lockedScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, lockedStagedDir, Path.Combine(lockedBundleDir, "HVR.exe"), lockedBundleDir),
+                new UTF8Encoding(false));
+
+            using (var lockHandle = new FileStream(lockedLoaderPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var res = RunPsScript(lockedScriptPath);
+                Assert.True(res.ExitCode == 0, $"Locked bundle update failed ({res.ExitCode}): {res.Stderr}\n{res.Stdout}");
+                Assert.Contains("Failed to remove stale WebView2Loader.dll", res.Stdout + res.Stderr);
+            }
+
+            Assert.True(File.Exists(lockedLoaderPath));
+            Assert.Equal("// updated-locked", File.ReadAllText(Path.Combine(lockedBundleDir, "apps", "server", "dist", "index.js")));
+            Assert.Contains("0.2.99", File.ReadAllText(Path.Combine(lockedBundleDir, "version.json")));
+
+            // 2. Shared folder outside helper bundle layout (even when workspaceDir points elsewhere) preserves unrelated WebView2Loader.dll
+            var sharedDir = Path.Combine(tempRoot, "shared-tools");
+            var otherWorkspace = Path.Combine(tempRoot, "other-ws");
+            Directory.CreateDirectory(sharedDir);
+            Directory.CreateDirectory(Path.Combine(otherWorkspace, "apps", "server", "dist"));
+            Directory.CreateDirectory(Path.Combine(otherWorkspace, "node_modules", "pkg"));
+            CopyExecutable(hostnameExe, Path.Combine(sharedDir, "HVR.exe"));
+            var sharedLoaderPath = Path.Combine(sharedDir, "WebView2Loader.dll");
+            File.WriteAllText(sharedLoaderPath, "other-app-loader");
+            File.WriteAllText(Path.Combine(otherWorkspace, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(otherWorkspace, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+
+            var sharedScriptPath = Path.Combine(tempRoot, "apply-shared.ps1");
+            File.WriteAllText(
+                sharedScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, lockedStagedDir, Path.Combine(sharedDir, "HVR.exe"), otherWorkspace),
+                new UTF8Encoding(false));
+
+            var sharedRes = RunPsScript(sharedScriptPath);
+            Assert.True(sharedRes.ExitCode == 0, $"Shared folder update failed ({sharedRes.ExitCode}): {sharedRes.Stderr}\n{sharedRes.Stdout}");
+            Assert.Equal("other-app-loader", File.ReadAllText(sharedLoaderPath));
+
+            // 3. Helper bundle with unlocked stale WebView2Loader.dll removes it cleanly
+            var cleanBundleDir = Path.Combine(tempRoot, "clean-bundle");
+            Directory.CreateDirectory(Path.Combine(cleanBundleDir, "apps", "server", "dist"));
+            Directory.CreateDirectory(Path.Combine(cleanBundleDir, "node_modules", "pkg"));
+            CopyExecutable(hostnameExe, Path.Combine(cleanBundleDir, "HVR.exe"));
+            File.WriteAllText(Path.Combine(cleanBundleDir, "Start-Dktx-Local.cmd"), "@echo off\n");
+            File.WriteAllText(Path.Combine(cleanBundleDir, "package-lock.json"), lockJson);
+            File.WriteAllText(Path.Combine(cleanBundleDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+            var cleanLoaderPath = Path.Combine(cleanBundleDir, "WebView2Loader.dll");
+            File.WriteAllText(cleanLoaderPath, "unlocked-stale-loader");
+
+            var cleanScriptPath = Path.Combine(tempRoot, "apply-clean.ps1");
+            File.WriteAllText(
+                cleanScriptPath,
+                HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(int.MaxValue, lockedStagedDir, Path.Combine(cleanBundleDir, "HVR.exe"), cleanBundleDir),
+                new UTF8Encoding(false));
+
+            var cleanRes = RunPsScript(cleanScriptPath);
+            Assert.True(cleanRes.ExitCode == 0, $"Clean bundle update failed ({cleanRes.ExitCode}): {cleanRes.Stderr}\n{cleanRes.Stdout}");
+            Assert.False(File.Exists(cleanLoaderPath));
+        }
+        finally
+        {
+            for (var attempt = 0; attempt < 30 && Directory.Exists(tempRoot); attempt++)
+            {
+                try
+                {
+                    foreach (var file in Directory.EnumerateFiles(tempRoot, "*", SearchOption.AllDirectories))
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                    }
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException && attempt < 29)
+                {
+                    Thread.Sleep(100);
+                }
+            }
+        }
     }
 
     [Fact]
@@ -618,7 +761,11 @@ public sealed class HvrUpdaterTests
             var expectedDefaultUrl = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
                 ? "https://cdn.example/hvr/HVR-Windows-arm64.zip"
                 : "https://cdn.example/hvr/HVR-Windows-x64.zip";
+            var expectedDefaultHash = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? arm64Hash : x64Hash;
+            long expectedDefaultSize = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? arm64ZipBytes.Length : x64ZipBytes.Length;
             Assert.Equal(expectedDefaultUrl, defaultArchCheck.DownloadZipUrl);
+            Assert.Equal(expectedDefaultHash, defaultArchCheck.ExpectedZipSha256);
+            Assert.Equal(expectedDefaultSize, defaultArchCheck.ExpectedZipSize);
 
             explicitFeedArm64Url = "https://cdn.example/hvr/custom-arm64/HVR-Windows-arm64.zip";
             var defaultArchExplicitCheck = await HvrUpdater.CheckForUpdateAsync(
@@ -631,6 +778,13 @@ public sealed class HvrUpdaterTests
                 ? explicitFeedArm64Url
                 : "https://cdn.example/hvr/HVR-Windows-x64.zip";
             Assert.Equal(expectedDefaultExplicitUrl, defaultArchExplicitCheck.DownloadZipUrl);
+            Assert.Equal(expectedDefaultHash, defaultArchExplicitCheck.ExpectedZipSha256);
+            Assert.Equal(expectedDefaultSize, defaultArchExplicitCheck.ExpectedZipSize);
+
+            // 3d. Non-.zip download leaf falls back to architecture-appropriate archive filename
+            Assert.Equal("HVR-Windows-arm64.zip", HvrUpdater.ResolveArchiveFileName("https://cdn.example/download", Architecture.Arm64));
+            Assert.Equal("HVR-Windows-x64.zip", HvrUpdater.ResolveArchiveFileName("https://cdn.example/download", Architecture.X64));
+            Assert.Equal("custom-arm64.zip", HvrUpdater.ResolveArchiveFileName("https://cdn.example/custom-arm64.zip", Architecture.Arm64));
 
             // 3c. Empty/whitespace windows_arm64_zip is treated uniformly as absent (derives sibling on Arm64, keeps x64 clean)
             foreach (var emptyArm64Url in new[] { "", "   " })
@@ -802,8 +956,20 @@ public sealed class HvrUpdaterTests
             arch: Architecture.X64);
         Assert.False(oversizedWindowsZip.Ok);
 
-        // Filename traversal / slash / non-.zip rejections
-        foreach (var badFile in new[] { "../evil.zip", "sub/HVR-Windows-arm64.zip", "sub\\HVR.zip", "HVR..zip", "HVR-Windows-arm64.exe", ".zip" })
+        // Trailing newline rejections (\z instead of $) on sha256 and filenames
+        var trailingNewlineHash = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = validHash + "\n", size = 30 },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" });
+        Assert.False(trailingNewlineHash.Ok);
+
+        // Filename traversal / slash / non-.zip / newline rejections
+        foreach (var badFile in new[] { "../evil.zip", "sub/HVR-Windows-arm64.zip", "sub\\HVR.zip", "HVR..zip", "HVR-Windows-arm64.exe", ".zip", "HVR-Windows-arm64.zip\n", " HVR-Windows-arm64.zip" })
         {
             var badFileRes = await RunCaseAsync(
                 new

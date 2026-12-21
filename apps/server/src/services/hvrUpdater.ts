@@ -451,6 +451,10 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     return makeFailure('Signed manifest contents failed validation.');
   }
 
+  if (!isValidZipAssetDescriptor(manifest.assets.windowsZip)) {
+    return makeFailure('Signed manifest windowsZip asset failed validation.');
+  }
+
   const arm64Asset = manifest.assets.windowsArm64Zip;
   if (arm64Asset !== undefined && arm64Asset !== null && !isValidZipAssetDescriptor(arm64Asset)) {
     return makeFailure('Signed manifest windowsArm64Zip asset failed validation.');
@@ -501,12 +505,12 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
       canSelfUpdateServer,
       downloads: {
         windowsExe: isSafeUpdateUrl(feed.downloads?.windows_exe, allowLoopback)
-          ? feed.downloads!.windows_exe!
+          ? feed.downloads!.windows_exe!.trim()
           : null,
         windowsZip: windowsZipUrl,
         windowsArm64Zip: windowsArm64ZipUrl,
         linuxTar: isSafeUpdateUrl(feed.downloads?.linux_tar, allowLoopback)
-          ? feed.downloads!.linux_tar!
+          ? feed.downloads!.linux_tar!.trim()
           : null,
       },
       statusMessage: updateAvailable

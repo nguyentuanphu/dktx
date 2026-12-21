@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign as edSign, verify as edVerify } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { packageHvrRelease } from './package-hvr-release.mjs';
 import {
@@ -633,19 +635,29 @@ describe('scripts/package-hvr-release.mjs (x64 + optional ARM64 Windows bundles)
       assert.equal(arm64Entries.has('node_modules/@dktx/shared/dist/src/index.js'), true);
       assert.equal(arm64Entries.has('node_modules/stub-dep/package.json'), true);
 
-      // 4. Auto-include dist/HVR-arm64/HVR.exe when present and --arm64-exe is omitted
+      // 4. Stale dist/HVR-arm64/HVR.exe is NOT auto-included when --arm64-exe / arm64Exe is omitted,
+      //    and dangling --arm64-exe CLI flag fails cleanly rather than falling back silently.
       fs.mkdirSync(path.join(repo, 'dist/HVR-arm64'), { recursive: true });
-      fs.writeFileSync(path.join(repo, 'dist/HVR-arm64/HVR.exe'), 'auto-arm64-bytes');
-      const autoMeta = packageHvrRelease({
+      fs.writeFileSync(path.join(repo, 'dist/HVR-arm64/HVR.exe'), 'stale-arm64-bytes');
+      const noFlagMeta = packageHvrRelease({
         repoRoot: repo,
-        commit: 'autoarm64',
-        out: 'dist/release-auto',
+        commit: 'noautoarm64',
+        out: 'dist/release-no-auto',
         prodDepEntries: prodDeps,
         log: () => {},
       });
-      assert.equal(autoMeta.assets.windowsArm64Zip?.file, 'HVR-Windows-arm64.zip');
-      const autoEntries = readZipEntries(path.join(repo, 'dist/release-auto/HVR-Windows-arm64.zip'));
-      assert.equal(autoEntries.get('HVR.exe')?.toString('utf8'), 'auto-arm64-bytes');
+      assert.equal('windowsArm64Zip' in noFlagMeta.assets, false);
+      assert.equal(fs.existsSync(path.join(repo, 'dist/release-no-auto/HVR-Windows-arm64.zip')), false);
+
+      assert.throws(
+        () =>
+          execFileSync(
+            process.execPath,
+            [path.join(path.dirname(fileURLToPath(import.meta.url)), 'package-hvr-release.mjs'), '--arm64-exe'],
+            { cwd: repo, encoding: 'utf8', stdio: 'pipe' },
+          ),
+        /Missing value for flag --arm64-exe/i,
+      );
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }

@@ -179,8 +179,53 @@ test('verifyHvrRemoteRelease and deriveSiblingArchiveUrl fail closed on invalid 
     linuxTar: { file: 'HVR-linux-control-plane.tar.gz', sha256: 'd'.repeat(64), size: 400 },
   };
 
+  // Invalid filename traversal on windowsZip (manifest asset parity) and windowsArm64Zip
+  for (const badWinZip of ['../evil.zip', 'sub/x64.zip', 'HVR-Windows-x64.exe', 'HVR-Windows-x64.zip\n']) {
+    const { pubPem, fetchImpl } = createSignedFeedFetch({
+      assets: {
+        ...baseAssets,
+        windowsZip: { file: badWinZip, sha256: 'b'.repeat(64), size: 200 },
+      },
+      downloads: { windows_zip: 'https://cdn.example/hvr/HVR-Windows-x64.zip' },
+    });
+    const res = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      trustedPublicKeyPem: pubPem,
+      fetchImpl,
+    });
+    assert.equal(res.status.ok, false);
+    assert.equal(res.status.manifestVerified, false);
+    assert.match(res.status.statusMessage, /windowsZip/i);
+  }
+
+  // Consistent URL trimming across windows_exe, windows_zip, windows_arm64_zip, and linux_tar
+  {
+    const { pubPem, fetchImpl } = createSignedFeedFetch({
+      assets: {
+        ...baseAssets,
+        windowsArm64Zip: { file: 'HVR-Windows-arm64.zip', sha256: 'c'.repeat(64), size: 300 },
+      },
+      downloads: {
+        windows_exe: '  https://cdn.example/hvr/HVR.exe  ',
+        windows_zip: '  https://cdn.example/hvr/HVR-Windows-x64.zip  ',
+        windows_arm64_zip: '  https://cdn.example/hvr/HVR-Windows-arm64.zip  ',
+        linux_tar: '  https://cdn.example/hvr/HVR-linux-control-plane.tar.gz  ',
+      },
+    });
+    const res = await verifyHvrRemoteRelease({
+      updateUrl: 'https://hub.example/api/hvr/latest',
+      trustedPublicKeyPem: pubPem,
+      fetchImpl,
+    });
+    assert.equal(res.status.ok, true);
+    assert.equal(res.status.downloads?.windowsExe, 'https://cdn.example/hvr/HVR.exe');
+    assert.equal(res.status.downloads?.windowsZip, 'https://cdn.example/hvr/HVR-Windows-x64.zip');
+    assert.equal(res.status.downloads?.windowsArm64Zip, 'https://cdn.example/hvr/HVR-Windows-arm64.zip');
+    assert.equal(res.status.downloads?.linuxTar, 'https://cdn.example/hvr/HVR-linux-control-plane.tar.gz');
+  }
+
   // Invalid filename traversal in signed manifest
-  for (const badFile of ['../evil.zip', 'sub/arm64.zip', 'arm64..zip', 'HVR-Windows-arm64.exe']) {
+  for (const badFile of ['../evil.zip', 'sub/arm64.zip', 'arm64..zip', 'HVR-Windows-arm64.exe', 'HVR-Windows-arm64.zip\n']) {
     const { pubPem, fetchImpl } = createSignedFeedFetch({
       assets: {
         ...baseAssets,

@@ -3,7 +3,7 @@
  * Builds HVR release bundles for Cloudflare R2 distribution:
  *   - HVR.exe (single-file Windows x64 app)
  *   - HVR-Windows-x64.zip (full Windows x64 bundle: HVR.exe + prebuilt Control Plane, PWA & prod node_modules)
- *   - HVR-Windows-arm64.zip (optional Windows ARM64 bundle when ARM64 HVR.exe is supplied or present in dist/HVR-arm64)
+ *   - HVR-Windows-arm64.zip (optional Windows ARM64 bundle when --arm64-exe is supplied)
  *   - HVR-linux-control-plane.tar.gz (Linux VPS bundle with prebuilt Control Plane, PWA & prod node_modules)
  *
  * Also pins the exact SHA-256 of `package-lock.json` (`lockfileSha256`) so updaters verify supply-chain
@@ -25,9 +25,15 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--linux-only') {
       out['linux-only'] = true;
-    } else if (arg.startsWith('--') && i + 1 < argv.length) {
-      out[arg.slice(2)] = argv[i + 1];
+    } else if (arg.startsWith('--')) {
+      const next = argv[i + 1];
+      if (i + 1 >= argv.length || next.startsWith('--') || next.trim().length === 0) {
+        throw new Error(`Missing value for flag ${arg}.`);
+      }
+      out[arg.slice(2)] = next;
       i++;
+    } else {
+      throw new Error(`Unexpected positional argument "${arg}".`);
     }
   }
   return out;
@@ -236,17 +242,10 @@ export function packageHvrRelease({
   }
 
   let arm64ExePath = null;
-  if (!linuxOnly) {
-    if (typeof arm64Exe === 'string' && arm64Exe.trim().length > 0) {
-      arm64ExePath = path.resolve(repoRoot, arm64Exe.trim());
-      if (!fs.existsSync(arm64ExePath)) {
-        throw new Error(`ARM64 single-file binary not found at ${arm64ExePath}.`);
-      }
-    } else {
-      const defaultArm64Exe = path.resolve(repoRoot, 'dist/HVR-arm64/HVR.exe');
-      if (fs.existsSync(defaultArm64Exe)) {
-        arm64ExePath = defaultArm64Exe;
-      }
+  if (!linuxOnly && typeof arm64Exe === 'string' && arm64Exe.trim().length > 0) {
+    arm64ExePath = path.resolve(repoRoot, arm64Exe.trim());
+    if (!fs.existsSync(arm64ExePath)) {
+      throw new Error(`ARM64 single-file binary not found at ${arm64ExePath}.`);
     }
   }
 
