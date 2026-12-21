@@ -1871,6 +1871,8 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     // 0. Default Control Plane compiles the live pinned Hub 'hvr-auth' Ed25519 key, while placeholder overrides still fail closed
     assert.equal(PINNED_HVR_AUTH_KEY_ID, 'ac1399b3b9595d3c');
     const defaultPinDir = mkdtempSync(join(tmpdir(), 'dktx-defaultpin-test-'));
+    const pemOnlyDir = mkdtempSync(join(tmpdir(), 'dktx-pemonly-test-'));
+    const mismatchDir = mkdtempSync(join(tmpdir(), 'dktx-mismatch-test-'));
     const unpinnedDir = mkdtempSync(join(tmpdir(), 'dktx-unpinned-test-'));
     const prevKeyId = process.env.DKTX_HUB_AUTH_KEY_ID;
     const prevPub = process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM;
@@ -1885,6 +1887,29 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       rpId: 'localhost',
       rpOrigin: 'http://localhost:3410',
       cookieSecure: false,
+    });
+    const pemOnlyCtx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: pemOnlyDir,
+      dbPath: join(pemOnlyDir, 'dktx.sqlite'),
+      masterKeyPath: join(pemOnlyDir, 'master.key'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost:3410',
+      cookieSecure: false,
+      hubAuthPublicKeyPem: hubPublicKeyPem,
+    });
+    const mismatchCtx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: mismatchDir,
+      dbPath: join(mismatchDir, 'dktx.sqlite'),
+      masterKeyPath: join(mismatchDir, 'master.key'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost:3410',
+      cookieSecure: false,
+      hubAuthPublicKeyPem: hubPublicKeyPem,
+      hubAuthKeyId: '0000000000000000',
     });
     const unpinnedCtx = createApp({
       host: '127.0.0.1',
@@ -1914,6 +1939,27 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       assert.equal(dCfg.data.ready, true);
       assert.equal(dCfg.data.keyId, 'ac1399b3b9595d3c');
 
+      await new Promise<void>((resolve) => pemOnlyCtx.server.listen(0, '127.0.0.1', resolve));
+      const pPort = (pemOnlyCtx.server.address() as { port: number }).port;
+      const pCfg = await apiRequest<{ keyPinned: boolean; ready: boolean; keyId: string | null }>(
+        `http://127.0.0.1:${pPort}`,
+        '/api/auth/google/config',
+      );
+      assert.equal(pCfg.status, 200);
+      assert.equal(pCfg.data.keyPinned, true);
+      assert.equal(pCfg.data.ready, true);
+      assert.equal(pCfg.data.keyId, hubKeyId);
+
+      await new Promise<void>((resolve) => mismatchCtx.server.listen(0, '127.0.0.1', resolve));
+      const mPort = (mismatchCtx.server.address() as { port: number }).port;
+      const mCfg = await apiRequest<{ keyPinned: boolean; ready: boolean }>(
+        `http://127.0.0.1:${mPort}`,
+        '/api/auth/google/config',
+      );
+      assert.equal(mCfg.status, 200);
+      assert.equal(mCfg.data.keyPinned, false);
+      assert.equal(mCfg.data.ready, false);
+
       await new Promise<void>((resolve) => unpinnedCtx.server.listen(0, '127.0.0.1', resolve));
       const uPort = (unpinnedCtx.server.address() as { port: number }).port;
       const uUrl = `http://127.0.0.1:${uPort}`;
@@ -1933,8 +1979,12 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       if (prevKeyId !== undefined) process.env.DKTX_HUB_AUTH_KEY_ID = prevKeyId;
       if (prevPub !== undefined) process.env.DKTX_HUB_AUTH_PUBLIC_KEY_PEM = prevPub;
       await defaultPinCtx.close();
+      await pemOnlyCtx.close();
+      await mismatchCtx.close();
       await unpinnedCtx.close();
       rmSync(defaultPinDir, { recursive: true, force: true });
+      rmSync(pemOnlyDir, { recursive: true, force: true });
+      rmSync(mismatchDir, { recursive: true, force: true });
       rmSync(unpinnedDir, { recursive: true, force: true });
     }
 
@@ -2105,6 +2155,13 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       (s) => `code=code-op-first&state=${encodeURIComponent(s)}`,
     );
     assert.equal(opFlow.location, '/?google_mfa=required');
+    // Typo 2FA code must fail closed (401) while keeping gmfa challenge valid for immediate retry
+    const opMfaTypo = await apiRequest(baseUrl, '/api/auth/google/mfa', {
+      method: 'POST',
+      jar: opFlow.jar,
+      body: { totpCode: '000000' },
+    });
+    assert.equal(opMfaTypo.status, 401);
     const opMfaRes = await apiRequest<{ authenticated: boolean; user: UserProfile }>(
       baseUrl,
       '/api/auth/google/mfa',
@@ -2407,6 +2464,13 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     );
     assert.equal(conflictPin, null);
 
+    const opSecondaryJar = opFlow.jar;
+    const secondaryBeforeUnlink = await apiRequest<{ authenticated: boolean }>(baseUrl, '/api/auth/me', {
+      jar: opSecondaryJar,
+    });
+    assert.equal(secondaryBeforeUnlink.status, 200);
+    assert.equal(secondaryBeforeUnlink.data.authenticated, true);
+
     const unlinkBadStepUp = await apiRequest(baseUrl, '/api/auth/google/link', {
       method: 'DELETE',
       jar: opCookieJar,
@@ -2422,6 +2486,17 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     assert.equal(unlinkOk.status, 200);
     assert.equal(unlinkOk.data.user.hasGoogleLinked, false);
     assert.equal(unlinkOk.data.user.googleEmail, null);
+
+    // Self-unlink rotated security stamp: current session survives while other sessions are invalidated
+    const primaryAfterUnlink = await apiRequest<{ authenticated: boolean }>(baseUrl, '/api/auth/me', {
+      jar: opCookieJar,
+    });
+    assert.equal(primaryAfterUnlink.status, 200);
+    assert.equal(primaryAfterUnlink.data.authenticated, true);
+    const secondaryAfterUnlink = await apiRequest<{ authenticated: boolean }>(baseUrl, '/api/auth/me', {
+      jar: opSecondaryJar,
+    });
+    assert.equal(secondaryAfterUnlink.status, 401);
 
     const clearAdminRes = await apiRequest<{ user: UserProfile }>(
       baseUrl,

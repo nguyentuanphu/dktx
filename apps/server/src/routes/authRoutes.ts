@@ -1769,18 +1769,39 @@ export function createAuthRouter(services: AppServices): Router {
       const recoveryCode =
         typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
 
-      if (!totpCode && !recoveryCode) {
-        // Re-store challenge for user retry if no code was submitted yet
+      const parsedChallenge = (() => {
+        try {
+          return JSON.parse(stored.challenge) as {
+            newlyPinned?: boolean;
+            flow?: string;
+            attempts?: number;
+          };
+        } catch {
+          return {};
+        }
+      })();
+      const currentAttempts = typeof parsedChallenge.attempts === 'number' ? parsedChallenge.attempts : 0;
+
+      const reStoreMfaChallenge = (nextAttempts: number) => {
         setChallenge(
           `gmfa:${rawToken}`,
           {
-            challenge: stored.challenge,
+            challenge: JSON.stringify({
+              newlyPinned: Boolean(parsedChallenge.newlyPinned),
+              flow: parsedChallenge.flow ?? 'hub_relay',
+              attempts: nextAttempts,
+            }),
             userId: user.id,
             purpose: 'authenticate',
           },
           5 * 60_000,
         );
         setTransientCookie(req, res, services.config, GOOGLE_MFA_COOKIE, rawToken, 300, '/');
+      };
+
+      if (!totpCode && !recoveryCode) {
+        // Re-store challenge for user retry if no code was submitted yet
+        reStoreMfaChallenge(currentAttempts);
         res.status(400).json({ error: 'totpCode or recoveryCode is required.' });
         return;
       }
@@ -1801,6 +1822,10 @@ export function createAuthRouter(services: AppServices): Router {
           outcome: 'failed',
           details: { reason: 'invalid_or_replayed_2fa' },
         });
+        const nextAttempts = currentAttempts + 1;
+        if (!lockedUntil && nextAttempts < 5) {
+          reStoreMfaChallenge(nextAttempts);
+        }
         res.status(401).json({ error: 'Invalid or already-used 2FA code.' });
         return;
       }
@@ -1846,10 +1871,12 @@ export function createAuthRouter(services: AppServices): Router {
       });
       if (!ok) return;
 
-      const updated = services.repos.users.setGoogleBinding(auth.user.id, {
+      services.repos.users.setGoogleBinding(auth.user.id, {
         googleSub: null,
         googleEmail: null,
       });
+      rotateUserSecurityStamp(services.repos, auth.user.id, auth.session.id);
+      const updated = services.repos.users.getProfileById(auth.user.id);
       services.repos.audit.log({
         actorUserId: auth.user.id,
         actorLoginName: auth.user.loginName,

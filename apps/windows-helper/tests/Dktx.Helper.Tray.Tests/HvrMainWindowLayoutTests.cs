@@ -246,13 +246,16 @@ public sealed class HvrMainWindowLayoutTests : IDisposable
                 win.Location = new Point(-32000, -32000);
                 win.Size = new Size(800, 600);
                 win.Show();
-                win.SetLoadingMessage(
-                    "Đang khởi động máy chủ điều khiển HNMO VPS Remote (HVR) — vui lòng chờ trong giây lát",
-                    "Nếu cửa sổ chưa phản hồi sau khi cài đặt WebView2 Runtime, hãy dùng nút Mở trên trình duyệt để tiếp tục cấu hình tài khoản Oracle và liên kết máy chủ game.");
+                Assert.True(win.OverlayPanel.AutoScroll);
+                win.ShowBackendErrorState(
+                    "Máy chủ điều khiển đang khởi động hoặc gặp lỗi",
+                    "Nếu cửa sổ chưa phản hồi sau khi cài đặt WebView2 Runtime, hãy dùng nút Mở trên trình duyệt để tiếp tục cấu hình tài khoản Oracle và liên kết máy chủ game.",
+                    "http://localhost:3410");
                 win.ApplyToolbarScaleForDpi(96);
 
-                Assert.True(win.OverlayStack.Right <= win.ClientSize.Width,
-                    $"800px OverlayStack.Right ({win.OverlayStack.Right}) overflowed ClientSize.Width ({win.ClientSize.Width}).");
+                Assert.True(win.OverlayBrowserButton.Visible);
+                Assert.True(win.OverlayStack.Right <= win.OverlayPanel.ClientSize.Width,
+                    $"800px OverlayStack.Right ({win.OverlayStack.Right}) overflowed OverlayPanel.ClientSize.Width ({win.OverlayPanel.ClientSize.Width}).");
                 Assert.True(win.OverlayTitleLabel.MaximumSize.Width <= win.ClientSize.Width - 64);
 
                 // Wider window should expand overlay width beyond legacy 760px ceiling while staying clamped cleanly.
@@ -260,13 +263,16 @@ public sealed class HvrMainWindowLayoutTests : IDisposable
                 win.RefreshToolbarLayout();
                 Assert.True(win.OverlayTitleLabel.MaximumSize.Width >= 900,
                     $"Expected wide 1220px overlay wrap width >= 900, got {win.OverlayTitleLabel.MaximumSize.Width}.");
-                Assert.True(win.OverlayStack.Right <= win.ClientSize.Width);
+                Assert.True(win.OverlayStack.Right <= win.OverlayPanel.ClientSize.Width);
 
-                // Sequential DPI transitions must rotate/dispose old fonts without leaving disposed fonts on controls.
+                // Sequential DPI transitions (including 144 and 192 DPI with Open-in-Browser overlay visible) must rotate/dispose fonts cleanly without clipping.
                 foreach (var nextDpi in new[] { 144, 192, 96, 144, 96 })
                 {
+                    win.Size = new Size(800, 600);
                     win.ApplyToolbarScaleForDpi(nextDpi);
                     Application.DoEvents();
+                    Assert.True(win.OverlayStack.Right <= win.OverlayPanel.ClientSize.Width,
+                        $"OverlayStack.Right ({win.OverlayStack.Right}) overflowed OverlayPanel.ClientSize.Width ({win.OverlayPanel.ClientSize.Width}) at {nextDpi} DPI.");
                     Assert.True(win.OverlayTitleLabel.Font.Size > 0);
                     Assert.True(win.OverlayDetailLabel.Font.Size > 0);
                     Assert.True(win.StatusLabel.Font.Size > 0);

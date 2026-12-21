@@ -153,7 +153,10 @@ function tryLoadPinnedEd25519Key(
       .update(spkiDer)
       .digest('hex')
       .slice(0, 16);
-    const effectiveKeyId = trimmedKeyId || computedKeyId;
+    if (trimmedKeyId && trimmedKeyId.toLowerCase() !== computedKeyId.toLowerCase()) {
+      return null;
+    }
+    const effectiveKeyId = computedKeyId;
     return {
       keyId: effectiveKeyId,
       publicKeyPem: trimmedPem,
@@ -205,12 +208,11 @@ export function resolveGoogleRuntimeConfig(
     );
   }
 
-  const rawPem = (config.hubAuthPublicKeyPem ?? (envPub || PINNED_HVR_AUTH_PUBLIC_KEY_PEM)).trim();
-  const rawKeyId = (
-    config.hubAuthKeyId ??
-    process.env.DKTX_HUB_AUTH_KEY_ID ??
-    PINNED_HVR_AUTH_KEY_ID
-  ).trim();
+  const explicitPem = (config.hubAuthPublicKeyPem ?? envPub).trim();
+  const explicitKeyIdRaw = config.hubAuthKeyId ?? process.env.DKTX_HUB_AUTH_KEY_ID;
+  const explicitKeyId = explicitKeyIdRaw?.trim() || undefined;
+  const rawPem = (explicitPem || PINNED_HVR_AUTH_PUBLIC_KEY_PEM).trim();
+  const rawKeyId = (explicitPem ? explicitKeyId : (explicitKeyId ?? PINNED_HVR_AUTH_KEY_ID)) ?? '';
   const key = tryLoadPinnedEd25519Key(rawPem, rawKeyId || undefined);
 
   const baseOrigin = (callbackOriginOverride ?? config.rpOrigin).replace(/\/+$/, '');
@@ -756,6 +758,7 @@ export function matchAndPinAllowlistedGoogleUser(
       if (pinned) {
         return { status: 'matched', user: pinned, newlyPinned: true };
       }
+      return { status: 'sub_mismatch', user: byLogin };
     }
   }
 

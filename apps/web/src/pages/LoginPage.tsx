@@ -550,14 +550,18 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                       window.location.assign('/api/auth/google/start');
                       return;
                     }
+                    const runId = desktopPollRunRef.current + 1;
+                    desktopPollRunRef.current = runId;
+                    setDesktopGoogleWaiting(true);
                     try {
-                      stopDesktopGooglePolling();
+                      if (desktopPollTimerRef.current !== null && typeof window !== 'undefined') {
+                        window.clearTimeout(desktopPollTimerRef.current);
+                        desktopPollTimerRef.current = null;
+                      }
                       const handoff = await api.startDesktopGoogleSignIn();
-                      if (!mountedRef.current) return;
+                      if (!mountedRef.current || desktopPollRunRef.current !== runId) return;
                       window.open(handoff.launchUrl, '_blank', 'noopener,noreferrer');
-                      setDesktopGoogleWaiting(true);
                       const startedAt = Date.now();
-                      const runId = desktopPollRunRef.current;
                       const label = deviceLabel.trim() || defaultDeviceLabel();
                       let consecutiveTransientErrors = 0;
 
@@ -609,6 +613,15 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                           if (!mountedRef.current || desktopPollRunRef.current !== runId) {
                             return;
                           }
+                          if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+                            stopDesktopGooglePolling();
+                            setError(
+                              err.status === 404
+                                ? GOOGLE_ERROR_MESSAGES.state_expired
+                                : err.message || 'Google Sign-In session is no longer valid. Please retry.',
+                            );
+                            return;
+                          }
                           consecutiveTransientErrors += 1;
                           if (consecutiveTransientErrors <= 3 && Date.now() - startedAt < 5 * 60_000) {
                             scheduleNextPoll(1200);
@@ -625,6 +638,9 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
                       scheduleNextPoll(850);
                     } catch (err) {
+                      if (!mountedRef.current || desktopPollRunRef.current !== runId) {
+                        return;
+                      }
                       stopDesktopGooglePolling();
                       setError(
                         err instanceof Error

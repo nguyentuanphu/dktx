@@ -197,6 +197,7 @@ internal sealed class HvrMainWindow : Form
             Dock = DockStyle.Fill,
             BackColor = Color.FromArgb(15, 23, 42),
             Padding = new Padding(36),
+            AutoScroll = true,
             Visible = true,
         };
 
@@ -265,11 +266,15 @@ internal sealed class HvrMainWindow : Form
     internal IReadOnlyList<Button> ToolbarButtons =>
         [_backButton, _reloadButton, _keysButton, _settingsButton, _browserButton, _languageButton];
 
+    internal Panel OverlayPanel => _overlayPanel;
+
     internal FlowLayoutPanel OverlayStack => _overlayStack;
 
     internal Label OverlayTitleLabel => _overlayTitleLabel;
 
     internal Label OverlayDetailLabel => _overlayDetailLabel;
+
+    internal Button OverlayBrowserButton => _overlayBrowserButton;
 
     public void SetLanguage(HvrUiLanguage language)
     {

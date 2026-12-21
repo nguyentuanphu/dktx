@@ -483,6 +483,9 @@ async function runSession(
           clearTimeout(timer);
           session.close();
           finish();
+        } else {
+          // Trigger echo deterministically once USERAUTH finishes (avoids CPU-load 80ms races)
+          session.sendInput('ping\r');
         }
       },
       onData: (chunk) => {
@@ -500,10 +503,6 @@ async function runSession(
       },
       ...opts,
     });
-    if (waitForText) {
-      // Trigger echo once active
-      setTimeout(() => session.sendInput('ping\r'), 80);
-    }
   });
 }
 
