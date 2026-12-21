@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign as edSign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign as edSign, verify as edVerify } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { inflateRawSync } from 'node:zlib';
+import { packageHvrRelease } from './package-hvr-release.mjs';
 import {
   DEFAULT_KEY_ID_PATH,
+  HVR_SIGN_DOMAIN,
   PINNED_HVR_KEY_ID,
   getExpectedHvrKeyId,
+  normalizeManifestAssets,
   resolveOidcToken,
   runPublish,
   runSign,
@@ -338,6 +342,279 @@ describe('scripts/sign-and-publish-hvr.mjs (OIDC + committed key pin)', () => {
     } finally {
       await new Promise((resolve) => server.close(() => resolve()));
       fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('signs optional assets.windowsArm64Zip cleanly, validates descriptors, and keeps /api/hvr/publish payload Hub-compatible', async () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const expectedKeyId = computeKeyId(pubPem);
+
+    assert.throws(
+      () =>
+        normalizeManifestAssets({
+          windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'a'.repeat(64), size: 10 },
+          windowsArm64Zip: { file: '../evil.zip', sha256: 'b'.repeat(64), size: 20 },
+        }),
+      /invalid windowsArm64Zip/i,
+    );
+    assert.throws(
+      () =>
+        normalizeManifestAssets({
+          windowsArm64Zip: { file: 'HVR-Windows-arm64.zip', sha256: 'bad', size: 20 },
+        }),
+      /invalid windowsArm64Zip/i,
+    );
+    assert.equal(
+      'windowsArm64Zip' in
+        normalizeManifestAssets({
+          windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'a'.repeat(64), size: 10 },
+        }),
+      false,
+    );
+
+    const workDir = fs.mkdtempSync(path.join(tmpdir(), 'dktx-sign-arm64-'));
+    const pinPath = path.join(workDir, 'hvr-key-id.txt');
+    const distDir = path.join(workDir, 'release');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(pinPath, `${expectedKeyId}\n`, 'utf8');
+    fs.writeFileSync(
+      path.join(distDir, 'release-meta.json'),
+      JSON.stringify({
+        version: '0.2.51',
+        commit: 'arm64beef',
+        releaseDate: '2026-12-21',
+        lockfileSha256: 'b'.repeat(64),
+        assets: {
+          windowsExe: { file: 'HVR.exe', sha256: 'c'.repeat(64), size: 10 },
+          windowsZip: { file: 'HVR-Windows-x64.zip', sha256: 'd'.repeat(64), size: 20 },
+          windowsArm64Zip: { file: 'HVR-Windows-arm64.zip', sha256: 'F'.repeat(64), size: 25 },
+          linuxTar: { file: 'HVR-linux-control-plane.tar.gz', sha256: 'e'.repeat(64), size: 30 },
+        },
+      }),
+    );
+
+    let publishBody = null;
+    const server = createServer(async (req, res) => {
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && reqUrl.pathname === '/api/hvr/release-key') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ keyId: expectedKeyId, publicPem: pubPem }));
+        return;
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.method === 'POST' && reqUrl.pathname === '/api/hvr/release-sign') {
+        const sigPayload = Buffer.from(body.payload, 'base64');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            keyId: expectedKeyId,
+            signature: edSign(null, sigPayload, privateKey).toString('base64'),
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && reqUrl.pathname === '/api/hvr/publish') {
+        publishBody = body;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, tag: body.tag }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const hubUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      await runSign({
+        dir: distDir,
+        hubUrl,
+        keyIdPath: pinPath,
+        oidcToken: 'hdr.pay.sig1',
+        log: () => {},
+      });
+      await runPublish({
+        dir: distDir,
+        hubUrl,
+        oidcToken: 'hdr.pay.sig2',
+        log: () => {},
+      });
+
+      const manifestBytes = fs.readFileSync(path.join(distDir, 'hvr-manifest.json'));
+      const manifestJson = JSON.parse(manifestBytes.toString('utf8'));
+      const sigJson = JSON.parse(fs.readFileSync(path.join(distDir, 'hvr-manifest.json.sig'), 'utf8'));
+
+      assert.deepEqual(manifestJson.assets.windowsArm64Zip, {
+        file: 'HVR-Windows-arm64.zip',
+        sha256: 'f'.repeat(64),
+        size: 25,
+      });
+      assert.equal(
+        edVerify(
+          null,
+          Buffer.concat([Buffer.from(HVR_SIGN_DOMAIN, 'utf8'), manifestBytes]),
+          pubPem,
+          Buffer.from(sigJson.signature, 'base64'),
+        ),
+        true,
+      );
+      assert.deepEqual(publishBody, { tag: '0.2.51' });
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve()));
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function readZipEntries(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  assert.ok(eocdOffset >= 0, 'ZIP EOCD header missing');
+  const cdCount = buf.readUInt16LE(eocdOffset + 10);
+  let p = buf.readUInt32LE(eocdOffset + 16);
+  const files = new Map();
+  for (let idx = 0; idx < cdCount; idx++) {
+    assert.equal(buf.readUInt32LE(p), 0x02014b50);
+    const method = buf.readUInt16LE(p + 10);
+    const compSize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const localOffset = buf.readUInt32LE(p + 42);
+    const name = buf.subarray(p + 46, p + 46 + nameLen).toString('utf8').replaceAll('\\', '/');
+    p += 46 + nameLen + extraLen + commentLen;
+    if (name.endsWith('/')) continue;
+
+    const lNameLen = buf.readUInt16LE(localOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const raw = buf.subarray(dataStart, dataStart + compSize);
+    const data = method === 0 ? raw : method === 8 ? inflateRawSync(raw) : raw;
+    files.set(name, data);
+  }
+  return files;
+}
+
+describe('scripts/package-hvr-release.mjs (x64 + optional ARM64 Windows bundles)', () => {
+  function createFakeRepoFixture() {
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'dktx-pack-hvr-'));
+    const write = (rel, content) => {
+      const full = path.join(root, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    write('VERSION', '0.2.60\n');
+    write('package.json', '{"name":"dktx","version":"0.1.0"}\n');
+    write('package-lock.json', '{"lockfileVersion":3,"name":"dktx"}\n');
+    write('README.md', '# HVR\n');
+    write('Start-Dktx-Local.cmd', '@echo off\n');
+    write('Start-Dktx-Local.ps1', 'Write-Host ok\n');
+    write('Deploy-To-Linux-Vps.cmd', '@echo off\n');
+    write('Deploy-To-Linux-Vps.ps1', 'Write-Host ok\n');
+    write('packages/shared/package.json', '{"name":"@dktx/shared"}\n');
+    write('packages/shared/dist/src/index.js', 'export const ok = true;\n');
+    write('apps/server/package.json', '{"name":"@dktx/server"}\n');
+    write('apps/server/dist/src/index.js', 'console.log("ok");\n');
+    write('apps/web/package.json', '{"name":"@dktx/web"}\n');
+    write('apps/web/dist/index.html', '<html>ok</html>\n');
+    write('scripts/install-linux-vps.sh', '#!/bin/bash\n');
+    write('docs/SETUP_GUIDE.md', '# Guide\n');
+    write('node_modules/stub-dep/package.json', '{"name":"stub-dep"}\n');
+    write('dist/HVR/HVR.exe', 'x64-binary-bytes');
+    write('dist/HVR/WebView2Loader.dll', 'x64-webview2-loader');
+    return root;
+  }
+
+  it('keeps bare x64-only packaging working when ARM64 binary is absent, and packages HVR-Windows-arm64.zip when supplied or auto-discovered', () => {
+    const repo = createFakeRepoFixture();
+    try {
+      const prodDeps = [
+        { srcDir: path.join(repo, 'node_modules', 'stub-dep'), relTarget: path.join('node_modules', 'stub-dep') },
+      ];
+
+      // 1. Bare run without ARM64 binary -> no windowsArm64Zip
+      const x64OnlyMeta = packageHvrRelease({
+        repoRoot: repo,
+        commit: 'deadbeef',
+        out: 'dist/release-x64-only',
+        prodDepEntries: prodDeps,
+        log: () => {},
+      });
+      assert.equal('windowsArm64Zip' in x64OnlyMeta.assets, false);
+      assert.equal(fs.existsSync(path.join(repo, 'dist/release-x64-only/HVR-Windows-x64.zip')), true);
+      assert.equal(fs.existsSync(path.join(repo, 'dist/release-x64-only/HVR-Windows-arm64.zip')), false);
+
+      // 2. Explicit --arm64-exe path missing -> throws cleanly
+      assert.throws(
+        () =>
+          packageHvrRelease({
+            repoRoot: repo,
+            arm64Exe: 'dist/missing-arm64/HVR.exe',
+            out: 'dist/release-err',
+            prodDepEntries: prodDeps,
+            log: () => {},
+          }),
+        /ARM64 single-file binary not found/i,
+      );
+
+      // 3. Explicit --arm64-exe with sibling ARM64 WebView2Loader.dll -> stages separate HVR-Windows-arm64.zip + assets.windowsArm64Zip
+      const customArm64Dir = path.join(repo, 'custom-arm64');
+      fs.mkdirSync(customArm64Dir, { recursive: true });
+      fs.writeFileSync(path.join(customArm64Dir, 'HVR.exe'), 'arm64-binary-bytes');
+      fs.writeFileSync(path.join(customArm64Dir, 'WebView2Loader.dll'), 'arm64-webview2-loader');
+
+      const dualMeta = packageHvrRelease({
+        repoRoot: repo,
+        commit: 'arm64commit',
+        arm64Exe: 'custom-arm64/HVR.exe',
+        out: 'dist/release-dual',
+        prodDepEntries: prodDeps,
+        log: () => {},
+      });
+      assert.equal(dualMeta.assets.windowsArm64Zip?.file, 'HVR-Windows-arm64.zip');
+      assert.match(dualMeta.assets.windowsArm64Zip?.sha256 ?? '', /^[0-9a-f]{64}$/);
+      assert.ok((dualMeta.assets.windowsArm64Zip?.size ?? 0) > 0);
+
+      const x64Entries = readZipEntries(path.join(repo, 'dist/release-dual/HVR-Windows-x64.zip'));
+      const arm64Entries = readZipEntries(path.join(repo, 'dist/release-dual/HVR-Windows-arm64.zip'));
+      assert.equal(x64Entries.get('HVR.exe')?.toString('utf8'), 'x64-binary-bytes');
+      assert.equal(x64Entries.get('WebView2Loader.dll')?.toString('utf8'), 'x64-webview2-loader');
+      assert.equal(arm64Entries.get('HVR.exe')?.toString('utf8'), 'arm64-binary-bytes');
+      assert.equal(arm64Entries.get('WebView2Loader.dll')?.toString('utf8'), 'arm64-webview2-loader');
+      assert.equal(arm64Entries.has('Start-Dktx-Local.cmd'), true);
+      assert.equal(arm64Entries.has('Deploy-To-Linux-Vps.ps1'), true);
+      assert.equal(arm64Entries.has('apps/server/dist/src/index.js'), true);
+      assert.equal(arm64Entries.has('apps/web/dist/index.html'), true);
+      assert.equal(arm64Entries.has('node_modules/@dktx/shared/dist/src/index.js'), true);
+      assert.equal(arm64Entries.has('node_modules/stub-dep/package.json'), true);
+
+      // 4. Auto-include dist/HVR-arm64/HVR.exe when present and --arm64-exe is omitted
+      fs.mkdirSync(path.join(repo, 'dist/HVR-arm64'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'dist/HVR-arm64/HVR.exe'), 'auto-arm64-bytes');
+      const autoMeta = packageHvrRelease({
+        repoRoot: repo,
+        commit: 'autoarm64',
+        out: 'dist/release-auto',
+        prodDepEntries: prodDeps,
+        log: () => {},
+      });
+      assert.equal(autoMeta.assets.windowsArm64Zip?.file, 'HVR-Windows-arm64.zip');
+      const autoEntries = readZipEntries(path.join(repo, 'dist/release-auto/HVR-Windows-arm64.zip'));
+      assert.equal(autoEntries.get('HVR.exe')?.toString('utf8'), 'auto-arm64-bytes');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
     }
   });
 });

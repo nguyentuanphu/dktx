@@ -141,10 +141,60 @@ jobs:
           path: dist/HVR
           retention-days: 1
 
+  windows-helper-arm64:
+    name: Windows Helper ARM64 (.NET 10, windows-11-arm)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore Windows Helper solution
+        run: dotnet restore apps/windows-helper/Dktx.Helper.sln
+
+      - name: Build Windows Helper solution
+        run: dotnet build apps/windows-helper/Dktx.Helper.sln --no-restore -c Release
+
+      - name: Test Windows Helper Core
+        run: dotnet test apps/windows-helper/tests/Dktx.Helper.Core.Tests/Dktx.Helper.Core.Tests.csproj --no-restore -c Release
+
+      - name: Test Windows Helper Tray
+        run: dotnet test apps/windows-helper/tests/Dktx.Helper.Tray.Tests/Dktx.Helper.Tray.Tests.csproj --no-restore -c Release
+
+      - name: Determine release version tag
+        id: ver
+        shell: bash
+        run: |
+          base="$(tr -d '[:space:]' < VERSION)"
+          majmin="${base%.*}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "tag=${majmin}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${base}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish HVR single-file Windows ARM64 Tray app (HVR.exe)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        run: dotnet publish apps/windows-helper/src/Dktx.Helper.Tray/Dktx.Helper.Tray.csproj -c Release -r win-arm64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -p:Version=${{ steps.ver.outputs.tag }} -o dist/HVR-arm64
+
+      - name: Upload short-lived HVR Windows ARM64 artifact (PR or gated release only)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: HVR-Windows-arm64
+          path: dist/HVR-arm64
+          retention-days: 1
+
   release-r2:
     name: Package & Publish HVR to Cloudflare R2 + Hub
-    needs: [node-workspace, windows-helper, linux-arm64-smoke]
-    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')) && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' && needs.linux-arm64-smoke.result == 'success' }}
+    needs: [node-workspace, windows-helper, windows-helper-arm64, linux-arm64-smoke]
+    if: ${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')) && needs.node-workspace.result == 'success' && needs.windows-helper.result == 'success' && needs.windows-helper-arm64.result == 'success' && needs.linux-arm64-smoke.result == 'success' }}
     environment: hvr-release
     permissions:
       contents: read
@@ -173,7 +223,13 @@ jobs:
           name: HVR-Windows-x64
           path: dist/HVR
 
-      - name: Build release archives (HVR.exe, Windows ZIP, Linux tar.gz)
+      - name: Download ARM64 HVR.exe from Windows Helper ARM64 job
+        uses: actions/download-artifact@v4
+        with:
+          name: HVR-Windows-arm64
+          path: dist/HVR-arm64
+
+      - name: Build release archives (HVR.exe, Windows x64/ARM64 ZIPs, Linux tar.gz)
         id: pack
         run: |
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
@@ -183,7 +239,7 @@ jobs:
             tag="${base%.*}.${{ github.run_number }}"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          node scripts/package-hvr-release.mjs --tag "$tag" --commit "$GITHUB_SHA"
+          node scripts/package-hvr-release.mjs --tag "$tag" --commit "$GITHUB_SHA" --arm64-exe dist/HVR-arm64/HVR.exe
 
       - name: Check Cloudflare R2 secrets
         id: secrets_check
@@ -224,7 +280,7 @@ jobs:
           tag="${{ steps.pack.outputs.tag }}"
           endpoint="https://${DKTX_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           prefix="s3://${DKTX_R2_BUCKET}/hvr/releases/${tag}"
-          for file in HVR.exe HVR-Windows-x64.zip HVR-linux-control-plane.tar.gz; do
+          for file in HVR.exe HVR-Windows-x64.zip HVR-Windows-arm64.zip HVR-linux-control-plane.tar.gz; do
             aws s3 cp "dist/release/${file}" "${prefix}/${file}" --endpoint-url "$endpoint" --no-progress --only-show-errors
           done
           for meta in hvr-manifest.json.sig hvr-manifest.json; do

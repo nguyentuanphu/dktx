@@ -191,6 +191,41 @@ function formatSafeHubError(prefix, status, data, secretsToRedact) {
   return `${prefix} failed (HTTP ${status}): ${safeDetail}`;
 }
 
+export function normalizeManifestAssets(rawAssets) {
+  if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets)) {
+    throw new Error('release-meta.json is missing valid assets metadata.');
+  }
+  const out = {};
+  for (const key of ['windowsExe', 'windowsZip', 'linuxTar']) {
+    if (rawAssets[key] !== undefined && rawAssets[key] !== null) {
+      out[key] = rawAssets[key];
+    }
+  }
+  if (rawAssets.windowsArm64Zip !== undefined && rawAssets.windowsArm64Zip !== null) {
+    const arm = rawAssets.windowsArm64Zip;
+    if (
+      typeof arm !== 'object' ||
+      Array.isArray(arm) ||
+      typeof arm.file !== 'string' ||
+      arm.file.includes('..') ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$/i.test(arm.file) ||
+      typeof arm.sha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(arm.sha256) ||
+      typeof arm.size !== 'number' ||
+      !Number.isSafeInteger(arm.size) ||
+      arm.size <= 0
+    ) {
+      throw new Error('release-meta.json contains an invalid windowsArm64Zip asset descriptor.');
+    }
+    out.windowsArm64Zip = {
+      file: arm.file,
+      sha256: arm.sha256.toLowerCase(),
+      size: arm.size,
+    };
+  }
+  return out;
+}
+
 export async function runSign({
   dir,
   notesEn,
@@ -250,7 +285,7 @@ export async function runSign({
       en: (notesEn || env.HVR_NOTES_EN || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
       vi: (notesVi || env.HVR_NOTES_VI || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
     },
-    assets: meta.assets,
+    assets: normalizeManifestAssets(meta.assets),
   };
 
   const manifestBytes = Buffer.from(JSON.stringify(manifestDoc, null, 2), 'utf8');

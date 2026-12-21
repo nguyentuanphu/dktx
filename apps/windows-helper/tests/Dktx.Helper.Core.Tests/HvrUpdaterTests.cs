@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -413,5 +414,359 @@ public sealed class HvrUpdaterTests
         Assert.DoesNotContain("npm ci", bundleScript);
         Assert.Contains("Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules", bundleScript);
         Assert.Contains("refusing unverified package install", bundleScript);
+    }
+
+    [Fact]
+    public async Task CheckAndStage_Arm64_SelectsAndStagesArm64Zip_ViaSiblingAndExplicitFeedUrl_WhileX64KeepsX64Zip()
+    {
+        var signer = new TestEd25519KeyPair(Enumerable.Range(11, 32).Select(i => (byte)i).ToArray());
+
+        static byte[] BuildZip(params (string EntryPath, string Content)[] entries)
+        {
+            using var ms = new MemoryStream();
+            using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var (entryPath, content) in entries)
+                {
+                    var entry = zip.CreateEntry(entryPath);
+                    using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+                    writer.Write(content);
+                }
+            }
+            return ms.ToArray();
+        }
+
+        const string lockContent = "{\"lockfileVersion\":3,\"name\":\"dktx\"}";
+        var lockSha256 = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(lockContent)));
+        var x64ZipBytes = BuildZip(("HVR.exe", "x64-exe-payload"), ("package-lock.json", lockContent));
+        var arm64ZipBytes = BuildZip(
+            ("HVR.exe", "arm64-exe-payload"),
+            ("WebView2Loader.dll", "arm64-loader-payload"),
+            ("package-lock.json", lockContent));
+        var x64Hash = Convert.ToHexStringLower(SHA256.HashData(x64ZipBytes));
+        var arm64Hash = Convert.ToHexStringLower(SHA256.HashData(arm64ZipBytes));
+
+        var dualManifestBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schemaVersion = 1,
+            artifactType = "hnmo-vps-remote",
+            channel = "official",
+            version = "0.2.20",
+            releaseDate = "2026-12-21",
+            commit = "arm64abcd",
+            keyId = signer.KeyId,
+            lockfileSha256 = lockSha256,
+            notes = new { en = "ARM64 release", vi = "Ban ARM64" },
+            assets = new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = x64Hash, size = 100 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = x64Hash, size = x64ZipBytes.Length },
+                windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = arm64Hash, size = arm64ZipBytes.Length },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = x64Hash, size = 100 },
+            },
+        });
+        var dualSigBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schemaVersion = 1,
+            algorithm = "ed25519",
+            keyId = signer.KeyId,
+            signature = Convert.ToBase64String(signer.Sign(Encoding.UTF8.GetBytes(HvrUpdater.ManifestSignDomain).Concat(dualManifestBytes).ToArray())),
+        });
+
+        var legacyManifestBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schemaVersion = 1,
+            artifactType = "hnmo-vps-remote",
+            channel = "official",
+            version = "0.2.19",
+            releaseDate = "2026-12-20",
+            commit = "x64only01",
+            keyId = signer.KeyId,
+            lockfileSha256 = lockSha256,
+            notes = new { en = "Legacy x64-only release", vi = "Ban x64" },
+            assets = new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = x64Hash, size = 100 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = x64Hash, size = x64ZipBytes.Length },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = x64Hash, size = 100 },
+            },
+        });
+        var legacySigBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schemaVersion = 1,
+            algorithm = "ed25519",
+            keyId = signer.KeyId,
+            signature = Convert.ToBase64String(signer.Sign(Encoding.UTF8.GetBytes(HvrUpdater.ManifestSignDomain).Concat(legacyManifestBytes).ToArray())),
+        });
+
+        string? explicitFeedArm64Url = null;
+        var serveLegacy = false;
+        var requestedUrls = new List<string>();
+
+        using var http = new HttpClient(new StubHandler(req =>
+        {
+            var url = req.RequestUri!.AbsoluteUri;
+            requestedUrls.Add(url);
+            return req.RequestUri.AbsolutePath switch
+            {
+                "/api/hvr/latest" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        tag_name = serveLegacy ? "0.2.19" : "0.2.20",
+                        key_id = signer.KeyId,
+                        manifest_url = "https://cdn.example/hvr/hvr-manifest.json",
+                        signature_url = "https://cdn.example/hvr/hvr-manifest.json.sig",
+                        downloads = new
+                        {
+                            windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip",
+                            windows_exe = "https://cdn.example/hvr/HVR.exe",
+                            windows_arm64_zip = explicitFeedArm64Url,
+                        },
+                    })),
+                },
+                "/hvr/hvr-manifest.json" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(serveLegacy ? legacyManifestBytes : dualManifestBytes),
+                },
+                "/hvr/hvr-manifest.json.sig" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(serveLegacy ? legacySigBytes : dualSigBytes),
+                },
+                "/hvr/HVR-Windows-x64.zip" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(x64ZipBytes),
+                },
+                "/hvr/HVR-Windows-arm64.zip" or "/hvr/custom-arm64/HVR-Windows-arm64.zip" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(arm64ZipBytes),
+                },
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        }));
+
+        var stageDir = Path.Combine(Path.GetTempPath(), $"hvr-arm64-test-{Guid.NewGuid():N}");
+        try
+        {
+            // 1. Arm64 derives sibling URL from windows_zip when feed omits windows_arm64_zip
+            var arm64SiblingCheck = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem,
+                targetArchitectureOverride: Architecture.Arm64);
+
+            Assert.True(arm64SiblingCheck.Ok, arm64SiblingCheck.StatusMessage);
+            Assert.True(arm64SiblingCheck.ManifestVerified);
+            Assert.Equal("https://cdn.example/hvr/HVR-Windows-arm64.zip", arm64SiblingCheck.DownloadZipUrl);
+            Assert.Equal(arm64Hash, arm64SiblingCheck.ExpectedZipSha256);
+            Assert.Equal(arm64ZipBytes.Length, arm64SiblingCheck.ExpectedZipSize);
+
+            var arm64Staged = await HvrUpdater.DownloadAndStageBundleAsync(arm64SiblingCheck, stageDir, http);
+            Assert.True(arm64Staged.Ok, arm64Staged.Error);
+            Assert.Contains("https://cdn.example/hvr/HVR-Windows-arm64.zip", requestedUrls);
+            Assert.True(File.Exists(Path.Combine(stageDir, "0.2.20", "HVR-Windows-arm64.zip")));
+            Assert.False(File.Exists(Path.Combine(stageDir, "0.2.20", "HVR-Windows-x64.zip")));
+            Assert.Equal("arm64-exe-payload", File.ReadAllText(arm64Staged.StagedExePath!));
+            Assert.Equal("arm64-loader-payload", File.ReadAllText(Path.Combine(arm64Staged.StagedDirectory!, "WebView2Loader.dll")));
+
+            // 2. Arm64 honors explicit feed windows_arm64_zip when signed manifest contains windowsArm64Zip
+            explicitFeedArm64Url = "https://cdn.example/hvr/custom-arm64/HVR-Windows-arm64.zip";
+            requestedUrls.Clear();
+            var arm64ExplicitCheck = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem,
+                targetArchitectureOverride: Architecture.Arm64);
+            Assert.True(arm64ExplicitCheck.Ok, arm64ExplicitCheck.StatusMessage);
+            Assert.Equal(explicitFeedArm64Url, arm64ExplicitCheck.DownloadZipUrl);
+            var arm64ExplicitStaged = await HvrUpdater.DownloadAndStageBundleAsync(arm64ExplicitCheck, stageDir, http);
+            Assert.True(arm64ExplicitStaged.Ok, arm64ExplicitStaged.Error);
+            Assert.Contains(explicitFeedArm64Url, requestedUrls);
+
+            // 3. X64 still selects HVR-Windows-x64.zip even when dual-arch manifest/feed includes ARM64
+            requestedUrls.Clear();
+            var x64Check = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem,
+                targetArchitectureOverride: Architecture.X64);
+            Assert.True(x64Check.Ok, x64Check.StatusMessage);
+            Assert.Equal("https://cdn.example/hvr/HVR-Windows-x64.zip", x64Check.DownloadZipUrl);
+            Assert.Equal(x64Hash, x64Check.ExpectedZipSha256);
+            Assert.Equal(x64ZipBytes.Length, x64Check.ExpectedZipSize);
+
+            var x64Staged = await HvrUpdater.DownloadAndStageBundleAsync(x64Check, stageDir, http);
+            Assert.True(x64Staged.Ok, x64Staged.Error);
+            Assert.True(File.Exists(Path.Combine(stageDir, "0.2.20", "HVR-Windows-x64.zip")));
+            Assert.Equal("x64-exe-payload", File.ReadAllText(x64Staged.StagedExePath!));
+
+            // 4. Arm64 falls back safely to x64 WindowsZip on legacy releases lacking windowsArm64Zip
+            explicitFeedArm64Url = null;
+            serveLegacy = true;
+            var fallbackCheck = await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem,
+                targetArchitectureOverride: Architecture.Arm64);
+            Assert.True(fallbackCheck.Ok, fallbackCheck.StatusMessage);
+            Assert.Equal("https://cdn.example/hvr/HVR-Windows-x64.zip", fallbackCheck.DownloadZipUrl);
+            Assert.Equal(x64Hash, fallbackCheck.ExpectedZipSha256);
+        }
+        finally
+        {
+            if (Directory.Exists(stageDir))
+            {
+                Directory.Delete(stageDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CheckForUpdate_Arm64_RejectsInvalidAssetMetadataTraversalAndUnsignedFeedUrl()
+    {
+        var signer = new TestEd25519KeyPair(Enumerable.Range(41, 32).Select(i => (byte)i).ToArray());
+        var validHash = new string('a', 64);
+        var lockSha256 = new string('b', 64);
+
+        async Task<HvrUpdateCheckResult> RunCaseAsync(
+            object assetsObj,
+            object downloadsObj,
+            Architecture arch = Architecture.Arm64)
+        {
+            var manBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 1,
+                artifactType = "hnmo-vps-remote",
+                channel = "official",
+                version = "0.2.21",
+                releaseDate = "2026-12-21",
+                commit = "cafebabe",
+                keyId = signer.KeyId,
+                lockfileSha256 = lockSha256,
+                assets = assetsObj,
+            });
+            var sigBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 1,
+                algorithm = "ed25519",
+                keyId = signer.KeyId,
+                signature = Convert.ToBase64String(signer.Sign(Encoding.UTF8.GetBytes(HvrUpdater.ManifestSignDomain).Concat(manBytes).ToArray())),
+            });
+            using var http = new HttpClient(new StubHandler(req => req.RequestUri!.AbsolutePath switch
+            {
+                "/api/hvr/latest" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        tag_name = "0.2.21",
+                        key_id = signer.KeyId,
+                        manifest_url = "https://cdn.example/hvr/hvr-manifest.json",
+                        signature_url = "https://cdn.example/hvr/hvr-manifest.json.sig",
+                        downloads = downloadsObj,
+                    })),
+                },
+                "/hvr/hvr-manifest.json" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(manBytes) },
+                "/hvr/hvr-manifest.json.sig" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(sigBytes) },
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            }));
+
+            return await HvrUpdater.CheckForUpdateAsync(
+                "0.2.0",
+                http,
+                "https://hub.example/api/hvr/latest",
+                signer.PublicPem,
+                targetArchitectureOverride: arch);
+        }
+
+        // Bad SHA-256 on windowsArm64Zip
+        var badHash = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = "not-hex", size = 30 },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" });
+        Assert.False(badHash.Ok);
+        Assert.False(badHash.ManifestVerified);
+
+        // Zero / negative size on windowsArm64Zip
+        var badSize = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = validHash, size = 0 },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" });
+        Assert.False(badSize.Ok);
+
+        // Filename traversal / slash / non-.zip rejections
+        foreach (var badFile in new[] { "../evil.zip", "sub/HVR-Windows-arm64.zip", "sub\\HVR.zip", "HVR..zip", "HVR-Windows-arm64.exe", ".zip" })
+        {
+            var badFileRes = await RunCaseAsync(
+                new
+                {
+                    windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                    windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                    windowsArm64Zip = new { file = badFile, sha256 = validHash, size = 30 },
+                    linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+                },
+                new { windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip" });
+            Assert.False(badFileRes.Ok, $"Expected rejection for filename '{badFile}'");
+        }
+
+        // Feed provides windows_arm64_zip without signed manifest.assets.windowsArm64Zip -> fail closed
+        var unsignedFeedArm64 = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new
+            {
+                windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip",
+                windows_arm64_zip = "https://evil.example/HVR-Windows-arm64.zip",
+            });
+        Assert.False(unsignedFeedArm64.Ok);
+        Assert.Contains("windowsArm64Zip", unsignedFeedArm64.StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        // Feed provides unsafe non-HTTPS windows_arm64_zip -> fail closed
+        var insecureFeedArm64 = await RunCaseAsync(
+            new
+            {
+                windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = validHash, size = 30 },
+                linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+            },
+            new
+            {
+                windows_zip = "https://cdn.example/hvr/HVR-Windows-x64.zip",
+                windows_arm64_zip = "http://cdn.example/hvr/HVR-Windows-arm64.zip",
+            });
+        Assert.False(insecureFeedArm64.Ok);
+
+        // Un-derivable sibling URL (query string or trailing slash) -> fail closed on Arm64
+        foreach (var badBase in new[] { "https://cdn.example/hvr/", "https://cdn.example/download?asset=win" })
+        {
+            var badSiblingRes = await RunCaseAsync(
+                new
+                {
+                    windowsExe = new { file = "HVR.exe", sha256 = validHash, size = 10 },
+                    windowsZip = new { file = "HVR-Windows-x64.zip", sha256 = validHash, size = 20 },
+                    windowsArm64Zip = new { file = "HVR-Windows-arm64.zip", sha256 = validHash, size = 30 },
+                    linuxTar = new { file = "HVR-linux-control-plane.tar.gz", sha256 = validHash, size = 40 },
+                },
+                new { windows_zip = badBase });
+            Assert.False(badSiblingRes.Ok, $"Expected sibling failure for base URL '{badBase}'");
+        }
     }
 }

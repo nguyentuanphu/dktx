@@ -907,6 +907,7 @@ export interface HvrUpdateStatus {
   downloads: {
     windowsExe: string | null;
     windowsZip: string | null;
+    windowsArm64Zip?: string | null;
     linuxTar: string | null;
   } | null;
   statusMessage: string;

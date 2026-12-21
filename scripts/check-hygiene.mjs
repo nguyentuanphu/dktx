@@ -28,6 +28,7 @@ const SKIP_DIRS = new Set([
 ]);
 
 const SKIP_FILES = new Set([
+  '.git', // Worktree gitdir pointer file (cannot be committed; matches SKIP_DIRS)
   '.env',
   '.env.local',
   '.DS_Store',
