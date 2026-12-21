@@ -191,6 +191,54 @@ function formatSafeHubError(prefix, status, data, secretsToRedact) {
   return `${prefix} failed (HTTP ${status}): ${safeDetail}`;
 }
 
+export const MAX_ARCHIVE_BYTES = 250 * 1024 * 1024;
+
+const ARCHIVE_ASSET_SPECS = [
+  ['windowsExe', '.exe'],
+  ['windowsZip', '.zip'],
+  ['windowsArm64Zip', '.zip'],
+  ['linuxTar', '.tar.gz'],
+];
+
+function validateArchiveDescriptor(desc, key, requiredExt) {
+  if (
+    !desc ||
+    typeof desc !== 'object' ||
+    Array.isArray(desc) ||
+    typeof desc.file !== 'string' ||
+    desc.file.includes('..') ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(desc.file) ||
+    !desc.file.toLowerCase().endsWith(requiredExt) ||
+    desc.file.length <= requiredExt.length ||
+    typeof desc.sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(desc.sha256) ||
+    typeof desc.size !== 'number' ||
+    !Number.isSafeInteger(desc.size) ||
+    desc.size <= 0 ||
+    desc.size > MAX_ARCHIVE_BYTES
+  ) {
+    throw new Error(`release-meta.json contains an invalid ${key} asset descriptor.`);
+  }
+  return {
+    file: desc.file,
+    sha256: desc.sha256.toLowerCase(),
+    size: desc.size,
+  };
+}
+
+export function normalizeManifestAssets(rawAssets) {
+  if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets)) {
+    throw new Error('release-meta.json is missing valid assets metadata.');
+  }
+  const out = {};
+  for (const [key, requiredExt] of ARCHIVE_ASSET_SPECS) {
+    if (rawAssets[key] !== undefined && rawAssets[key] !== null) {
+      out[key] = validateArchiveDescriptor(rawAssets[key], key, requiredExt);
+    }
+  }
+  return out;
+}
+
 export async function runSign({
   dir,
   notesEn,
@@ -250,7 +298,7 @@ export async function runSign({
       en: (notesEn || env.HVR_NOTES_EN || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
       vi: (notesVi || env.HVR_NOTES_VI || `HNMO VPS Remote (HVR) v${meta.version}`).slice(0, 4000),
     },
-    assets: meta.assets,
+    assets: normalizeManifestAssets(meta.assets),
   };
 
   const manifestBytes = Buffer.from(JSON.stringify(manifestDoc, null, 2), 'utf8');

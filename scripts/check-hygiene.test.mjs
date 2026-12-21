@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
-import { scanTextForHygiene } from './check-hygiene.mjs';
+import { scanTextForHygiene, shouldSkipFile, walkWorkspace } from './check-hygiene.mjs';
 
 function decodeTestToken(bytes) {
   return Buffer.from(bytes.map((b) => b ^ 0x5a)).toString('utf8');
@@ -48,5 +51,30 @@ describe('scripts/check-hygiene.mjs', () => {
       'apps/server/src/routes/hnmoRoutes.ts',
     );
     assert.equal(clean.length, 0);
+  });
+
+  it('skips only the repo-root .git worktree pointer file and still scans .git files in subdirectories', () => {
+    assert.equal(shouldSkipFile('.git', '.git'), true);
+    assert.equal(shouldSkipFile('subdir/.git', '.git'), false);
+    assert.equal(shouldSkipFile('nested/deep/.git', '.git'), false);
+
+    const tempRepo = fs.mkdtempSync(path.join(tmpdir(), 'dktx-hygiene-git-'));
+    try {
+      const leakedPath = ['gitdir: ', 'D', ':\\', 'WorkSpace', '\\dktx\\.git\\worktrees\\wt'].join('');
+      fs.writeFileSync(path.join(tempRepo, '.git'), `${leakedPath}\n`, 'utf8');
+      fs.mkdirSync(path.join(tempRepo, 'subdir'), { recursive: true });
+      fs.writeFileSync(path.join(tempRepo, 'subdir', '.git'), `${leakedPath}\n`, 'utf8');
+
+      const walked = walkWorkspace(tempRepo, [], tempRepo);
+      assert.deepEqual(
+        walked.map((f) => f.relPath),
+        ['subdir/.git'],
+      );
+
+      const findings = scanTextForHygiene(fs.readFileSync(walked[0].fullPath, 'utf8'), walked[0].relPath);
+      assert.ok(findings.some((f) => f.rule === 'windows-local-path'));
+    } finally {
+      fs.rmSync(tempRepo, { recursive: true, force: true });
+    }
   });
 });

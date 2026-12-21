@@ -29,7 +29,10 @@ public static class HvrUpdateScriptBuilder
 
         static string QuotePs(string raw) => "'" + raw.Replace("'", "''") + "'";
         var hasWorkspace = !string.IsNullOrWhiteSpace(workspaceDir);
-        var workspaceLiteral = hasWorkspace ? QuotePs(workspaceDir!.Trim()) : "''";
+        var normalizedWorkspace = hasWorkspace
+            ? Path.TrimEndingDirectorySeparator(workspaceDir!.Trim())
+            : string.Empty;
+        var workspaceLiteral = hasWorkspace ? QuotePs(normalizedWorkspace) : "''";
 
         return $@"
 $ErrorActionPreference = 'Stop'
@@ -42,34 +45,84 @@ Start-Sleep -Milliseconds 400
 $staged = {QuotePs(stagedDir)}
 $exeDst = {QuotePs(targetExe)}
 $wsDst = {workspaceLiteral}
-Copy-Item -Path (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force
+$exeDir = Split-Path -Parent $exeDst
+Copy-Item -LiteralPath (Join-Path $staged 'HVR.exe') -Destination $exeDst -Force
 $stagedLoader = Join-Path $staged 'WebView2Loader.dll'
-if (Test-Path $stagedLoader) {{
-  Copy-Item -Path $stagedLoader -Destination (Join-Path (Split-Path -Parent $exeDst) 'WebView2Loader.dll') -Force
+$loaderDst = Join-Path $exeDir 'WebView2Loader.dll'
+$isHelperBundleLayout = (Test-Path -LiteralPath (Join-Path $exeDir 'apps\server\package.json')) -and (
+  (Test-Path -LiteralPath (Join-Path $exeDir 'version.json')) -or
+  (Test-Path -LiteralPath (Join-Path $exeDir 'Start-Dktx-Local.cmd'))
+)
+if (-not $isHelperBundleLayout -and -not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path -LiteralPath (Join-Path $wsDst 'apps\server\package.json'))) {{
+  $wsDistDir = Split-Path -Parent $exeDir
+  if ((Split-Path -Leaf $exeDir) -like 'HVR*' -and $wsDistDir -and ((Split-Path -Leaf $wsDistDir) -eq 'dist') -and ((Split-Path -Parent $wsDistDir) -eq $wsDst)) {{
+    $isHelperBundleLayout = $true
+  }}
 }}
-if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 'apps\server\package.json'))) {{
+if (Test-Path -LiteralPath $stagedLoader) {{
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {{
+    try {{
+      Copy-Item -LiteralPath $stagedLoader -Destination $loaderDst -Force -ErrorAction Stop
+      break
+    }} catch {{
+      if ($attempt -ge 4) {{
+        Write-Warning ""Failed to update WebView2Loader.dll: $($_.Exception.Message)"" -WarningAction Continue
+      }} else {{
+        Start-Sleep -Milliseconds 200
+      }}
+    }}
+  }}
+}} elseif ($isHelperBundleLayout -and (Test-Path -LiteralPath $loaderDst)) {{
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {{
+    try {{
+      Remove-Item -LiteralPath $loaderDst -Force -ErrorAction Stop
+      break
+    }} catch {{
+      if ($attempt -ge 4) {{
+        Write-Warning ""Failed to remove stale WebView2Loader.dll: $($_.Exception.Message)"" -WarningAction Continue
+      }} else {{
+        Start-Sleep -Milliseconds 200
+      }}
+    }}
+  }}
+}}
+function Get-Sha256Hex($p) {{
+  $resolved = (Resolve-Path -LiteralPath $p).ProviderPath
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {{
+    $fs = [System.IO.File]::OpenRead($resolved)
+    try {{
+      return ([System.BitConverter]::ToString($sha.ComputeHash($fs))).Replace('-', '').ToLowerInvariant()
+    }} finally {{
+      $fs.Dispose()
+    }}
+  }} finally {{
+    $sha.Dispose()
+  }}
+}}
+if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path -LiteralPath (Join-Path $wsDst 'apps\server\package.json'))) {{
   $stagedLock = Join-Path $staged 'package-lock.json'
   $dstLock = Join-Path $wsDst 'package-lock.json'
   $stagedNodeModules = Join-Path $staged 'node_modules'
-  if (-not (Test-Path $stagedNodeModules)) {{
-    $prevHash = if (Test-Path $dstLock) {{ (Get-FileHash -Path $dstLock -Algorithm SHA256).Hash }} else {{ '' }}
-    $newHash = if (Test-Path $stagedLock) {{ (Get-FileHash -Path $stagedLock -Algorithm SHA256).Hash }} else {{ '' }}
-    if ([string]::IsNullOrWhiteSpace($prevHash) -or $prevHash -ne $newHash -or -not (Test-Path (Join-Path $wsDst 'node_modules'))) {{
+  if (-not (Test-Path -LiteralPath $stagedNodeModules)) {{
+    $prevHash = if (Test-Path -LiteralPath $dstLock) {{ Get-Sha256Hex $dstLock }} else {{ '' }}
+    $newHash = if (Test-Path -LiteralPath $stagedLock) {{ Get-Sha256Hex $stagedLock }} else {{ '' }}
+    if ([string]::IsNullOrWhiteSpace($prevHash) -or $prevHash -ne $newHash -or -not (Test-Path -LiteralPath (Join-Path $wsDst 'node_modules'))) {{
       throw 'Updated bundle does not contain pre-packaged node_modules and lockfile differs; refusing unverified package install.'
     }}
   }}
   foreach ($rel in @('version.json', 'VERSION', 'package.json', 'package-lock.json', 'README.md', 'Start-Dktx-Local.cmd', 'Start-Dktx-Local.ps1', 'Deploy-To-Linux-Vps.cmd', 'Deploy-To-Linux-Vps.ps1')) {{
     $srcFile = Join-Path $staged $rel
-    if (Test-Path $srcFile) {{
-      Copy-Item -Path $srcFile -Destination (Join-Path $wsDst $rel) -Force
+    if (Test-Path -LiteralPath $srcFile) {{
+      Copy-Item -LiteralPath $srcFile -Destination (Join-Path $wsDst $rel) -Force
     }}
   }}
   foreach ($relDir in @('packages\shared\dist', 'apps\server\dist', 'apps\web\dist')) {{
     $srcDir = Join-Path $staged $relDir
-    if (Test-Path $srcDir) {{
+    if (Test-Path -LiteralPath $srcDir) {{
       $dstDir = Join-Path $wsDst $relDir
-      if (Test-Path $dstDir) {{
-        Remove-Item -Path $dstDir -Recurse -Force
+      if (Test-Path -LiteralPath $dstDir) {{
+        Remove-Item -LiteralPath $dstDir -Recurse -Force
       }}
       New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
       Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
@@ -77,22 +130,22 @@ if (-not [string]::IsNullOrWhiteSpace($wsDst) -and (Test-Path (Join-Path $wsDst 
   }}
   foreach ($relDir in @('scripts', 'docs')) {{
     $srcDir = Join-Path $staged $relDir
-    if (Test-Path $srcDir) {{
+    if (Test-Path -LiteralPath $srcDir) {{
       $dstDir = Join-Path $wsDst $relDir
       New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
       Copy-Item -Path (Join-Path $srcDir '*') -Destination $dstDir -Recurse -Force
     }}
   }}
-  if (Test-Path $stagedNodeModules) {{
+  if (Test-Path -LiteralPath $stagedNodeModules) {{
     $dstNodeModules = Join-Path $wsDst 'node_modules'
-    if (Test-Path $dstNodeModules) {{
-      Remove-Item -Path $dstNodeModules -Recurse -Force
+    if (Test-Path -LiteralPath $dstNodeModules) {{
+      Remove-Item -LiteralPath $dstNodeModules -Recurse -Force
     }}
-    Copy-Item -Path $stagedNodeModules -Destination $dstNodeModules -Recurse -Force
+    Copy-Item -LiteralPath $stagedNodeModules -Destination $dstNodeModules -Recurse -Force
   }}
 }}
 Start-Process -FilePath $exeDst | Out-Null
-Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 ";
     }
 }

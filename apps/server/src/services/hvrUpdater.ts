@@ -37,6 +37,12 @@ export interface HvrUpdaterOptions {
   fetchImpl?: typeof fetch;
 }
 
+interface HvrAssetDescriptorDoc {
+  file: string;
+  sha256: string;
+  size: number;
+}
+
 interface HvrManifestDoc {
   schemaVersion: number;
   artifactType: string;
@@ -48,9 +54,10 @@ interface HvrManifestDoc {
   lockfileSha256?: string;
   notes?: { en?: string; vi?: string };
   assets: {
-    windowsExe?: { file: string; sha256: string; size: number };
-    windowsZip?: { file: string; sha256: string; size: number };
-    linuxTar?: { file: string; sha256: string; size: number };
+    windowsExe?: HvrAssetDescriptorDoc;
+    windowsZip?: HvrAssetDescriptorDoc;
+    windowsArm64Zip?: HvrAssetDescriptorDoc;
+    linuxTar?: HvrAssetDescriptorDoc;
   };
 }
 
@@ -152,6 +159,63 @@ function isSafeUpdateUrl(raw: string | undefined, allowLoopback: boolean): boole
     parsed.protocol === 'http:' &&
     (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
   );
+}
+
+function isSafeZipFileName(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  if (raw.length <= 4 || raw.trim() !== raw) return false;
+  if (raw.includes('/') || raw.includes('\\') || raw.includes('..')) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$/i.test(raw);
+}
+
+function isValidZipAssetDescriptor(raw: unknown): raw is HvrAssetDescriptorDoc {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const candidate = raw as Partial<HvrAssetDescriptorDoc>;
+  return (
+    isSafeZipFileName(candidate.file) &&
+    typeof candidate.sha256 === 'string' &&
+    /^[0-9a-f]{64}$/i.test(candidate.sha256) &&
+    typeof candidate.size === 'number' &&
+    Number.isSafeInteger(candidate.size) &&
+    candidate.size > 0 &&
+    candidate.size <= MAX_ARCHIVE_BYTES
+  );
+}
+
+export function deriveSiblingArchiveUrl(
+  baseUrl: string | undefined,
+  safeFileName: string,
+  allowLoopback: boolean,
+): string | null {
+  if (!isSafeZipFileName(safeFileName) || !isSafeUpdateUrl(baseUrl, allowLoopback)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl!.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.search || parsed.hash || parsed.username || parsed.password) {
+    return null;
+  }
+  if (!parsed.pathname || parsed.pathname === '/' || parsed.pathname.endsWith('/')) {
+    return null;
+  }
+  const nextPath = parsed.pathname.replace(/\/[^/]+$/, `/${safeFileName}`);
+  if (!nextPath.endsWith(`/${safeFileName}`)) {
+    return null;
+  }
+  const candidate = `${parsed.origin}${nextPath}`;
+  if (!isSafeUpdateUrl(candidate, allowLoopback)) {
+    return null;
+  }
+  try {
+    if (new URL(candidate).origin !== parsed.origin) return null;
+  } catch {
+    return null;
+  }
+  return candidate;
 }
 
 function isDirectoryWritable(dir: string | null): boolean {
@@ -291,6 +355,7 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     downloads?: {
       windows_exe?: string;
       windows_zip?: string;
+      windows_arm64_zip?: string;
       linux_tar?: string;
     };
   } | null;
@@ -378,9 +443,48 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
     manifest.channel !== 'official' ||
     manifest.version !== feed.tag_name ||
     typeof manifest.keyId !== 'string' ||
-    manifest.keyId.trim().toLowerCase() !== expectedKeyId.toLowerCase()
+    manifest.keyId.trim().toLowerCase() !== expectedKeyId.toLowerCase() ||
+    !manifest.assets ||
+    typeof manifest.assets !== 'object' ||
+    Array.isArray(manifest.assets)
   ) {
     return makeFailure('Signed manifest contents failed validation.');
+  }
+
+  if (!isValidZipAssetDescriptor(manifest.assets.windowsZip)) {
+    return makeFailure('Signed manifest windowsZip asset failed validation.');
+  }
+
+  const arm64Asset = manifest.assets.windowsArm64Zip;
+  if (arm64Asset !== undefined && arm64Asset !== null && !isValidZipAssetDescriptor(arm64Asset)) {
+    return makeFailure('Signed manifest windowsArm64Zip asset failed validation.');
+  }
+
+  const rawFeedArm64Zip = feed.downloads?.windows_arm64_zip;
+  if (rawFeedArm64Zip !== undefined && rawFeedArm64Zip !== null && typeof rawFeedArm64Zip !== 'string') {
+    return makeFailure('Update feed windows_arm64_zip URL is invalid or unsafe.');
+  }
+  const trimmedFeedArm64Zip =
+    typeof rawFeedArm64Zip === 'string' ? rawFeedArm64Zip.trim() : '';
+  if (trimmedFeedArm64Zip.length > 0) {
+    if (!arm64Asset) {
+      return makeFailure('Update feed provides windows_arm64_zip without a signed manifest windowsArm64Zip asset.');
+    }
+    if (!isSafeUpdateUrl(trimmedFeedArm64Zip, allowLoopback)) {
+      return makeFailure('Update feed windows_arm64_zip URL is invalid or unsafe.');
+    }
+  }
+
+  const windowsZipUrl = isSafeUpdateUrl(feed.downloads?.windows_zip, allowLoopback)
+    ? feed.downloads!.windows_zip!.trim()
+    : null;
+  let windowsArm64ZipUrl: string | null = null;
+  if (arm64Asset) {
+    if (trimmedFeedArm64Zip.length > 0 && isSafeUpdateUrl(trimmedFeedArm64Zip, allowLoopback)) {
+      windowsArm64ZipUrl = trimmedFeedArm64Zip;
+    } else if (windowsZipUrl) {
+      windowsArm64ZipUrl = deriveSiblingArchiveUrl(windowsZipUrl, arm64Asset.file, allowLoopback);
+    }
   }
 
   const updateAvailable = compareSemver(currentVersion, manifest.version) < 0;
@@ -401,13 +505,12 @@ export async function verifyHvrRemoteRelease(options: HvrUpdaterOptions = {}): P
       canSelfUpdateServer,
       downloads: {
         windowsExe: isSafeUpdateUrl(feed.downloads?.windows_exe, allowLoopback)
-          ? feed.downloads!.windows_exe!
+          ? feed.downloads!.windows_exe!.trim()
           : null,
-        windowsZip: isSafeUpdateUrl(feed.downloads?.windows_zip, allowLoopback)
-          ? feed.downloads!.windows_zip!
-          : null,
+        windowsZip: windowsZipUrl,
+        windowsArm64Zip: windowsArm64ZipUrl,
         linuxTar: isSafeUpdateUrl(feed.downloads?.linux_tar, allowLoopback)
-          ? feed.downloads!.linux_tar!
+          ? feed.downloads!.linux_tar!.trim()
           : null,
       },
       statusMessage: updateAvailable

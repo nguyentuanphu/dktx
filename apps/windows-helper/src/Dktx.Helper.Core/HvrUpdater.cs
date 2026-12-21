@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -15,7 +16,8 @@ public sealed record HvrAssetDescriptor(
 public sealed record HvrManifestAssets(
     [property: JsonPropertyName("windowsExe")] HvrAssetDescriptor WindowsExe,
     [property: JsonPropertyName("windowsZip")] HvrAssetDescriptor WindowsZip,
-    [property: JsonPropertyName("linuxTar")] HvrAssetDescriptor LinuxTar);
+    [property: JsonPropertyName("linuxTar")] HvrAssetDescriptor LinuxTar,
+    [property: JsonPropertyName("windowsArm64Zip")] HvrAssetDescriptor? WindowsArm64Zip = null);
 
 public sealed record HvrManifestNotes(
     [property: JsonPropertyName("en")] string? En,
@@ -48,7 +50,8 @@ public sealed record HvrUpdateCheckResult(
     string? ExpectedZipSha256,
     long ExpectedZipSize,
     string StatusMessage,
-    string? ExpectedLockfileSha256 = null);
+    string? ExpectedLockfileSha256 = null,
+    Architecture? TargetArchitecture = null);
 
 public sealed record HvrStagedBundleResult(
     bool Ok,
@@ -75,11 +78,111 @@ public static partial class HvrUpdater
         PropertyNameCaseInsensitive = true,
     };
 
-    [GeneratedRegex(@"^v?(?<maj>\d+)\.(?<min>\d+)\.(?<pat>\d+)$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^v?(?<maj>\d+)\.(?<min>\d+)\.(?<pat>\d+)\z", RegexOptions.CultureInvariant)]
     private static partial Regex SemVerRegex();
 
-    [GeneratedRegex(@"^[0-9a-fA-F]{64}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant)]
     private static partial Regex Sha256Regex();
+
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._-]*\.zip\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex SafeZipFileNameRegex();
+
+    [GeneratedRegex(@"/[^/]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex TrailingPathSegmentRegex();
+
+    internal static bool IsSafeZipFileName(string? fileName)
+    {
+        if (string.IsNullOrEmpty(fileName) || fileName.Length <= 4 || !string.Equals(fileName.Trim(), fileName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return SafeZipFileNameRegex().IsMatch(fileName);
+    }
+
+    internal static bool IsValidZipAsset(HvrAssetDescriptor? asset) =>
+        asset is not null &&
+        IsSafeZipFileName(asset.File) &&
+        !string.IsNullOrWhiteSpace(asset.Sha256) &&
+        Sha256Regex().IsMatch(asset.Sha256) &&
+        asset.Size > 0 &&
+        asset.Size <= MaxArchiveBytes;
+
+    internal static string? TryDeriveSiblingUrl(string? baseUrl, string safeFileName, bool allowLoopbackForTests)
+    {
+        if (!IsSafeZipFileName(safeFileName) || !IsSafeRemoteUrl(baseUrl, allowLoopbackForTests))
+        {
+            return null;
+        }
+
+        if (!Uri.TryCreate(baseUrl!.Trim(), UriKind.Absolute, out var baseUri))
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrEmpty(baseUri.UserInfo) ||
+            !string.IsNullOrEmpty(baseUri.Query) ||
+            !string.IsNullOrEmpty(baseUri.Fragment))
+        {
+            return null;
+        }
+
+        var path = baseUri.AbsolutePath;
+        if (string.IsNullOrEmpty(path) || path == "/" || path.EndsWith('/'))
+        {
+            return null;
+        }
+
+        var siblingPath = TrailingPathSegmentRegex().Replace(path, "/" + safeFileName);
+        if (!siblingPath.EndsWith("/" + safeFileName, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var builder = new UriBuilder(baseUri)
+        {
+            Path = siblingPath,
+            Query = string.Empty,
+            Fragment = string.Empty,
+        };
+        var candidate = builder.Uri.AbsoluteUri;
+
+        if (!IsSafeRemoteUrl(candidate, allowLoopbackForTests) ||
+            !Uri.TryCreate(candidate, UriKind.Absolute, out var candidateUri) ||
+            !string.Equals(candidateUri.Scheme, baseUri.Scheme, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(candidateUri.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase) ||
+            candidateUri.Port != baseUri.Port)
+        {
+            return null;
+        }
+
+        return candidate;
+    }
+
+    internal static string ResolveArchiveFileName(string? downloadZipUrl, Architecture? targetArchitecture = null)
+    {
+        if (!string.IsNullOrWhiteSpace(downloadZipUrl) &&
+            Uri.TryCreate(downloadZipUrl.Trim(), UriKind.Absolute, out var uri))
+        {
+            var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length > 0)
+            {
+                var leaf = segments[^1];
+                if (IsSafeZipFileName(leaf))
+                {
+                    return leaf;
+                }
+            }
+        }
+
+        var arch = targetArchitecture ?? RuntimeInformation.ProcessArchitecture;
+        return arch == Architecture.Arm64 ? "HVR-Windows-arm64.zip" : "HVR-Windows-x64.zip";
+    }
 
     public static bool TryParseSemVer(string? raw, out (int Major, int Minor, int Patch) version)
     {
@@ -147,13 +250,19 @@ public static partial class HvrUpdater
         return false;
     }
 
+    /// <summary>
+    /// Downloads and cryptographically verifies the signed HVR release manifest and selects the update
+    /// package matching <paramref name="targetArchitectureOverride"/> or <see cref="RuntimeInformation.ProcessArchitecture"/>
+    /// (so framework-dependent <c>--self-contained false</c> installs stay matched to their installed .NET Desktop Runtime ABI).
+    /// </summary>
     public static async Task<HvrUpdateCheckResult> CheckForUpdateAsync(
         string currentVersion,
         HttpClient httpClient,
         string? feedUrl = null,
         string? trustedPublicKeyPem = null,
         bool allowLoopbackForTests = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Architecture? targetArchitectureOverride = null)
     {
         var targetFeed = string.IsNullOrWhiteSpace(feedUrl) ? DefaultFeedUrl : feedUrl.Trim();
         var usingCompiledPin = string.IsNullOrWhiteSpace(trustedPublicKeyPem);
@@ -319,17 +428,58 @@ public static partial class HvrUpdater
             !string.Equals(manifest.KeyId.Trim(), expectedKeyId, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(manifest.LockfileSha256) ||
             !Sha256Regex().IsMatch(manifest.LockfileSha256) ||
-            manifest.Assets?.WindowsZip is null ||
-            !Sha256Regex().IsMatch(manifest.Assets.WindowsZip.Sha256) ||
-            manifest.Assets.WindowsZip.Size <= 0)
+            !IsValidZipAsset(manifest.Assets?.WindowsZip))
         {
             return Failure(currentVersion, "Signed manifest contents failed structural validation.");
         }
 
-        var zipUrl = feed.Downloads?.WindowsZip;
-        if (!IsSafeRemoteUrl(zipUrl, allowLoopbackForTests))
+        if (manifest.Assets!.WindowsArm64Zip is not null && !IsValidZipAsset(manifest.Assets.WindowsArm64Zip))
         {
-            return Failure(currentVersion, "Update package URL is missing or uses an unsafe scheme.");
+            return Failure(currentVersion, "Signed manifest windowsArm64Zip asset failed validation.");
+        }
+
+        var hasFeedArm64Zip = !string.IsNullOrWhiteSpace(feed.Downloads?.WindowsArm64Zip);
+        if (hasFeedArm64Zip && manifest.Assets.WindowsArm64Zip is null)
+        {
+            return Failure(currentVersion, "Update feed provided windows_arm64_zip without a signed windowsArm64Zip manifest asset.");
+        }
+
+        if (hasFeedArm64Zip && !IsSafeRemoteUrl(feed.Downloads!.WindowsArm64Zip, allowLoopbackForTests))
+        {
+            return Failure(currentVersion, "ARM64 update package URL is missing or uses an unsafe scheme.");
+        }
+
+        var targetArch = targetArchitectureOverride ?? RuntimeInformation.ProcessArchitecture;
+        var selectedArch = targetArch == Architecture.Arm64 && manifest.Assets.WindowsArm64Zip is not null
+            ? Architecture.Arm64
+            : Architecture.X64;
+        HvrAssetDescriptor selectedAsset;
+        string? zipUrl;
+
+        if (selectedArch == Architecture.Arm64)
+        {
+            selectedAsset = manifest.Assets.WindowsArm64Zip!;
+            if (hasFeedArm64Zip)
+            {
+                zipUrl = feed.Downloads!.WindowsArm64Zip!.Trim();
+            }
+            else
+            {
+                zipUrl = TryDeriveSiblingUrl(feed.Downloads?.WindowsZip, selectedAsset.File, allowLoopbackForTests);
+                if (string.IsNullOrWhiteSpace(zipUrl))
+                {
+                    return Failure(currentVersion, "Unable to resolve a safe ARM64 update package URL from release feed.");
+                }
+            }
+        }
+        else
+        {
+            selectedAsset = manifest.Assets.WindowsZip;
+            if (!IsSafeRemoteUrl(feed.Downloads?.WindowsZip, allowLoopbackForTests))
+            {
+                return Failure(currentVersion, "Update package URL is missing or uses an unsafe scheme.");
+            }
+            zipUrl = feed.Downloads!.WindowsZip!.Trim();
         }
 
         var updateAvailable = CompareVersions(currentVersion, manifest.Version) < 0;
@@ -344,10 +494,11 @@ public static partial class HvrUpdater
             NotesEn: manifest.Notes?.En,
             NotesVi: manifest.Notes?.Vi,
             DownloadZipUrl: zipUrl,
-            DownloadExeUrl: IsSafeRemoteUrl(feed.Downloads?.WindowsExe, allowLoopbackForTests) ? feed.Downloads?.WindowsExe : null,
-            ExpectedZipSha256: manifest.Assets.WindowsZip.Sha256.ToLowerInvariant(),
-            ExpectedZipSize: manifest.Assets.WindowsZip.Size,
+            DownloadExeUrl: IsSafeRemoteUrl(feed.Downloads?.WindowsExe, allowLoopbackForTests) ? feed.Downloads?.WindowsExe?.Trim() : null,
+            ExpectedZipSha256: selectedAsset.Sha256.ToLowerInvariant(),
+            ExpectedZipSize: selectedAsset.Size,
             ExpectedLockfileSha256: manifest.LockfileSha256.ToLowerInvariant(),
+            TargetArchitecture: selectedArch,
             StatusMessage: updateAvailable
                 ? $"Verified update v{manifest.Version} available (current v{currentVersion})."
                 : $"Already running the latest HVR release (v{currentVersion}).");
@@ -373,7 +524,7 @@ public static partial class HvrUpdater
         }
 
         var versionDir = Path.Combine(Path.GetFullPath(stageRootDirectory), check.LatestVersion);
-        var zipPath = Path.Combine(versionDir, "HVR-Windows-x64.zip");
+        var zipPath = Path.Combine(versionDir, ResolveArchiveFileName(check.DownloadZipUrl, check.TargetArchitecture));
         var stagedDir = Path.Combine(versionDir, "staged");
         if (Directory.Exists(versionDir))
         {
@@ -565,7 +716,8 @@ public static partial class HvrUpdater
     private sealed record FeedDownloadsDto(
         [property: JsonPropertyName("windows_exe")] string? WindowsExe,
         [property: JsonPropertyName("windows_zip")] string? WindowsZip,
-        [property: JsonPropertyName("linux_tar")] string? LinuxTar);
+        [property: JsonPropertyName("linux_tar")] string? LinuxTar,
+        [property: JsonPropertyName("windows_arm64_zip")] string? WindowsArm64Zip = null);
 
     private sealed record SignatureDocDto(
         [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
