@@ -239,6 +239,11 @@ export interface HelperBridge {
   testConnection(host: string, port: number): Promise<{ reachable: boolean; latencyMs?: number; error?: string }>;
   detectLocalHnmo(): Promise<LocalHnmoDetection>;
   openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse>;
+  setAdminPanelTarget(input: {
+    adminUrl: string | null;
+    bridgeUrl: string | null;
+    serverName: string | null;
+  }): Promise<{ ok: boolean }>;
   checkUpdate(): Promise<HelperUpdateCheckResult>;
   applyUpdate(): Promise<HelperUpdateApplyResult>;
   getFolderSecurity(): Promise<HelperFolderSecurityReport>;
@@ -1716,6 +1721,21 @@ export function createHelperBridge(
           body: JSON.stringify(req),
         },
         25000,
+      );
+    },
+
+    async setAdminPanelTarget(input: {
+      adminUrl: string | null;
+      bridgeUrl: string | null;
+      serverName: string | null;
+    }): Promise<{ ok: boolean }> {
+      return helperFetch<{ ok: boolean }>(
+        '/api/admin-panel-target',
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+        3000,
       );
     },
 

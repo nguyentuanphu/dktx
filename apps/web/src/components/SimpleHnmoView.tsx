@@ -16,6 +16,7 @@ import {
 import {
   api,
   ApiError,
+  createHelperBridge,
   type AppTab,
   type LocalHnmoDetection,
 } from '../api/client';
@@ -372,6 +373,45 @@ export function SimpleHnmoView({
   useEffect(() => {
     applyThemeToDocument(theme, status?.brand ?? null);
   }, [theme, status?.brand]);
+
+  // Keep Windows Helper HVR toolbar Admin Panel button synced with the active paired server
+  // (after pairing, on server switch, and cleared when unlinked/unpaired).
+  useEffect(() => {
+    let cancelled = false;
+    const syncTarget = async () => {
+      try {
+        let token = window.localStorage.getItem('dktx.helper.pairingToken')?.trim() || '';
+        let port = 47390;
+        if (!token) {
+          const resp = await fetch('/api/setup/local-helper-bridge', { credentials: 'include' });
+          if (resp.ok) {
+            const info = (await resp.json()) as { available?: boolean; port?: number; pairingToken?: string };
+            if (info.available && info.pairingToken) {
+              token = info.pairingToken;
+              if (typeof info.port === 'number') port = info.port;
+            }
+          }
+        }
+        if (!token || cancelled) return;
+        const helper = createHelperBridge(`http://127.0.0.1:${port}`, undefined, token);
+        const activeAdminUrl =
+          selectedLink && !selectedLink.rePairRequired && status?.adminUrl
+            ? status.adminUrl
+            : null;
+        await helper.setAdminPanelTarget({
+          adminUrl: activeAdminUrl,
+          bridgeUrl: activeAdminUrl ? selectedLink?.bridgeBaseUrl ?? null : null,
+          serverName: activeAdminUrl ? selectedInstance?.displayName ?? null : null,
+        });
+      } catch {
+        // Ignore when running outside Windows desktop helper (e.g., phone browser).
+      }
+    };
+    void syncTarget();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedInstance?.id, selectedInstance?.displayName, selectedLink?.bridgeBaseUrl, selectedLink?.rePairRequired, status?.adminUrl]);
 
   const handleRunConnectionCheck = async (scope: 'local' | 'external') => {
     if (!selectedInstance) return;

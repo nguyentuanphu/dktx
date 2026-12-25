@@ -261,6 +261,31 @@ public sealed class HelperConfigStore
         }
     }
 
+    public (string? AdminUrl, string? BridgeUrl, string? ServerName) GetPairedAdminTarget()
+    {
+        lock (_sync)
+        {
+            return (_settings.PairedAdminUrl, _settings.PairedBridgeUrl, _settings.PairedServerName);
+        }
+    }
+
+    public void SetPairedAdminTarget(string? adminUrl, string? bridgeUrl, string? serverName)
+    {
+        lock (_sync)
+        {
+            var cleanAdmin = IsSafeWebUrl(adminUrl) ? adminUrl!.Trim() : null;
+            var cleanBridge = IsSafeWebUrl(bridgeUrl) ? bridgeUrl!.Trim() : null;
+            var cleanName = string.IsNullOrWhiteSpace(serverName) ? null : serverName.Trim();
+            _settings = _settings with
+            {
+                PairedAdminUrl = cleanAdmin,
+                PairedBridgeUrl = cleanBridge,
+                PairedServerName = cleanAdmin is null ? null : cleanName,
+            };
+            SaveSettingsLocked();
+        }
+    }
+
     public void UpdateOriginAndDashboardSettings(
         string dashboardUrl,
         IEnumerable<string> allowedOrigins,
@@ -863,5 +888,14 @@ public sealed class HelperConfigStore
 
         [JsonPropertyName("pinnedTicketKeys")]
         public Dictionary<string, string> PinnedTicketKeys { get; init; } = new(StringComparer.Ordinal);
+
+        [JsonPropertyName("pairedAdminUrl")]
+        public string? PairedAdminUrl { get; init; }
+
+        [JsonPropertyName("pairedBridgeUrl")]
+        public string? PairedBridgeUrl { get; init; }
+
+        [JsonPropertyName("pairedServerName")]
+        public string? PairedServerName { get; init; }
     }
 }

@@ -354,6 +354,63 @@ public sealed class HvrMainWindowLayoutTests : IDisposable
                 Assert.True(win.OverlayPanel.Visible);
                 Assert.Contains("Cannot Reach HNMO Admin Panel", win.OverlayTitleLabel.Text);
                 Assert.Contains("100.64.0.10", win.OverlayDetailLabel.Text);
+                Assert.Contains("Tailscale", win.OverlayDetailLabel.Text);
+
+                win.ForceCloseForExit();
+            }
+            catch (Exception ex)
+            {
+                uiError = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (uiError is not null)
+        {
+            throw new Exception(uiError.Message, uiError);
+        }
+    }
+
+    [Fact]
+    public void StoredPairingInConfigStore_LoadsAutomaticallyAndOpensWhenAdminButtonClicked()
+    {
+        var store = new HelperConfigStore(_tempWebViewDir, new DpapiSecretProtector());
+        store.SetPairedAdminTarget(
+            "http://100.64.0.10:8080/adminpanel/",
+            "http://100.64.0.10:8080",
+            "Singapore Win");
+
+        Exception? uiError = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var icon = new Icon(SystemIcons.Application, 32, 32);
+                // Construct from stored config ONLY — never call SetPairedAdminPanelUrl directly!
+                using var win = new HvrMainWindow(
+                    _tempWebViewDir,
+                    icon,
+                    _ => { },
+                    () => { },
+                    () => { },
+                    () => { },
+                    initialLanguage: HvrUiLanguage.En,
+                    configStore: store);
+
+                win.ShowInTaskbar = false;
+                win.StartPosition = FormStartPosition.Manual;
+                win.Location = new Point(-32000, -32000);
+                win.Size = new Size(1024, 700);
+                win.Show();
+
+                Assert.Contains("Singapore Win", win.AdminPanelButton.Text);
+                win.AdminPanelButton.PerformClick();
+                Application.DoEvents();
+
+                Assert.True(win.ViewingAdminPanel);
+                Assert.Equal("http://100.64.0.10:8080/adminpanel/", win.CurrentTargetUrl);
 
                 win.ForceCloseForExit();
             }
