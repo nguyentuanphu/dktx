@@ -77,15 +77,23 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
   } | null>(null);
   const desktopPollTimerRef = useRef<number | null>(null);
   const desktopPollRunRef = useRef(0);
+  const activeDesktopTxRef = useRef<{ state: string; pollToken: string } | null>(null);
   const mountedRef = useRef(true);
 
   const passkeySupported = browserSupportsWebAuthn();
 
-  const stopDesktopGooglePolling = () => {
+  const stopDesktopGooglePolling = (releaseServerTx = false) => {
     desktopPollRunRef.current += 1;
     if (desktopPollTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(desktopPollTimerRef.current);
       desktopPollTimerRef.current = null;
+    }
+    const activeTx = activeDesktopTxRef.current;
+    activeDesktopTxRef.current = null;
+    if (releaseServerTx && activeTx) {
+      void api.cancelDesktopGoogleSignIn(activeTx).catch(() => {
+        // Best-effort cleanup so retries do not consume the per-IP active cap.
+      });
     }
     if (mountedRef.current) {
       setDesktopGoogleWaiting(false);
@@ -101,6 +109,11 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
       if (desktopPollTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(desktopPollTimerRef.current);
         desktopPollTimerRef.current = null;
+      }
+      const leftoverTx = activeDesktopTxRef.current;
+      activeDesktopTxRef.current = null;
+      if (leftoverTx) {
+        void api.cancelDesktopGoogleSignIn(leftoverTx).catch(() => {});
       }
     };
   }, []);
@@ -567,7 +580,19 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                       }
                       const label = deviceLabel.trim() || defaultDeviceLabel();
                       const handoff = await api.startDesktopGoogleSignIn({ deviceLabel: label });
-                      if (!mountedRef.current || desktopPollRunRef.current !== runId) return;
+                      if (!mountedRef.current || desktopPollRunRef.current !== runId) {
+                        void api
+                          .cancelDesktopGoogleSignIn({
+                            state: handoff.state,
+                            pollToken: handoff.pollToken,
+                          })
+                          .catch(() => {});
+                        return;
+                      }
+                      activeDesktopTxRef.current = {
+                        state: handoff.state,
+                        pollToken: handoff.pollToken,
+                      };
                       setDesktopGoogleConfirm({
                         userCode: handoff.userCode,
                         deviceLabel: handoff.deviceLabel || label,
@@ -590,7 +615,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                           return;
                         }
                         if (Date.now() - startedAt > 5 * 60_000) {
-                          stopDesktopGooglePolling();
+                          stopDesktopGooglePolling(true);
                           setError(GOOGLE_ERROR_MESSAGES.state_expired);
                           return;
                         }
@@ -706,7 +731,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                   <button
                     type="button"
                     className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-                    onClick={stopDesktopGooglePolling}
+                    onClick={() => stopDesktopGooglePolling(true)}
                   >
                     Cancel waiting & use Break-Glass login
                   </button>
@@ -823,7 +848,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                 </button>
               )}
 
-              <button type="submit" className="dktx-btn dktx-btn-secondary" disabled={busy}>
+              <button type="submit" className="dktx-btn dktx-btn-secondary" disabled={busy || desktopGoogleWaiting}>
                 {busy ? 'Signing in…' : 'Sign in (Local Break-Glass)'}
               </button>
             </form>

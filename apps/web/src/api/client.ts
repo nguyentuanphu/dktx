@@ -554,6 +554,16 @@ export function createApiClient(options: ApiClientOptions = {}) {
       };
     },
 
+    async cancelDesktopGoogleSignIn(input: {
+      state: string;
+      pollToken: string;
+    }): Promise<void> {
+      await request<unknown>('/api/auth/google/desktop-cancel', {
+        method: 'POST',
+        body: input,
+      });
+    },
+
     async unlinkOwnGoogle(stepUp: StepUpProof): Promise<UserProfile> {
       const { data } = await request<unknown>('/api/auth/google/link', {
         method: 'DELETE',
