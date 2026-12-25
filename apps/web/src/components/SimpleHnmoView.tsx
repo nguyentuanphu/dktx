@@ -354,6 +354,61 @@ export function SimpleHnmoView({
       {banner && <div className="sm-safe-note">✓ {banner}</div>}
       {error ? <PlainErrorAlert error={error} onRetry={() => void onRefreshLinks()} /> : null}
 
+      {/* Auto-detected HNMO on This PC or Tailscale Mesh */}
+      {(localHnmo?.found || (discovery?.hnmoEndpoints?.length ?? 0) > 0) && (
+        <section className="sm-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <strong style={{ fontSize: 15 }}>
+              ✨ {bi('Đã tự nhận máy chủ HNMO', 'Auto-Detected HNMO Servers')}
+            </strong>
+            <button
+              type="button"
+              className="sm-chip-btn"
+              disabled={discovering}
+              onClick={() => void onScanNetwork()}
+            >
+              {discovering ? '…' : bi('↻ Quét lại', '↻ Re-scan')}
+            </button>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {localHnmo?.found && (localHnmo.bridgeUrl || localHnmo.bridgeUrls?.[0]) && (
+              <button
+                type="button"
+                className="sm-chip-btn active"
+                onClick={() => {
+                  const u = localHnmo.bridgeUrl ?? localHnmo.bridgeUrls?.[0] ?? '';
+                  if (u) setBridgeUrl(u);
+                }}
+              >
+                🖥 {bi('Máy này (Local HNMO)', 'This PC (Local HNMO)')}
+              </button>
+            )}
+            {discovery?.hnmoEndpoints?.map((ep) => (
+              <button
+                key={ep.url}
+                type="button"
+                className="sm-chip-btn"
+                onClick={() => setBridgeUrl(ep.url)}
+              >
+                🌐 {ep.peerName || ep.host || ep.url}
+              </button>
+            ))}
+          </div>
+          {localHnmo?.found && localHnmo.adminUrl && (
+            <div>
+              <a
+                href={localHnmo.adminUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="sm-btn sm-btn-primary"
+              >
+                🌐 {bi('Mở Trang Quản Trị HNMO trên Máy này', 'Open Local HNMO Admin Panel')}
+              </a>
+            </div>
+          )}
+        </section>
+      )}
+
       {instances.length === 0 ? (
         <section className="sm-card">
           <h2 style={{ margin: 0, fontSize: 16 }}>

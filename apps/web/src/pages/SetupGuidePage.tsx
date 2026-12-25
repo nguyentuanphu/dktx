@@ -127,6 +127,7 @@ export function SetupGuidePage({
   const [helperStatus, setHelperStatus] = useState<HelperBridgeStatus | null>(null);
   const [helperFolderSecurity, setHelperFolderSecurity] = useState<HelperFolderSecurityReport | null>(null);
   const [aclConfig, setAclConfig] = useState<TailscaleAclConfigSummary | null>(null);
+  const [showAdvancedAcl, setShowAdvancedAcl] = useState(false);
   const [aclOwnerIdentity, setAclOwnerIdentity] = useState('');
   const [aclTailnet, setAclTailnet] = useState('');
   const [aclApiToken, setAclApiToken] = useState('');
@@ -870,8 +871,21 @@ export function SetupGuidePage({
         </div>
       </section>
 
-      {/* Mode T — Tailscale ACL Generator & Read-Only Live Audit */}
+      {/* Mode T — Tailscale ACL Generator & Read-Only Live Audit (Advanced) */}
       {isAdmin && (
+        <div style={{ marginTop: 8 }}>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+            onClick={() => setShowAdvancedAcl((v) => !v)}
+          >
+            {showAdvancedAcl
+              ? 'Ẩn Tailscale ACL nâng cao (Mode T) ▴ / Hide Advanced Tailscale ACL (Mode T) ▴'
+              : 'Hiện Tailscale ACL nâng cao (Mode T) ▾ / Show Advanced Tailscale ACL (Mode T) ▾'}
+          </button>
+        </div>
+      )}
+      {isAdmin && showAdvancedAcl && (
         <section className="dktx-card" aria-label="Mode T Tailscale ACL Generator and Audit">
           <div className="dktx-card-header">
             <div>
