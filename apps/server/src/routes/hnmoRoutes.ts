@@ -4,6 +4,8 @@ import { Router, type Request, type Response } from 'express';
 import {
   canPerform,
   extractHnmoPairingCode,
+  isLoopbackHost,
+  isPrivateMeshHost,
   validatePrivateBridgeUrl,
   type HnmoConnectionCheckPortResult,
   type HnmoConnectionCheckResult,
@@ -35,6 +37,13 @@ const DESTRUCTIVE_HNMO_ACTIONS = new Set([
   'kick-player',
   'broadcast',
 ]);
+
+function isPublicIpAddress(rawIp: string | null | undefined): string | null {
+  const trimmed = typeof rawIp === 'string' ? rawIp.trim() : '';
+  if (!trimmed || net.isIP(trimmed) === 0) return null;
+  if (isLoopbackHost(trimmed) || isPrivateMeshHost(trimmed)) return null;
+  return trimmed;
+}
 
 async function probeExternalTcpPort(host: string, port: number, timeoutMs = 2500): Promise<boolean> {
   if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -888,15 +897,23 @@ export function createHnmoRouter(services: AppServices): Router {
             res.status(400).json({ error: 'realm or season is required for set-season-visibility.' });
             return;
           }
+          if (typeof payload.visible !== 'boolean') {
+            res.status(400).json({ error: 'payload.visible must be a boolean.' });
+            return;
+          }
           result = await services.hnmoBridge.setSeasonVisibility(
             target,
             season,
-            Boolean(payload.visible),
+            payload.visible,
           );
         } else if (action === 'set-autostart') {
+          if (typeof payload.enabled !== 'boolean') {
+            res.status(400).json({ error: 'payload.enabled must be a boolean.' });
+            return;
+          }
           result = await services.hnmoBridge.setAutostart(
             target,
-            Boolean(payload.enabled),
+            payload.enabled,
           );
         } else {
           res.status(400).json({ error: `Unsupported HNMO action "${action}".` });
@@ -1076,29 +1093,48 @@ export function createHnmoRouter(services: AppServices): Router {
           scope,
         );
 
-        if (scope === 'external' && !resolved.target.mockMode) {
-          const probeHost =
-            resolved.instance.publicIp ||
-            (() => {
-              try {
-                return new URL(resolved.target.bridgeBaseUrl).hostname;
-              } catch {
-                return '';
-              }
-            })();
+        if (scope === 'external') {
+          const publicHost = isPublicIpAddress(resolved.instance.publicIp);
+          if (!publicHost) {
+            res.json({
+              ...localOrMock,
+              scope: 'external',
+              ok: false,
+              tested: false,
+              testedFrom: null,
+              targetHost: null,
+              notTestedReason: 'Not tested from outside: no public IP address is configured for this instance.',
+              notTestedReasonVi: 'Chưa kiểm tra từ bên ngoài: máy chủ chưa có địa chỉ IP công khai.',
+              checkedAtUtc: new Date().toISOString(),
+            });
+            return;
+          }
+
+          if (resolved.target.mockMode) {
+            res.json({
+              ...localOrMock,
+              scope: 'external',
+              tested: true,
+              testedFrom: 'HVR Control Plane',
+              targetHost: publicHost,
+              notTestedReason: null,
+              notTestedReasonVi: null,
+            });
+            return;
+          }
 
           const probeOne = async (
             entry: HnmoConnectionCheckPortResult,
           ): Promise<HnmoConnectionCheckPortResult> => {
             if (!entry.ok) return entry;
-            const reachable = await probeExternalTcpPort(probeHost, entry.port);
+            const reachable = await probeExternalTcpPort(publicHost, entry.port);
             return reachable
-              ? { ...entry, ok: true, blockedAt: 'none', detail: 'Reachable from HVR' }
+              ? { ...entry, ok: true, blockedAt: 'none', detail: 'Reachable from HVR Control Plane' }
               : {
                   ...entry,
                   ok: false,
-                  blockedAt: 'firewall',
-                  detail: 'Port listening locally but unreachable from HVR',
+                  blockedAt: 'unknown',
+                  detail: 'Not reachable',
                 };
           };
 
@@ -1112,6 +1148,11 @@ export function createHnmoRouter(services: AppServices): Router {
             ...localOrMock,
             scope: 'external',
             ok: allOk,
+            tested: true,
+            testedFrom: 'HVR Control Plane',
+            targetHost: publicHost,
+            notTestedReason: null,
+            notTestedReasonVi: null,
             checkedAtUtc: new Date().toISOString(),
             website,
             webGame,
@@ -1120,7 +1161,14 @@ export function createHnmoRouter(services: AppServices): Router {
           return;
         }
 
-        res.json(localOrMock);
+        res.json({
+          ...localOrMock,
+          tested: true,
+          testedFrom: 'HNMO Host (Local)',
+          targetHost: '127.0.0.1',
+          notTestedReason: null,
+          notTestedReasonVi: null,
+        });
       } catch (err) {
         handleBridgeError(res, err);
       }

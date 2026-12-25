@@ -592,6 +592,11 @@ export interface HnmoConnectionCheckResult {
   ok: boolean;
   checkedAtUtc: string;
   scope: 'local' | 'external';
+  tested?: boolean;
+  testedFrom?: string | null;
+  targetHost?: string | null;
+  notTestedReason?: string | null;
+  notTestedReasonVi?: string | null;
   website: HnmoConnectionCheckPortResult;
   webGame: HnmoConnectionCheckPortResult;
   clientPorts: HnmoConnectionCheckPortResult[];

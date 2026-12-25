@@ -25,6 +25,7 @@ import {
   HVR_THEMES,
   type HvrThemeId,
 } from '../utils/themes';
+import { getCrashRecoveryDisplay } from '../utils/hnmoHelpers';
 import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
@@ -141,6 +142,7 @@ export function SimpleHnmoView({
   // Connection check + launcher controls
   const [connCheck, setConnCheck] = useState<HnmoConnectionCheckResult | null>(null);
   const [connCheckBusy, setConnCheckBusy] = useState(false);
+  const [themeSyncNote, setThemeSyncNote] = useState<string | null>(null);
   const [kickRealm, setKickRealm] = useState('s6');
   const [kickPlayerName, setKickPlayerName] = useState('');
   const [broadcastText, setBroadcastText] = useState('');
@@ -384,11 +386,12 @@ export function SimpleHnmoView({
 
   const handleThemeSync = async (nextTheme: HvrThemeId) => {
     setTheme(nextTheme);
+    setThemeSyncNote(null);
     if (selectedInstance && selectedLink && canSafe) {
       try {
         await api.syncHnmoTheme(selectedInstance.id, nextTheme);
       } catch {
-        // Local theme still applies even if remote sync fails.
+        setThemeSyncNote(bi('HNMO chưa nhận được màu mới', "HNMO doesn't have the colour yet"));
       }
     }
   };
@@ -418,7 +421,10 @@ export function SimpleHnmoView({
       {needsGoogleHost ? (
         <section className="sm-card" role="alert">
           <div style={{ fontWeight: 700, fontSize: 15 }}>
-            Đăng nhập Google trên máy chủ để dùng điều khiển từ xa
+            {bi(
+              'Đăng nhập Google trên máy chủ để dùng điều khiển từ xa',
+              'Sign in with Google on the host to use remote control',
+            )}
           </div>
           <div>
             <a
@@ -569,48 +575,62 @@ export function SimpleHnmoView({
                   </div>
                 )}
 
-                {status?.crashState?.crashed && (
-                  <div className="dktx-alert-banner dktx-alert-danger" role="alert" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
-                    <div>
-                      <strong>💥 {bi('HNMO vừa bị dừng đột ngột', 'HNMO Stopped Unexpectedly')}</strong>
-                      {status.crashState.reasonCode && (
-                        <span className="dktx-mono" style={{ marginLeft: 8, fontSize: 12 }}>
-                          [{status.crashState.reasonCode}]
-                        </span>
-                      )}
-                      <div style={{ marginTop: 4 }}>
-                        {lang === 'vi'
-                          ? status.crashState.messageVi || status.crashState.messageEn || bi('Dịch vụ HNMO đã dừng.', 'HNMO process stopped.')
-                          : status.crashState.messageEn || status.crashState.messageVi || 'HNMO process stopped.'}
+                {(() => {
+                  const crashDisplay = getCrashRecoveryDisplay(selectedLink);
+                  if (crashDisplay.bridgeOffline) {
+                    return (
+                      <div className="dktx-alert-banner dktx-alert-danger" role="alert">
+                        <div>
+                          <strong>⚠ {bi('HNMO đang tắt trên máy chủ', 'HNMO is offline')}</strong>
+                          <div style={{ marginTop: 4 }}>
+                            {lang === 'vi' ? crashDisplay.messageVi : crashDisplay.messageEn}
+                          </div>
+                        </div>
                       </div>
-                      {status.crashState.stoppedAtUtc && (
-                        <div className="dktx-hint">{formatShortTimestamp(status.crashState.stoppedAtUtc)}</div>
+                    );
+                  }
+                  if (!status?.crashState?.crashed) return null;
+                  return (
+                    <div className="dktx-alert-banner dktx-alert-danger" role="alert" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                      <div>
+                        <strong>💥 {bi('HNMO vừa bị dừng đột ngột', 'HNMO Stopped Unexpectedly')}</strong>
+                        {status.crashState.reasonCode && (
+                          <span className="dktx-mono" style={{ marginLeft: 8, fontSize: 12 }}>
+                            [{status.crashState.reasonCode}]
+                          </span>
+                        )}
+                        <div style={{ marginTop: 4 }}>
+                          {lang === 'vi' ? crashDisplay.messageVi : crashDisplay.messageEn}
+                        </div>
+                        {status.crashState.stoppedAtUtc && (
+                          <div className="dktx-hint">{formatShortTimestamp(status.crashState.stoppedAtUtc)}</div>
+                        )}
+                      </div>
+                      {canSafe && crashDisplay.showStartButton && (
+                        <button
+                          type="button"
+                          className="sm-btn sm-btn-primary"
+                          onClick={() => {
+                            setStepUpErr(null);
+                            setPendingAction({
+                              kind: 'command',
+                              action: 'host:start',
+                              payload: { confirm: true },
+                              title: bi('Khởi động lại HNMO ngay', 'Start HNMO Now'),
+                              description: bi(
+                                'Bật lại các tiến trình HNMO sau sự cố.',
+                                'Start HNMO processes back up after the crash.',
+                              ),
+                              confirmLabel: bi('Bật HNMO', 'Start HNMO'),
+                            });
+                          }}
+                        >
+                          ▶ {bi('Bật lại HNMO ngay', 'Start HNMO')}
+                        </button>
                       )}
                     </div>
-                    {canSafe && (
-                      <button
-                        type="button"
-                        className="sm-btn sm-btn-primary"
-                        onClick={() => {
-                          setStepUpErr(null);
-                          setPendingAction({
-                            kind: 'command',
-                            action: 'host:start',
-                            payload: { confirm: true },
-                            title: bi('Khởi động lại HNMO ngay', 'Start HNMO Now'),
-                            description: bi(
-                              'Bật lại các tiến trình HNMO sau sự cố.',
-                              'Start HNMO processes back up after the crash.',
-                            ),
-                            confirmLabel: bi('Bật HNMO', 'Start HNMO'),
-                          });
-                        }}
-                      >
-                        ▶ {bi('Bật lại HNMO ngay', 'Start HNMO')}
-                      </button>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
 
                 {status?.faults && status.faults.length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -740,8 +760,8 @@ export function SimpleHnmoView({
                                     season: realm.key,
                                     title: `${running ? bi('Khởi động lại cụm', 'Restart realm') : bi('Mở cụm', 'Start realm')} ${realm.label}`,
                                     description: bi(
-                                      'Xác nhận 2FA để điều khiển riêng cụm game này.',
-                                      'Verify 2FA to control this game realm.',
+                                      'Xác nhận để điều khiển riêng cụm game này.',
+                                      'Confirm to control this game realm.',
                                     ),
                                     impactWarning: running
                                       ? bi(`Người chơi đang trong ${realm.label} sẽ bị ngắt kết nối tạm thời.`, `Players in ${realm.label} will reconnect briefly.`)
@@ -903,8 +923,8 @@ export function SimpleHnmoView({
                           action: 'host:restart',
                           title: bi('Khởi động lại toàn bộ HNMO', 'Restart whole HNMO'),
                           description: bi(
-                            'Khởi động lại cả 4 cụm và dịch vụ HNMO. Cần gõ đúng tên máy và 2FA.',
-                            'Restarts all HNMO processes cleanly. Requires typing machine name + 2FA.',
+                            'Khởi động lại cả 4 cụm và dịch vụ HNMO. Cần gõ đúng tên máy để xác nhận.',
+                            'Restarts all HNMO processes cleanly. Requires typing the machine name.',
                           ),
                           impactWarning: bi(
                             'Tất cả người chơi ở cả 4 cụm game sẽ bị ngắt kết nối tạm thời!',
@@ -972,14 +992,30 @@ export function SimpleHnmoView({
                   </div>
                   {connCheck && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
-                      {[connCheck.website, connCheck.webGame, ...(connCheck.clientPorts ?? [])].map((p, idx) => (
-                        <div key={`${p.name}-${p.port}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                          <span>{p.name} (:{p.port})</span>
-                          <span className={p.ok ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
-                            {p.ok ? 'OK' : p.blockedAt ?? 'blocked'}
-                          </span>
+                      {connCheck.tested === false ? (
+                        <div className="dktx-alert-banner dktx-alert-warning">
+                          {lang === 'vi'
+                            ? connCheck.notTestedReasonVi || connCheck.notTestedReason || 'Chưa kiểm tra từ bên ngoài.'
+                            : connCheck.notTestedReason || 'Not tested from outside.'}
                         </div>
-                      ))}
+                      ) : (
+                        <>
+                          {connCheck.testedFrom && (
+                            <div className="dktx-hint">
+                              {bi('Kiểm tra từ:', 'Tested from:')} {connCheck.testedFrom}
+                              {connCheck.targetHost ? ` (${connCheck.targetHost})` : ''}
+                            </div>
+                          )}
+                          {[connCheck.website, connCheck.webGame, ...(connCheck.clientPorts ?? [])].map((p, idx) => (
+                            <div key={`${p.name}-${p.port}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                              <span>{p.name} (:{p.port})</span>
+                              <span className={p.ok ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
+                                {p.ok ? 'OK' : bi('Không kết nối được', 'Not reachable')}
+                              </span>
+                            </div>
+                          ))}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1034,6 +1070,9 @@ export function SimpleHnmoView({
                         </button>
                       ))}
                     </div>
+                    {themeSyncNote && (
+                      <div className="dktx-hint" role="status">{themeSyncNote}</div>
+                    )}
                   </div>
 
                   {isAdmin && (

@@ -5178,4 +5178,132 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('PR 22 fixes: external connection-check without publicIp returns not-tested; kick/broadcast require typed name only; boolean flags reject string "false"', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-pr22-'));
+    const ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      setupTokenPath: join(tmpDir, 'bootstrap.token'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost',
+      syncIntervalMs: 600_000,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+      const jar = new CookieJar();
+      const boot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+        method: 'POST',
+        jar,
+        body: { setupToken, loginName: 'pr22admin', password: 'StrongPr22Pass!2026' },
+      });
+      assert.equal(boot.status, 201, boot.rawText);
+
+      const seedRes = await apiRequest<{ accounts: OracleAccountSummary[] }>(
+        baseUrl,
+        '/api/accounts/seed-sandbox',
+        { method: 'POST', jar, body: { stepUp: { typedConfirmation: 'sandbox' } } },
+      );
+      assert.equal(seedRes.status, 201, seedRes.rawText);
+      const opAcc = seedRes.data.accounts.find((a) => a.privilegeMode === 'operator');
+      assert.ok(opAcc);
+      const inst = ctx.repos.instances
+        .listInstances()
+        .find((i) => i.oracleAccountId === opAcc.id);
+      assert.ok(inst);
+
+      // Force publicIp = null on instance so external check cannot fall back to Tailscale/bridge URL
+      ctx.repos.instances.upsertInstance({
+        ...inst,
+        publicIp: null,
+      });
+
+      const pairRes = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/pair`, {
+        method: 'POST',
+        jar,
+        body: {
+          bridgeBaseUrl: 'http://100.64.0.10:8080',
+          pairingCode: 'PR22-TEST',
+          deviceName: 'PR22 Test',
+          stepUp: { typedConfirmation: inst.displayName },
+        },
+      });
+      assert.equal(pairRes.status, 200, pairRes.rawText);
+
+      // Item 1: external check without publicIp returns tested: false + notTestedReason
+      const extNoIp = await apiRequest<{
+        tested?: boolean;
+        ok: boolean;
+        testedFrom?: string | null;
+        notTestedReason?: string | null;
+      }>(baseUrl, `/api/hnmo/${inst.id}/connection-check`, {
+        method: 'POST',
+        jar,
+        body: { scope: 'external' },
+      });
+      assert.equal(extNoIp.status, 200, extNoIp.rawText);
+      assert.equal(extNoIp.data.tested, false);
+      assert.equal(extNoIp.data.ok, false);
+      assert.equal(extNoIp.data.testedFrom, null);
+      assert.match(extNoIp.data.notTestedReason ?? '', /no public ip/i);
+
+      // Item 6: string "false" for visible / enabled is rejected with 400 (not coerced to true)
+      const badVis = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'set-season-visibility',
+          season: 's6',
+          payload: { visible: 'false' },
+        },
+      });
+      assert.equal(badVis.status, 400, badVis.rawText);
+
+      const badAuto = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'set-autostart',
+          payload: { enabled: 'false' },
+        },
+      });
+      assert.equal(badAuto.status, 400, badAuto.rawText);
+
+      // Item 2: kick-player & broadcast require typed machine name ONLY (no TOTP code)
+      const kickNoTyped = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'kick-player',
+          season: 's6',
+          payload: { realm: 's6', playerName: 'Player1' },
+        },
+      });
+      assert.equal(kickNoTyped.status, 428, kickNoTyped.rawText);
+
+      const kickOk = await apiRequest<{ ok: boolean }>(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'kick-player',
+          season: 's6',
+          payload: { realm: 's6', playerName: 'Player1' },
+          stepUp: { typedConfirmation: inst.displayName },
+        },
+      });
+      assert.equal(kickOk.status, 200, kickOk.rawText);
+      assert.equal(kickOk.data.ok, true);
+    } finally {
+      await ctx.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
