@@ -989,6 +989,15 @@ export function InstanceDetailPage({
               </span>
             </div>
 
+            {!instance.tailscaleIp && !instance.tailscaleHostname && instance.privateIp && (
+              <div className="dktx-alert-banner dktx-alert-warning" style={{ marginBottom: 0 }}>
+                <span>
+                  <strong>Tailscale not linked on this Windows VPS:</strong> Only the OCI VCN private IP (
+                  <code className="dktx-code">{instance.privateIp}</code>) is known. Install/sign in to Tailscale on this VPS and run Auto-Discovery so RDP works from your PC over <code className="dktx-code">100.x</code>.
+                </span>
+              </div>
+            )}
+
             {rdpFallback && (
               <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 0 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%' }}>

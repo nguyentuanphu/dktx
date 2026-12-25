@@ -103,8 +103,14 @@ function AppShell() {
   const [criticalAlertsCount, setCriticalAlertsCount] = useState(0);
   const [updateBanner, setUpdateBanner] = useState<HvrUpdateStatus | null>(null);
   const [signingOut, setSigningOut] = useState(false);
+  const [helperBridgeConfig, setHelperBridgeConfig] = useState<{ port: number; pairingToken?: string }>({
+    port: 47390,
+  });
 
-  const helperBridge = useMemo(() => createHelperBridge(), []);
+  const helperBridge = useMemo(
+    () => createHelperBridge(`http://127.0.0.1:${helperBridgeConfig.port}`, undefined, helperBridgeConfig.pairingToken),
+    [helperBridgeConfig],
+  );
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -141,8 +147,17 @@ function AppShell() {
       setActiveAlertsCount(0);
       setCriticalAlertsCount(0);
       setUpdateBanner(null);
+      setHelperBridgeConfig({ port: 47390 });
       return;
     }
+    void api
+      .getLocalHelperBridge()
+      .then((res) => {
+        if (res.available && res.pairingToken) {
+          setHelperBridgeConfig({ port: res.port ?? 47390, pairingToken: res.pairingToken });
+        }
+      })
+      .catch(() => undefined);
     void refreshFleet();
     void api
       .checkSystemUpdate()

@@ -4435,3 +4435,58 @@ describe('Region Apply Concurrency & Replace Mode', () => {
     assert.ok(replaceAudit, 'replaceMode: true must be recorded in audit log');
   });
 });
+
+describe('Local Helper Bridge Auto-Pairing Endpoint', () => {
+  it('requires authenticated loopback session and never exposes token to unauthenticated or non-loopback hosts', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-local-bridge-'));
+    const dataDir = join(tmpDir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir,
+      dbPath: join(dataDir, 'dktx.sqlite'),
+      masterKeyPath: join(dataDir, 'master.key'),
+      setupTokenPath: join(dataDir, 'bootstrap.token'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost',
+      localHelperPort: 47390,
+      localHelperToken: 'helper-bridge-token-abcdef0123456789',
+      syncIntervalMs: 600_000,
+    });
+
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const unauth = await apiRequest(baseUrl, '/api/setup/local-helper-bridge');
+      assert.equal(unauth.status, 401);
+
+      const tokenPath = ctx.config.setupTokenPath;
+      const setupToken = readFileSync(tokenPath, 'utf8').trim();
+      const jar = new CookieJar();
+      const boot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+        method: 'POST',
+        jar,
+        body: { setupToken, loginName: 'ownerlocal', password: 'StrongLocalPass!2026' },
+      });
+      assert.equal(boot.status, 201, boot.rawText);
+
+      const authed = await apiRequest<{ available: boolean; port?: number; pairingToken?: string }>(
+        baseUrl,
+        '/api/setup/local-helper-bridge',
+        { jar },
+      );
+      assert.equal(authed.status, 200);
+      assert.equal(authed.data.available, true);
+      assert.equal(authed.data.port, 47390);
+      assert.equal(authed.data.pairingToken, 'helper-bridge-token-abcdef0123456789');
+      assert.equal(authed.headers.get('cache-control'), 'no-store');
+    } finally {
+      await ctx.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

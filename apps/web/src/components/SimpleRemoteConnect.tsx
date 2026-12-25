@@ -137,6 +137,9 @@ export function SimpleRemoteConnect({
 
   const privateHost = useMemo(() => resolvePrivateHost(instance), [instance]);
   const meshReady = Boolean(privateHost);
+  const onlyVcnPrivateIp = Boolean(
+    !instance.tailscaleIp && !instance.tailscaleHostname && instance.privateIp,
+  );
   const sshPort = instance.sshPort || 22;
 
   const canSsh = canPerform(user.role, 'instance:ssh');
@@ -867,6 +870,16 @@ export function SimpleRemoteConnect({
             {bi(
               'Máy này chưa có địa chỉ Tailscale hoặc IP mạng riêng. Hãy vào Thiết lập -> Quét máy qua Tailscale trước khi kết nối.',
               'No Tailscale or private-mesh address is recorded for this machine yet. Run Discovery in Setup first.',
+            )}
+          </div>
+        )}
+
+        {meshReady && isWindows && onlyVcnPrivateIp && (
+          <div className="sm-impact-box">
+            ⚠{' '}
+            {bi(
+              `Máy Windows này hiện chỉ có IP nội bộ Oracle (${instance.privateIp}) và chưa có IP Tailscale (100.x). Hãy cài/đăng nhập Tailscale trên VPS Windows rồi quét lại để mở Remote Desktop từ máy nhà.`,
+              `This Windows VPS currently has only an OCI VCN IP (${instance.privateIp}) without a Tailscale (100.x) address. Install/sign in to Tailscale on the VPS and re-scan so RDP works from your PC.`,
             )}
           </div>
         )}
