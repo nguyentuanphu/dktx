@@ -132,6 +132,61 @@ export function parseCookies(headerValue: string | undefined): Record<string, st
   return cookies;
 }
 
+/**
+ * Returns true ONLY when the HTTP request genuinely originated directly from the
+ * local PC (loopback socket + loopback Host header matching bound port + no proxy/forwarding headers).
+ * Requests arriving via `tailscale serve`, tunnels, or reverse proxies are NEVER treated as own PC.
+ */
+export function isOwnPcRequest(
+  req: Request,
+  config: ServerConfig,
+  listeningPort?: number,
+): boolean {
+  const sourceIp = extractSourceIp(req).trim().toLowerCase();
+  if (sourceIp !== '127.0.0.1' && sourceIp !== '::1') {
+    return false;
+  }
+
+  for (const headerName of Object.keys(req.headers)) {
+    const lower = headerName.toLowerCase();
+    if (
+      lower === 'forwarded' ||
+      lower.startsWith('x-forwarded-') ||
+      lower.startsWith('tailscale-') ||
+      lower === 'via' ||
+      lower === 'cf-connecting-ip' ||
+      lower === 'cf-ray'
+    ) {
+      return false;
+    }
+  }
+
+  const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  if (!rawHost || /[\s/\\@]/.test(rawHost)) {
+    return false;
+  }
+
+  const effectivePort =
+    listeningPort && listeningPort > 0
+      ? listeningPort
+      : config.port > 0
+        ? config.port
+        : 0;
+  const hostNoPort = rawHost.replace(/:\d+$/, '');
+  if (hostNoPort !== 'localhost' && hostNoPort !== '127.0.0.1' && hostNoPort !== '[::1]') {
+    return false;
+  }
+
+  if (effectivePort > 0 && rawHost.includes(':')) {
+    const portStr = rawHost.split(':').pop();
+    if (portStr !== String(effectivePort)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function isHttpsRequest(req: Request, config: ServerConfig): boolean {
   if (config.cookieSecure || req.secure) {
     return true;
@@ -610,6 +665,41 @@ export async function verifyStepUp(
     return true;
   }
 
+  const rawBody = (req.body && typeof req.body === 'object'
+    ? (req.body as Record<string, unknown>)
+    : {}) as Record<string, unknown>;
+  const stepUp = (opts.stepUp ??
+    (rawBody.stepUp && typeof rawBody.stepUp === 'object'
+      ? (rawBody.stepUp as StepUpProof)
+      : undefined)) as StepUpProof | undefined;
+
+  // Destructive actions require explicit typed target confirmation (checked server-side),
+  // without requiring an extra Passkey/TOTP prompt per action once signed in.
+  if (!needs2fa && needsTyped && opts.targetName) {
+    if (!stepUp || typeof stepUp !== 'object' || !normalizeTargetMatch(stepUp.typedConfirmation, opts.targetName)) {
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: opts.action,
+        targetType: opts.targetType,
+        targetId: opts.targetId,
+        outcome: 'denied',
+        details: { reason: 'typed_confirmation_mismatch' },
+      });
+      res.status(428).json({
+        error: `Type "${opts.targetName}" to confirm this action.`,
+        code: 'TYPED_CONFIRMATION_REQUIRED',
+        requiresStepUp: false,
+        requiresTypedConfirmation: true,
+        targetName: opts.targetName,
+      });
+      return false;
+    }
+    return true;
+  }
+
   const rateResult = services.stepUpLimiter.check(
     `stepup:${auth.user.id}:${auth.sourceIp}`,
     12,
@@ -647,14 +737,6 @@ export async function verifyStepUp(
     });
     return false;
   }
-
-  const rawBody = (req.body && typeof req.body === 'object'
-    ? (req.body as Record<string, unknown>)
-    : {}) as Record<string, unknown>;
-  const stepUp = (opts.stepUp ??
-    (rawBody.stepUp && typeof rawBody.stepUp === 'object'
-      ? (rawBody.stepUp as StepUpProof)
-      : undefined)) as StepUpProof | undefined;
 
   if (!stepUp || typeof stepUp !== 'object') {
     auditDenied('step_up_missing');

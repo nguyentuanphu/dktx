@@ -824,8 +824,6 @@ export function SimpleHnmoView({
             ? pendingAction.requiredTargetName
             : null
         }
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpErr}
         onCancel={() => {

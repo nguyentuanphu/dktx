@@ -253,7 +253,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
           loginName,
           password,
           role,
-          stepUp: { totpCode: creatorWallet.nextCode() },
+          stepUp: { totpCode: creatorWallet.nextCode(), typedConfirmation: loginName },
         },
       },
     );
@@ -451,7 +451,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     });
     assert.equal(afterLogoutMe.status, 401);
 
-    // Password-only login prompts for 2FA without issuing a cookie
+    // Remote/proxied password-only login prompts for 2FA without issuing a cookie
     const pwOnlyJar = new CookieJar();
     const pwOnly = await apiRequest<{
       authenticated: boolean;
@@ -459,6 +459,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     }>(baseUrl, '/api/auth/login', {
       method: 'POST',
       jar: pwOnlyJar,
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: { loginName: 'rootadmin', password: 'TestAdminPass!2026' },
     });
     assert.equal(pwOnly.status, 200);
@@ -469,6 +470,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     // Wrong TOTP fails 401
     const badTotp = await apiRequest(baseUrl, '/api/auth/login', {
       method: 'POST',
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: {
         loginName: 'rootadmin',
         password: 'TestAdminPass!2026',
@@ -485,6 +487,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
       {
         method: 'POST',
         jar: admin1Jar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: {
           loginName: 'rootadmin',
           password: 'TestAdminPass!2026',
@@ -499,6 +502,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     // Replaying exact same TOTP code must be blocked by totp_last_step anti-replay!
     const replayLogin = await apiRequest(baseUrl, '/api/auth/login', {
       method: 'POST',
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: {
         loginName: 'rootadmin',
         password: 'TestAdminPass!2026',
@@ -515,6 +519,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
       {
         method: 'POST',
         jar: recJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: {
           loginName: 'rootadmin',
           password: 'TestAdminPass!2026',
@@ -527,6 +532,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
 
     const recReplay = await apiRequest(baseUrl, '/api/auth/login', {
       method: 'POST',
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: {
         loginName: 'rootadmin',
         password: 'TestAdminPass!2026',
@@ -1049,16 +1055,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
       'Operator',
     );
 
-    // RDP launch intent requires 2FA step-up (Phase A -> 428 STEP_UP_REQUIRED)
-    const rdpNoStepUp = await apiRequest(
-      baseUrl,
-      `/api/instances/${opsWin.id}/rdp-launch-intent`,
-      { method: 'POST', jar: op3.jar, body: { fullScreen: true } },
-    );
-    assert.equal(rdpNoStepUp.status, 428);
-    assert.equal((rdpNoStepUp.data as { code?: string }).code, 'STEP_UP_REQUIRED');
-
-    // RDP launch intent succeeds with 2FA step-up and emits credential-less rdpUri / .rdp file
+    // RDP launch intent succeeds directly without per-action 2FA under relaxed non-destructive rule
     const rdpOk = await apiRequest<{
       intent: { host: string; port: number; username: string };
       dktxUri: string;
@@ -1067,7 +1064,7 @@ describe('Control Plane HTTP API & WebSocket Integration', () => {
     }>(baseUrl, `/api/instances/${opsWin.id}/rdp-launch-intent`, {
       method: 'POST',
       jar: op3.jar,
-      body: { fullScreen: true, stepUp: { totpCode: op3.wallet.nextCode() } },
+      body: { fullScreen: true },
     });
     assert.equal(rdpOk.status, 200);
     assert.equal(rdpOk.data.intent.host, '100.64.10.12');
@@ -1866,7 +1863,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
           loginName,
           password: 'StrongAdminPass!2026',
           role: 'Administrator',
-          stepUp: { totpCode: creatorWallet.nextCode() },
+          stepUp: { totpCode: creatorWallet.nextCode(), typedConfirmation: loginName },
         },
       },
     );
@@ -2128,10 +2125,13 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
 
     async function runHubRelayCallback(
       querySuffixBuilder: (state: string) => string,
+      extraHeaders?: Record<string, string>,
+      existingJar?: CookieJar,
     ): Promise<{ location: string; jar: CookieJar }> {
-      const jar = new CookieJar();
+      const jar = existingJar ?? new CookieJar();
       const sRes = await fetch(`${baseUrl}/api/auth/google/start`, {
         method: 'GET',
+        headers: extraHeaders,
         redirect: 'manual',
       });
       assert.equal(sRes.status, 302);
@@ -2157,7 +2157,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
         `${baseUrl}/api/auth/google/callback?${querySuffixBuilder(sState)}`,
         {
           method: 'GET',
-          headers: { Cookie: jar.header() },
+          headers: { ...(extraHeaders ?? {}), Cookie: jar.header() },
           redirect: 'manual',
         },
       );
@@ -2230,12 +2230,14 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
 
     const opFlow = await runHubRelayCallback(
       (s) => `code=code-op-first&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
     );
     assert.equal(opFlow.location, '/?google_mfa=required');
     // Typo 2FA code must fail closed (401) while keeping gmfa challenge valid for immediate retry
     const opMfaTypo = await apiRequest(baseUrl, '/api/auth/google/mfa', {
       method: 'POST',
       jar: opFlow.jar,
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: { totpCode: '000000' },
     });
     assert.equal(opMfaTypo.status, 401);
@@ -2245,12 +2247,14 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       {
         method: 'POST',
         jar: opFlow.jar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: { totpCode: opWallet.nextCode() },
       },
     );
     assert.equal(opMfaRes.status, 200);
     assert.equal(opMfaRes.data.user.loginName, 'googleop');
     assert.equal(opMfaRes.data.user.hasGoogleLinked, true);
+    assert.ok(opFlow.jar.get('dktx_trusted_device'), 'Expected 30-day trusted device cookie on remote MFA');
 
     // 4. Reject sub_mismatch on different sub claiming operator's email
     const spoofFlow = await runHubRelayCallback(
@@ -2284,13 +2288,15 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       assert.equal(neg.location, expectedLoc, `Expected rejection ${expectedLoc} for ${code}`);
     }
 
-    // Assertion jti replay rejection (1st succeeds -> MFA pending; 2nd with same jti fails closed)
+    // Assertion jti replay rejection (1st succeeds -> MFA pending on remote; 2nd with same jti fails closed)
     const firstReplay = await runHubRelayCallback(
       (s) => `code=code-replay-tok&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
     );
     assert.equal(firstReplay.location, '/?google_mfa=required');
     const secondReplay = await runHubRelayCallback(
       (s) => `code=code-replay-tok&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
     );
     assert.equal(secondReplay.location, '/?google_error=token_invalid');
 
@@ -2326,7 +2332,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
 
     const firstUseCb = await fetch(
       `${baseUrl}/api/auth/google/callback?code=code-admin-pkce&state=${encodeURIComponent(bsState)}`,
-      { headers: { Cookie: bsJar.header() }, redirect: 'manual' },
+      { headers: { 'X-Forwarded-For': '100.64.0.50', Cookie: bsJar.header() }, redirect: 'manual' },
     );
     assert.equal(firstUseCb.headers.get('location'), '/?google_mfa=required');
 
@@ -2516,13 +2522,14 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     });
     assert.equal(okApprove.status, 200);
 
-    // WebView2 polls desktop-complete -> gets mfa_required + dktx_google_mfa cookie -> finishes TOTP -> logged in!
+    // Proxied/remote WebView2 polls desktop-complete -> gets mfa_required + dktx_google_mfa cookie -> finishes TOTP -> logged in!
     const readyPoll = await apiRequest<{ status: string }>(
       baseUrl,
       '/api/auth/google/desktop-complete',
       {
         method: 'POST',
         jar: webviewJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: { state: deskStart.data.state, pollToken: deskStart.data.pollToken },
       },
     );
@@ -2548,6 +2555,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       {
         method: 'POST',
         jar: webviewJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: { totpCode: adminWallet.nextCode(), deviceLabel: 'Spoofed-Override' },
       },
     );
@@ -2689,6 +2697,107 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     });
     assert.equal(nonTotpMe.data.authenticated, true);
 
+    // Remote Google web + desktop for nothing-set-up -> remote_2fa_required; passkey-only -> remote_passkey_required (no session)
+    const remoteNo2faWeb = await runHubRelayCallback(
+      (s) => `code=code-nontotp-viewer&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
+    );
+    assert.equal(remoteNo2faWeb.location, '/?google_error=remote_2fa_required');
+    assert.equal(remoteNo2faWeb.jar.get('dktx_session'), undefined);
+
+    const runRemoteDesktopComplete = async (): Promise<{ status: string; error?: string; jar: CookieJar }> => {
+      const dJar = new CookieJar();
+      const dStart = await apiRequest<{ state: string; pollToken: string; userCode: string }>(
+        baseUrl,
+        '/api/auth/google/desktop-start',
+        { method: 'POST', jar: dJar, body: { deviceLabel: 'Remote-Desktop' } },
+      );
+      assert.equal(dStart.status, 200);
+      const dSysJar = new CookieJar();
+      const dLaunch = await fetch(
+        `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(dStart.data.state)}`,
+        { redirect: 'manual' },
+      );
+      assert.equal(dLaunch.status, 302);
+      const dLaunchCookies =
+        typeof (dLaunch.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (dLaunch.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      dSysJar.capture(dLaunchCookies);
+      const dHubLoc = new URL(dLaunch.headers.get('location')!);
+      lastAuthNonce = dHubLoc.searchParams.get('nonce')!;
+      lastAuthCallback = dHubLoc.searchParams.get('callback')!;
+      (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+        lastAuthNonce,
+        dHubLoc.searchParams.get('code_challenge')!,
+      );
+      const dCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-nontotp-viewer&state=${encodeURIComponent(dStart.data.state)}`,
+        { headers: { Cookie: dSysJar.header() }, redirect: 'manual' },
+      );
+      assert.equal(dCb.status, 200);
+      const dCbCookies =
+        typeof (dCb.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (dCb.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      dSysJar.capture(dCbCookies);
+      const dCsrf = extractApproveCsrf(await dCb.text());
+      const dApprove = await fetch(`${baseUrl}/api/auth/google/desktop-approve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: dSysJar.header(),
+          Origin: 'https://dktx.example.ts.net',
+        },
+        body: new URLSearchParams({
+          state: dStart.data.state,
+          csrfToken: dCsrf,
+          userCode: dStart.data.userCode,
+          decision: 'approve',
+        }).toString(),
+      });
+      assert.equal(dApprove.status, 200);
+      const dPoll = await apiRequest<{ status: string; error?: string }>(
+        baseUrl,
+        '/api/auth/google/desktop-complete',
+        {
+          method: 'POST',
+          jar: dJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: { state: dStart.data.state, pollToken: dStart.data.pollToken },
+        },
+      );
+      assert.equal(dPoll.status, 200);
+      return { ...dPoll.data, jar: dJar };
+    };
+
+    const remoteNo2faDesk = await runRemoteDesktopComplete();
+    assert.equal(remoteNo2faDesk.status, 'error');
+    assert.equal(remoteNo2faDesk.error, 'remote_2fa_required');
+    assert.equal(remoteNo2faDesk.jar.get('dktx_session'), undefined);
+
+    ctx.repos.passkeys.create({
+      userId: nonTotpUserId,
+      credentialId: 'pk-cred-google-remote',
+      publicKey: new Uint8Array([5, 6, 7, 8]),
+      counter: 0,
+      deviceType: 'singleDevice',
+      backedUp: false,
+      label: 'GooglePasskeyOnly',
+    });
+
+    const remotePkWeb = await runHubRelayCallback(
+      (s) => `code=code-nontotp-viewer&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
+    );
+    assert.equal(remotePkWeb.location, '/?google_error=remote_passkey_required');
+    assert.equal(remotePkWeb.jar.get('dktx_session'), undefined);
+
+    const remotePkDesk = await runRemoteDesktopComplete();
+    assert.equal(remotePkDesk.status, 'error');
+    assert.equal(remotePkDesk.error, 'remote_passkey_required');
+    assert.equal(remotePkDesk.jar.get('dktx_session'), undefined);
+
     // Explicit Deny on desktop-approve cancels transaction
     const denyStart = await apiRequest<{ state: string; pollToken: string; userCode: string }>(
       baseUrl,
@@ -2812,14 +2921,14 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     const unlinkBadStepUp = await apiRequest(baseUrl, '/api/auth/google/link', {
       method: 'DELETE',
       jar: opCookieJar,
-      body: { stepUp: { totpCode: '000000' } },
+      body: { stepUp: { typedConfirmation: 'wrong-user' } },
     });
-    assert.equal(unlinkBadStepUp.status, 403);
+    assert.equal(unlinkBadStepUp.status, 428);
 
     const unlinkOk = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/auth/google/link', {
       method: 'DELETE',
       jar: opCookieJar,
-      body: { stepUp: { totpCode: opWallet.nextCode() } },
+      body: { stepUp: { typedConfirmation: 'googleop' } },
     });
     assert.equal(unlinkOk.status, 200);
     assert.equal(unlinkOk.data.user.hasGoogleLinked, false);
@@ -3093,6 +3202,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       {
         method: 'POST',
         jar: revokePollJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: { state: revokeStart.data.state, pollToken: revokeStart.data.pollToken },
       },
     );
@@ -3101,12 +3211,16 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     const revokePatch = await apiRequest(baseUrl, `/api/users/${encodeURIComponent(ownerUser.id)}`, {
       method: 'PATCH',
       jar: lateAdmin.jar,
-      body: { clearGoogle: true, stepUp: { totpCode: lateAdmin.wallet.nextCode() } },
+      body: {
+        clearGoogle: true,
+        stepUp: { totpCode: lateAdmin.wallet.nextCode(), typedConfirmation: ownerUser.loginName },
+      },
     });
     assert.equal(revokePatch.status, 200);
     const mfaAfterRevoke = await apiRequest(baseUrl, '/api/auth/google/mfa', {
       method: 'POST',
       jar: revokePollJar,
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: { totpCode: '123456' },
     });
     assert.equal(mfaAfterRevoke.status, 403);
@@ -3321,7 +3435,7 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
           loginName,
           password: 'SetupAdminPass!2026',
           role: 'Administrator',
-          stepUp: { totpCode: creatorWallet.nextCode() },
+          stepUp: { totpCode: creatorWallet.nextCode(), typedConfirmation: loginName },
         },
       });
       assert.equal(cRes.status, 201, cRes.rawText);
@@ -4067,22 +4181,14 @@ describe('Built-in Setup Diagnostics & Sandbox Seed', () => {
       });
       assert.equal(aclPutCsrfDenied.status, 403);
 
-      // Step-up 2FA required + rate-limited on OCI key generation
-      const noStepUpKeygen = await apiRequest(isoUrl, '/api/accounts/oci-keys/generate', {
-        method: 'POST',
-        jar: admRate.jar,
-        body: {},
-      });
-      assert.equal(noStepUpKeygen.status, 428);
-
-      // Exhaust 10 attempts cleanly on dedicated rate-limit bucket, then verify 429
-      for (let attempt = 1; attempt <= 9; attempt += 1) {
+      // Rate-limited on OCI key generation (non-destructive action succeeds without 2FA, 11th call is 429)
+      for (let attempt = 1; attempt <= 10; attempt += 1) {
         const probe = await apiRequest(isoUrl, '/api/accounts/oci-keys/generate', {
           method: 'POST',
           jar: admRate.jar,
           body: {},
         });
-        assert.equal(probe.status, 428);
+        assert.equal(probe.status, 201);
       }
       const rateLimitedKeygen = await apiRequest(isoUrl, '/api/accounts/oci-keys/generate', {
         method: 'POST',
@@ -4374,7 +4480,7 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('requires 2FA for helper-ssh-ticket, ignores browser-supplied target, and audits applied region suggestions', async () => {
+  it('issues helper-ssh-ticket without extra 2FA, ignores browser-supplied target, and audits applied region suggestions', async () => {
     const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
     const jar = new CookieJar();
     const bootRes = await apiRequest(baseUrl, '/api/auth/bootstrap', {
@@ -4422,13 +4528,19 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
     assert.match(pubKeyRes.data.keyId, /^[0-9a-f]{16}$/);
     assert.match(pubKeyRes.data.publicKeyPem, /BEGIN PUBLIC KEY/);
 
-    // 2. Helper SSH ticket refuses missing 2FA step-up
-    const noStepUp = await apiRequest(baseUrl, `/api/instances/${linuxInst.id}/helper-ssh-ticket`, {
-      method: 'POST',
-      jar,
-      body: { host: '198.51.100.99', port: 9999, username: 'attacker' },
-    });
-    assert.equal(noStepUp.status, 428);
+    // 2. Helper SSH ticket succeeds without 2FA step-up and ignores browser-supplied target
+    const noStepUp = await apiRequest<{ ticket: { targetHost?: string; port?: number } }>(
+      baseUrl,
+      `/api/instances/${linuxInst.id}/helper-ssh-ticket`,
+      {
+        method: 'POST',
+        jar,
+        body: { host: '198.51.100.99', port: 9999, username: 'attacker' },
+      },
+    );
+    assert.equal(noStepUp.status, 200);
+    assert.ok(noStepUp.data.ticket);
+    assert.notEqual(noStepUp.data.ticket.targetHost, '198.51.100.99');
 
     const createRegRes = await apiRequest(baseUrl, '/api/users', {
       method: 'POST',
@@ -4437,7 +4549,7 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
         loginName: 'regionadmin',
         password: 'TestRegionAdmin!2026',
         role: 'Administrator',
-        stepUp: { totpCode: wallet.nextCode() },
+        stepUp: { totpCode: wallet.nextCode(), typedConfirmation: 'regionadmin' },
       },
     });
     assert.equal(createRegRes.status, 201, createRegRes.rawText);
@@ -4473,7 +4585,7 @@ describe('Simple Mode Security Integration (Helper SSH Ticket & Audited Region A
         loginName: 'tunneladmin',
         password: 'TestTunnelAdmin!2026',
         role: 'Administrator',
-        stepUp: { totpCode: regAdmin.wallet.nextCode() },
+        stepUp: { totpCode: regAdmin.wallet.nextCode(), typedConfirmation: 'tunneladmin' },
       },
     });
     assert.equal(createTunnelRes.status, 201, createTunnelRes.rawText);
@@ -4770,9 +4882,9 @@ describe('Region Apply Concurrency & Replace Mode', () => {
   });
 });
 
-describe('Local Helper Bridge Auto-Pairing Endpoint', () => {
-  it('requires authenticated loopback session and never exposes token to unauthenticated or non-loopback hosts', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-local-bridge-'));
+describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => {
+  it('treats loopback requests with forwarding headers or foreign Host as remote devices, and enforces server-side typed confirmation without per-action 2FA', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-ownpc-'));
     const dataDir = join(tmpDir, 'data');
     mkdirSync(dataDir, { recursive: true });
     const ctx = createApp({
@@ -4792,32 +4904,275 @@ describe('Local Helper Bridge Auto-Pairing Endpoint', () => {
     await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
     const addr = ctx.server.address();
     assert.ok(addr && typeof addr === 'object');
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const boundPort = addr.port;
+    const baseUrl = `http://127.0.0.1:${boundPort}`;
 
     try {
       const unauth = await apiRequest(baseUrl, '/api/setup/local-helper-bridge');
       assert.equal(unauth.status, 401);
 
-      const tokenPath = ctx.config.setupTokenPath;
-      const setupToken = readFileSync(tokenPath, 'utf8').trim();
+      const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
       const jar = new CookieJar();
       const boot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
         method: 'POST',
         jar,
-        body: { setupToken, loginName: 'ownerlocal', password: 'StrongLocalPass!2026' },
+        body: { setupToken, loginName: 'ownpcadmin', password: 'StrongOwnPcPass!2026' },
       });
-      assert.equal(boot.status, 201, boot.rawText);
+      assert.equal(boot.status, 201);
 
-      const authed = await apiRequest<{ available: boolean; port?: number; pairingToken?: string }>(
+      // Direct loopback -> ownPc=true & local helper bridge available
+      const directMe = await apiRequest<{ ownPc?: boolean }>(baseUrl, '/api/auth/me', { jar });
+      assert.equal(directMe.status, 200);
+      assert.equal(directMe.data.ownPc, true);
+
+      const directBridge = await apiRequest<{ available: boolean; port?: number; pairingToken?: string }>(
         baseUrl,
         '/api/setup/local-helper-bridge',
         { jar },
       );
-      assert.equal(authed.status, 200);
-      assert.equal(authed.data.available, true);
-      assert.equal(authed.data.port, 47390);
-      assert.equal(authed.data.pairingToken, 'helper-bridge-token-abcdef0123456789');
-      assert.equal(authed.headers.get('cache-control'), 'no-store');
+      assert.equal(directBridge.status, 200);
+      assert.equal(directBridge.data.available, true);
+      assert.equal(directBridge.data.port, 47390);
+      assert.equal(directBridge.data.pairingToken, 'helper-bridge-token-abcdef0123456789');
+      assert.equal(directBridge.headers.get('cache-control'), 'no-store');
+
+      // Loopback with forwarding header (e.g. tailscale serve / reverse proxy) -> ownPc=false
+      const forwardHeaders: Array<Record<string, string>> = [
+        { 'X-Forwarded-For': '100.64.0.99' },
+        { Forwarded: 'for=100.64.0.99' },
+        { 'Tailscale-User-Login': 'remote@example.com' },
+      ];
+      for (const hdr of forwardHeaders) {
+        const proxiedMe = await apiRequest<{ ownPc?: boolean }>(baseUrl, '/api/auth/me', {
+          jar,
+          headers: hdr,
+        });
+        assert.equal(proxiedMe.status, 200);
+        assert.equal(proxiedMe.data.ownPc, false);
+
+        const proxiedBridge = await apiRequest<{ available: boolean }>(
+          baseUrl,
+          '/api/setup/local-helper-bridge',
+          { jar, headers: hdr },
+        );
+        assert.equal(proxiedBridge.status, 200);
+        assert.equal(proxiedBridge.data.available, false);
+      }
+
+      // Loopback with foreign Host header -> 403 Host check
+      const foreignHostRes = await new Promise<{ statusCode: number }>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: boundPort,
+            path: '/api/auth/me',
+            method: 'GET',
+            headers: { Host: 'evil.example.ts.net', Cookie: jar.header() },
+          },
+          (res) => {
+            res.resume();
+            resolve({ statusCode: res.statusCode ?? 0 });
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(foreignHostRes.statusCode, 403);
+
+      // Destructive action checks typed confirmation on server without requiring per-action 2FA
+      const seedRes = await apiRequest<{ accounts: OracleAccountSummary[] }>(
+        baseUrl,
+        '/api/accounts/seed-sandbox',
+        { method: 'POST', jar, body: { stepUp: { typedConfirmation: 'sandbox' } } },
+      );
+      assert.equal(seedRes.status, 201, seedRes.rawText);
+      const opAcc = seedRes.data.accounts.find((a) => a.privilegeMode === 'operator');
+      assert.ok(opAcc);
+      const inst = ctx.repos.instances
+        .listInstances()
+        .find((i) => i.oracleAccountId === opAcc.id);
+      assert.ok(inst);
+
+      const wrongConfirm = await apiRequest(baseUrl, `/api/instances/${inst.id}/power`, {
+        method: 'POST',
+        jar,
+        body: { action: 'SOFTSTOP', stepUp: { typedConfirmation: 'WrongName' } },
+      });
+      assert.equal(wrongConfirm.status, 428);
+
+      const okConfirm = await apiRequest(baseUrl, `/api/instances/${inst.id}/power`, {
+        method: 'POST',
+        jar,
+        body: { action: 'SOFTSTOP', stepUp: { typedConfirmation: inst.displayName } },
+      });
+      assert.equal(okConfirm.status, 200, okConfirm.rawText);
+
+      // 1. Own-PC login without TOTP records mfa_verified = 0 accurately
+      const ownPcAdmin = ctx.repos.users.findByLoginName('ownpcadmin')!;
+      assert.ok(ownPcAdmin);
+      const adminSessionRow = ctx.repos.db
+        .prepare('SELECT mfa_verified FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(ownPcAdmin.id) as { mfa_verified: number } | undefined;
+      assert.ok(adminSessionRow);
+      assert.equal(adminSessionRow.mfa_verified, 0);
+
+      // 2. /api/setup/local-helper-bridge: Viewer gets 403; Admin gets 200 + audit log (without token)
+      const createViewer = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/users', {
+        method: 'POST',
+        jar,
+        body: {
+          loginName: 'helperviewer',
+          password: 'TestViewerPass!2026',
+          role: 'Viewer',
+          stepUp: { typedConfirmation: 'helperviewer' },
+        },
+      });
+      assert.equal(createViewer.status, 201, createViewer.rawText);
+      const vJar = new CookieJar();
+      assert.equal(
+        (
+          await apiRequest(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            jar: vJar,
+            body: { loginName: 'helperviewer', password: 'TestViewerPass!2026' },
+          })
+        ).status,
+        200,
+      );
+      const viewerBridge = await apiRequest(baseUrl, '/api/setup/local-helper-bridge', {
+        jar: vJar,
+      });
+      assert.equal(viewerBridge.status, 403);
+
+      const adminBridge = await apiRequest<{ available: boolean; pairingToken?: string }>(
+        baseUrl,
+        '/api/setup/local-helper-bridge',
+        { jar },
+      );
+      assert.equal(adminBridge.status, 200);
+      assert.equal(adminBridge.data.available, true);
+      assert.equal(adminBridge.data.pairingToken, 'helper-bridge-token-abcdef0123456789');
+      const bridgeAuditRows = ctx.repos.db
+        .prepare("SELECT details_json FROM audit_log WHERE operation = 'setup.local_helper_bridge.read'")
+        .all() as Array<{ details_json: string }>;
+      assert.ok(bridgeAuditRows.length >= 1);
+      assert.equal(
+        JSON.stringify(bridgeAuditRows).includes('helper-bridge-token-abcdef0123456789'),
+        false,
+      );
+
+      // 3. Remote password login: nothing set up -> 403 remote_2fa_required; passkey-only -> requiresTwoFactor ['passkey'] (no session)
+      const remoteNo2faLogin = await apiRequest<{ code?: string }>(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
+        body: { loginName: 'helperviewer', password: 'TestViewerPass!2026' },
+      });
+      assert.equal(remoteNo2faLogin.status, 403);
+      assert.equal(remoteNo2faLogin.data.code, 'remote_2fa_required');
+
+      ctx.repos.passkeys.create({
+        userId: createViewer.data.user.id,
+        credentialId: 'pk-cred-remote-test',
+        publicKey: new Uint8Array([1, 2, 3, 4]),
+        counter: 0,
+        deviceType: 'singleDevice',
+        backedUp: false,
+        label: 'TestPasskey',
+      });
+      const pkJar = new CookieJar();
+      const remotePkLogin = await apiRequest<{
+        authenticated: boolean;
+        requiresTwoFactor?: boolean;
+        methods?: string[];
+      }>(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        jar: pkJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
+        body: { loginName: 'helperviewer', password: 'TestViewerPass!2026' },
+      });
+      assert.equal(remotePkLogin.status, 200);
+      assert.equal(remotePkLogin.data.authenticated, false);
+      assert.equal(remotePkLogin.data.requiresTwoFactor, true);
+      assert.deepEqual(remotePkLogin.data.methods, ['passkey']);
+      assert.equal(pkJar.get('dktx_session'), undefined);
+
+      // 4. Remembered remote device invalidated when security stamp rotates (e.g. sessions/revoke-others or password change)
+      const setupTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+        method: 'POST',
+        jar,
+      });
+      const admWallet = new TotpWallet(setupTotp.data.secret);
+      assert.equal(
+        (
+          await apiRequest(baseUrl, '/api/auth/totp/verify', {
+            method: 'POST',
+            jar,
+            body: { code: admWallet.nextCode() },
+          })
+        ).status,
+        200,
+      );
+      const remoteTotpJar = new CookieJar();
+      const remoteTotpLogin = await apiRequest<{ authenticated: boolean }>(
+        baseUrl,
+        '/api/auth/login',
+        {
+          method: 'POST',
+          jar: remoteTotpJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: {
+            loginName: 'ownpcadmin',
+            password: 'StrongOwnPcPass!2026',
+            totpCode: admWallet.nextCode(),
+          },
+        },
+      );
+      assert.equal(remoteTotpLogin.status, 200);
+      assert.equal(remoteTotpLogin.data.authenticated, true);
+      assert.ok(remoteTotpJar.get('dktx_trusted_device'));
+
+      // Remembered cookie lets next remote login succeed without TOTP
+      const rememberedJar = new CookieJar();
+      rememberedJar.capture([`dktx_trusted_device=${remoteTotpJar.get('dktx_trusted_device')}`]);
+      const rememberedOk = await apiRequest<{ authenticated: boolean }>(
+        baseUrl,
+        '/api/auth/login',
+        {
+          method: 'POST',
+          jar: rememberedJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: { loginName: 'ownpcadmin', password: 'StrongOwnPcPass!2026' },
+        },
+      );
+      assert.equal(rememberedOk.status, 200);
+      assert.equal(rememberedOk.data.authenticated, true);
+
+      // Revoke other sessions (sign out everywhere) -> rotates securityStamp -> remembered device rejected!
+      assert.equal(
+        (
+          await apiRequest(baseUrl, '/api/auth/sessions/revoke-others', {
+            method: 'POST',
+            jar,
+            body: {},
+          })
+        ).status,
+        200,
+      );
+      const staleRememberedJar = new CookieJar();
+      staleRememberedJar.capture([`dktx_trusted_device=${remoteTotpJar.get('dktx_trusted_device')}`]);
+      const staleRes = await apiRequest<{ authenticated: boolean; requiresTwoFactor?: boolean }>(
+        baseUrl,
+        '/api/auth/login',
+        {
+          method: 'POST',
+          jar: staleRememberedJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: { loginName: 'ownpcadmin', password: 'StrongOwnPcPass!2026' },
+        },
+      );
+      assert.equal(staleRes.status, 200);
+      assert.equal(staleRes.data.authenticated, false);
+      assert.equal(staleRes.data.requiresTwoFactor, true);
     } finally {
       await ctx.close();
       rmSync(tmpDir, { recursive: true, force: true });

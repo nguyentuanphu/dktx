@@ -31,6 +31,7 @@ import {
 } from '../services/tailscaleAcl.js';
 import {
   asyncRoute,
+  isOwnPcRequest,
   requireAuth,
   requireRole,
   verifyStepUp,
@@ -878,17 +879,31 @@ export function createSetupRouter(
   router.get(
     '/local-helper-bridge',
     requireAuth(services),
+    requireRole(services, 'oci:account_write'),
     asyncRoute((req, res) => {
       const auth = (req as RequestWithAuth).auth!;
       res.setHeader('Cache-Control', 'no-store');
       const token = services.config.localHelperToken?.trim() ?? '';
       const port = services.config.localHelperPort ?? 47390;
-      const serverIsLoopback = isLoopbackHost(services.config.host);
-      const clientIsLoopback = isLoopbackHost(auth.sourceIp);
-      if (!serverIsLoopback || !clientIsLoopback || token.length < 16) {
+      const boundPort =
+        typeof req.socket?.localPort === 'number' && req.socket.localPort > 0
+          ? req.socket.localPort
+          : undefined;
+      if (!isOwnPcRequest(req, services.config, boundPort) || token.length < 16) {
         res.json({ available: false });
         return;
       }
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'setup.local_helper_bridge.read',
+        targetType: 'local_helper',
+        targetId: String(port),
+        outcome: 'success',
+        details: { port },
+      });
       res.json({
         available: true,
         port,

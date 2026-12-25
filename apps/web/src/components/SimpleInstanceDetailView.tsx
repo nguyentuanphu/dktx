@@ -404,8 +404,6 @@ export function SimpleInstanceDetailView({
         impactWarning={pendingAction?.impactWarning}
         confirmLabel={pendingAction?.confirmLabel}
         requiredTargetName={pendingAction?.requiredTargetName}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

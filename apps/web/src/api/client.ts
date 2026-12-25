@@ -30,6 +30,7 @@ import {
   type HelperSshTicketResponse,
   type HnmoControlStatus,
   type HnmoLinkSummary,
+  type HubLinkedServerSummary,
   type HvrUpdateStatus,
   type InstanceMetricPoint,
   type InstancePowerAction,
@@ -97,6 +98,8 @@ export interface AuthStatusResponse {
   authenticated: boolean;
   user: UserProfile | null;
   bootstrapRequired: boolean;
+  ownPc?: boolean;
+  hubLinkedServers?: HubLinkedServerSummary[];
 }
 
 export interface TotpSetupResponse {

@@ -592,8 +592,6 @@ export function SimpleDashboardView({
         impactWarning={pendingAction?.impactWarning}
         confirmLabel={pendingAction?.confirmLabel}
         requiredTargetName={pendingAction?.requiredTargetName}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpErr}
         onCancel={() => {

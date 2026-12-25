@@ -1145,8 +1145,6 @@ export function SimpleOracleWizard({
         impactWarning={pendingStepUp && 'impactWarning' in pendingStepUp ? pendingStepUp.impactWarning : undefined}
         confirmLabel={pendingStepUp?.confirmLabel}
         requiredTargetName={pendingStepUp && 'requiredTargetName' in pendingStepUp ? pendingStepUp.requiredTargetName : null}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

@@ -1934,8 +1934,6 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
         description={pendingDialog?.description}
         confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Execute'}
         requiredTargetName={'requiredTargetName' in (pendingDialog ?? {}) ? (pendingDialog as { requiredTargetName?: string }).requiredTargetName : undefined}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

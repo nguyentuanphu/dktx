@@ -37,17 +37,7 @@ const ACTION_MIN_ROLE: Record<PermissionAction, Role> = {
   'devices:manage': 'Administrator',
 };
 
-const STEP_UP_REQUIRED_ACTIONS = new Set<PermissionAction>([
-  'oci:account_write',
-  'instance:power',
-  'instance:snapshot',
-  'instance:ssh',
-  'instance:rdp',
-  'safety_lock:manage',
-  'hnmo:control_destructive',
-  'users:manage',
-  'devices:manage',
-]);
+const STEP_UP_REQUIRED_ACTIONS = new Set<PermissionAction>();
 
 const TYPED_TARGET_REQUIRED_ACTIONS = new Set<PermissionAction>([
   'instance:power',
@@ -55,6 +45,7 @@ const TYPED_TARGET_REQUIRED_ACTIONS = new Set<PermissionAction>([
   'safety_lock:manage',
   'hnmo:control_destructive',
   'oci:account_write',
+  'users:manage',
 ]);
 
 export function hasRole(userRole: Role, requiredRole: Role): boolean {

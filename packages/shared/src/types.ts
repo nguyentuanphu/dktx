@@ -380,6 +380,14 @@ export interface AutoDiscoveryReport {
   suggestedInstanceMatches: SuggestedInstanceMatch[];
 }
 
+export interface HubLinkedServerSummary {
+  machine: string;
+  name: string;
+  version: string;
+  seasons: string[];
+  lastReport: string | null;
+}
+
 export interface SessionInfo {
   id: string;
   createdAt: string;

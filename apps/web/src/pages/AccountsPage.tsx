@@ -1724,8 +1724,6 @@ export function AccountsPage({ user, initialSubView = 'list', onChanged, onNavig
         description={pendingAction?.description}
         confirmLabel={pendingAction?.confirmLabel ?? 'Verify & Execute'}
         requiredTargetName={pendingAction?.requiredTargetName}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

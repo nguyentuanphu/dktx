@@ -117,6 +117,47 @@ export interface HubAuthExchangeResponse {
   keyId?: unknown;
   payloadB64?: unknown;
   signatureB64?: unknown;
+  servers?: unknown;
+}
+
+export function sanitizeHubLinkedServers(
+  raw: unknown,
+): Array<{
+  machine: string;
+  name: string;
+  version: string;
+  seasons: string[];
+  lastReport: string | null;
+}> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{
+    machine: string;
+    name: string;
+    version: string;
+    seasons: string[];
+    lastReport: string | null;
+  }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const machine = typeof rec.machine === 'string' ? rec.machine.trim().slice(0, 128) : '';
+    if (!machine) continue;
+    const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 120) : '';
+    const version = typeof rec.version === 'string' ? rec.version.trim().slice(0, 32) : '';
+    const seasons = Array.isArray(rec.seasons)
+      ? rec.seasons
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.trim().slice(0, 32))
+          .slice(0, 16)
+      : [];
+    const lastReport =
+      typeof rec.lastReport === 'string' && rec.lastReport.trim().length > 0
+        ? rec.lastReport.trim().slice(0, 64)
+        : null;
+    out.push({ machine, name, version, seasons, lastReport });
+    if (out.length >= 50) break;
+  }
+  return out;
 }
 
 export type GoogleAllowlistLookupResult =
