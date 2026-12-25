@@ -169,6 +169,7 @@ export function AuditSecurityPage({
     device: PairedHelperDevice;
     pairingCode?: string;
   } | null>(null);
+  const [showAdvancedDevices, setShowAdvancedDevices] = useState(false);
 
   // Admin: User management & Google OAuth settings
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
@@ -585,7 +586,7 @@ export function AuditSecurityPage({
         <div>
           <h1 className="dktx-page-title">Audit &amp; Security</h1>
           <p className="dktx-page-subtitle">
-            2FA (TOTP &amp; WebAuthn Passkeys), active sessions, paired Windows Helpers, RBAC users,
+            2FA (TOTP &amp; WebAuthn Passkeys), active sessions, RBAC users,
             and tamper-evident SHA-256 audit chain.
           </p>
         </div>
@@ -992,8 +993,19 @@ export function AuditSecurityPage({
         </section>
       )}
 
-      {/* Paired Windows Helper Devices (Admin) */}
+      {/* Paired Windows Helper Devices (Admin, hidden under Advanced toggle) */}
       {canDevices && (
+        <div style={{ marginTop: 8 }}>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+            onClick={() => setShowAdvancedDevices((v) => !v)}
+          >
+            {showAdvancedDevices ? 'Hide Advanced Device Pairing ▴' : 'Show Advanced Device Pairing ▾'}
+          </button>
+        </div>
+      )}
+      {canDevices && showAdvancedDevices && (
         <section className="dktx-card" aria-label="Paired Windows Helper Devices">
           <div className="dktx-card-header">
             <div>

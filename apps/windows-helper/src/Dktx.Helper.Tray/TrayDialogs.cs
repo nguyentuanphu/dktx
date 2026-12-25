@@ -445,11 +445,11 @@ internal sealed class PairingSettingsForm : Form
         Func<Task<(bool Ok, string Message)>>? onEraseLocalData = null)
     {
         _config = config;
-        Text = "HNMO VPS Remote (HVR) — Connection & Pairing Settings";
+        Text = "HNMO VPS Remote (HVR) — Settings";
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        MinimumSize = new Size(640, 520);
+        MinimumSize = new Size(560, 220);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -470,7 +470,7 @@ internal sealed class PairingSettingsForm : Form
 
         var endpointLabel = new Label
         {
-            Text = $"Local Helper Bridge: http://127.0.0.1:{listeningPort}",
+            Text = $"Local Helper Bridge: Ready on http://127.0.0.1:{listeningPort} (Auto-paired)",
             AutoSize = true,
             Font = new Font(Font, FontStyle.Bold),
             Margin = new Padding(0, 0, 0, 10),
@@ -801,23 +801,46 @@ internal sealed class PairingSettingsForm : Form
             }
         };
 
+        var advancedPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            Visible = false,
+            Margin = new Padding(0, 8, 0, 8),
+        };
+        advancedPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        advancedPanel.Controls.Add(tokenLbl);
+        advancedPanel.Controls.Add(tokenRow);
+        advancedPanel.Controls.Add(workspaceLbl);
+        advancedPanel.Controls.Add(workspaceRow);
+        advancedPanel.Controls.Add(originsLbl);
+        advancedPanel.Controls.Add(_originsBox);
+        advancedPanel.Controls.Add(_tailscaleOriginsCheck);
+        advancedPanel.Controls.Add(aclTitleLbl);
+        advancedPanel.Controls.Add(aclRow);
+        advancedPanel.Controls.Add(eraseLocalBtn);
+
+        var toggleAdvancedBtn = TrayDialogs.MakeActionButton("Advanced Settings ▾");
+        toggleAdvancedBtn.Margin = new Padding(0);
+        toggleAdvancedBtn.Click += (_, _) =>
+        {
+            advancedPanel.Visible = !advancedPanel.Visible;
+            toggleAdvancedBtn.Text = advancedPanel.Visible
+                ? "Hide Advanced Settings ▴"
+                : "Advanced Settings ▾";
+        };
+
         rightBtns.Controls.AddRange([closeBtn, saveBtn]);
-        bottomBar.Controls.Add(eraseLocalBtn, 0, 0);
+        bottomBar.Controls.Add(toggleAdvancedBtn, 0, 0);
         bottomBar.Controls.Add(rightBtns, 1, 0);
 
         root.Controls.Add(endpointLabel);
-        root.Controls.Add(tokenLbl);
-        root.Controls.Add(tokenRow);
         root.Controls.Add(dashLbl);
         root.Controls.Add(dashRow);
-        root.Controls.Add(workspaceLbl);
-        root.Controls.Add(workspaceRow);
-        root.Controls.Add(originsLbl);
-        root.Controls.Add(_originsBox);
-        root.Controls.Add(_tailscaleOriginsCheck);
         root.Controls.Add(_startWithWindowsCheck);
-        root.Controls.Add(aclTitleLbl);
-        root.Controls.Add(aclRow);
+        root.Controls.Add(advancedPanel);
         root.Controls.Add(bottomBar);
 
         Controls.Add(root);

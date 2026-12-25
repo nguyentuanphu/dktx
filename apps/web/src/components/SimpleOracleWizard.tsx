@@ -91,13 +91,15 @@ export function SimpleOracleWizard({
   const [error, setError] = useState<unknown>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  // Screen 7 (3-step Add Oracle Account)
-  const [addStep, setAddStep] = useState<1 | 2 | 3>(1);
+  // Screen 7 (1-Step Add Oracle Account — Read-Only, no 2FA required)
+  const [ociConfigPaste, setOciConfigPaste] = useState('');
   const [label, setLabel] = useState('Oracle Chính');
   const [tenancyOcid, setTenancyOcid] = useState('');
   const [userOcid, setUserOcid] = useState('');
   const [homeRegion, setHomeRegion] = useState('ap-singapore-1');
   const [generatedKey, setGeneratedKey] = useState<GeneratedOciKeySummary | null>(null);
+  const [generatingKey, setGeneratingKey] = useState(false);
+  const [savingAccount, setSavingAccount] = useState(false);
   const [copiedPub, setCopiedPub] = useState(false);
   const [step3Result, setStep3Result] = useState<{
     ok: boolean;
@@ -172,46 +174,95 @@ export function SimpleOracleWizard({
     };
   }, [safeGroupName]);
 
-  const handleStep1Continue = () => {
+  const handleOciConfigPaste = (raw: string) => {
+    setOciConfigPaste(raw);
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const m = line.match(/^\s*([a-zA-Z0-9_]+)\s*=\s*(.+?)\s*$/);
+      if (!m) continue;
+      const k = m[1].toLowerCase();
+      const v = m[2].trim();
+      if (k === 'tenancy' && v.startsWith('ocid1.')) setTenancyOcid(v);
+      else if (k === 'user' && v.startsWith('ocid1.')) setUserOcid(v);
+      else if (k === 'region' && v) setHomeRegion(v);
+    }
+  };
+
+  const handleGenerateKeyDirect = async () => {
     setError(null);
+    setGeneratingKey(true);
+    try {
+      const key = await api.generateOciKey({});
+      setGeneratedKey(key);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setGeneratingKey(false);
+    }
+  };
+
+  const handleSaveAndConnectDirect = async () => {
+    setError(null);
+    setStep3Result(null);
     if (!label.trim() || !tenancyOcid.trim() || !userOcid.trim()) {
       setError(
         bi(
-          'Vui lòng điền đủ Tên gợi nhớ, Tenancy OCID và User OCID trước khi sang Bước 2.',
-          'Please fill Friendly name, Tenancy OCID, and User OCID first.',
+          'Vui lòng điền đủ Tên gợi nhớ, Tenancy OCID và User OCID.',
+          'Please fill Friendly name, Tenancy OCID, and User OCID.',
         ),
       );
       return;
     }
-    if (generatedKey) {
-      setAddStep(2);
+    if (!generatedKey) {
+      setError(
+        bi(
+          'Vui lòng bấm "Tạo Khoá API Oracle" và dán khoá công khai lên Oracle trước khi Lưu.',
+          'Please click "Generate Oracle API Key" and paste the public key in Oracle first.',
+        ),
+      );
       return;
     }
-    setStepUpError(null);
-    setPendingStepUp({
-      kind: 'generate_key',
-      title: bi('Tạo khóa kết nối Oracle an toàn', 'Create Oracle connection key'),
-      description: bi(
-        'Xác nhận 2FA để HVR tự tạo khóa bí mật (giữ kín bên trong app) và chỉ hiện Khóa công khai cho bạn dán lên Oracle.',
-        'Verify 2FA so HVR generates and locks the private key internally and shows only the safe public key.',
-      ),
-      confirmLabel: bi('Tạo khóa công khai', 'Generate public key'),
-    });
-  };
-
-  const handleStep3TestAndSave = () => {
-    setError(null);
-    setStep3Result(null);
-    setStepUpError(null);
-    setPendingStepUp({
-      kind: 'create_and_connect',
-      title: bi('Lưu tài khoản Oracle & Kiểm tra máy', 'Save Oracle account & Test connection'),
-      description: bi(
-        'Xác nhận 2FA để lưu tài khoản ở chế độ Chỉ xem mặc định và tự quét các máy ở Singapore, Sydney và các vùng bạn đã bật.',
-        'Verify 2FA to save the account in Read-only mode and automatically scan your subscribed regions.',
-      ),
-      confirmLabel: bi('Kiểm tra & Lưu', 'Test & Save'),
-    });
+    setSavingAccount(true);
+    try {
+      const created = await api.createAccount(
+        {
+          label: label.trim(),
+          tenancyOcid: tenancyOcid.trim(),
+          userOcid: userOcid.trim(),
+          homeRegion,
+          regions: [homeRegion],
+          keyFingerprint: generatedKey.fingerprint,
+          generatedKeyId: generatedKey.keyId,
+          privilegeMode: 'read_only',
+          providerMode: 'oci',
+        },
+        {},
+      );
+      let discoveredList = created.regions;
+      try {
+        const synced = await api.syncAccount(created.id);
+        if (synced.account?.regions?.length) {
+          discoveredList = synced.account.regions;
+        }
+        setStep3Result({
+          ok: true,
+          account: synced.account ?? created,
+          discoveredRegions: discoveredList,
+        });
+      } catch (syncErr) {
+        setStep3Result({
+          ok: false,
+          account: created,
+          error: syncErr,
+        });
+      }
+      await loadData();
+      onChanged?.();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSavingAccount(false);
+    }
   };
 
   const handleConfirmStepUp = async (proof: StepUpProof) => {
@@ -223,7 +274,6 @@ export function SimpleOracleWizard({
       if (pendingStepUp.kind === 'generate_key') {
         const key = await api.generateOciKey(proof);
         setGeneratedKey(key);
-        setAddStep(2);
         setPendingStepUp(null);
         return;
       }
@@ -386,8 +436,6 @@ export function SimpleOracleWizard({
       );
     }
   };
-
-  const pct = addStep === 1 ? '33%' : addStep === 2 ? '66%' : '100%';
 
   return (
     <div className="sm-page">
@@ -653,167 +701,109 @@ export function SimpleOracleWizard({
 
       {subView === 'add' && (
         <section className="sm-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
-              <h2 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>
-                {bi(`Bước ${addStep} / 3`, `Step ${addStep} of 3`)}
-              </h2>
-              <div className="dktx-hint">
-                {addStep === 1
-                  ? bi('Điền thông tin nhận diện tài khoản', 'Enter basic account info')
-                  : addStep === 2
-                    ? bi('Sao chép khóa công khai lên Oracle', 'Paste public key in Oracle')
-                    : bi('Kiểm tra kết nối & tự quét vùng', 'Test connection & finish')}
-              </div>
-            </div>
-            <span className={`dktx-badge ${addStep === 3 ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
-              {pct}
-            </span>
-          </div>
-
-          <div className="sm-wizard-track">
-            <div className="sm-wizard-fill" style={{ width: pct }} />
-          </div>
-
-          <div className="sm-help-box">
-            <strong>{bi('Chế độ ban đầu: Chỉ xem', 'Starts in Read-only mode')}</strong> —{' '}
-            {bi(
-              'HVR chỉ xem tình trạng máy, CPU/RAM và chi phí miễn phí; chưa thể tắt hoặc bật máy.',
-              'HVR only views health, CPU/memory, and free-tier status; it cannot turn servers off yet.',
-            )}
-          </div>
-
-          {addStep === 1 && (
-            <>
-              <CollapsibleBlock
-                storageKey="oracle-step1-svg"
-                summary={bi('Minh họa vị trí bấm trên Oracle Cloud', 'Visual map: where to click on Oracle Cloud')}
-                defaultExpanded={accounts.length === 0}
-              >
-                <div
-                  style={{
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-subtle)',
-                    borderRadius: 12,
-                    padding: 10,
-                  }}
-                >
-                  <svg viewBox="0 0 340 124" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
-                    <rect x="0" y="0" width="340" height="28" rx="6" fill="#18263d" stroke="#334c75" />
-                    <rect x="10" y="9" width="76" height="10" rx="3" fill="#e11d48" opacity="0.85" />
-                    <text x="14" y="17" fill="#fff" fontSize="7.5" fontFamily="sans-serif" fontWeight="bold">ORACLE Cloud</text>
-                    <rect x="180" y="7" width="82" height="14" rx="4" fill="#1e3a8a" stroke="#60a5fa" />
-                    <text x="186" y="17" fill="#dbeafe" fontSize="7.5" fontFamily="sans-serif">Khu vực (Region)</text>
-                    <circle cx="322" cy="14" r="10" fill="#f59e0b" />
-                    <text x="318" y="17" fill="#0b111b" fontSize="8.5" fontFamily="sans-serif" fontWeight="bold">👤</text>
-                    <rect x="155" y="34" width="177" height="84" rx="8" fill="#131e31" stroke="#f59e0b" strokeWidth="1.4" />
-                    <text x="166" y="51" fill="#fde68a" fontSize="9" fontFamily="sans-serif" fontWeight="bold">Menu Profile (góc phải trên)</text>
-                    <rect x="164" y="59" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#3b82f6" />
-                    <text x="171" y="73" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">1. Tenancy: ... → Lấy Tenancy OCID</text>
-                    <rect x="164" y="87" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#22c55e" />
-                    <text x="171" y="101" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">2. User Settings → Lấy User OCID</text>
-                    <rect x="10" y="38" width="136" height="76" rx="8" fill="#0f172a" stroke="#293852" />
-                    <text x="18" y="57" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Bấm biểu tượng người</text>
-                    <text x="24" y="70" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">ở góc trên bên phải.</text>
-                    <text x="18" y="88" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Vào từng mục 1 và 2</text>
-                    <text x="24" y="101" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">rồi bấm nút Copy OCID.</text>
-                  </svg>
-                </div>
-              </CollapsibleBlock>
-
-              <div className="dktx-field">
-                <label className="dktx-label" htmlFor="sm-oci-label">
-                  {bi('Tên gợi nhớ cho tài khoản này', 'Friendly account name')}
-                </label>
-                <input
-                  id="sm-oci-label"
-                  className="dktx-input"
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  placeholder="Oracle Chính"
-                />
-              </div>
-
-              <div className="dktx-field">
-                <label className="dktx-label" htmlFor="sm-oci-tenancy">
-                  {bi('Mã nhà Oracle (Tenancy OCID)', 'Tenancy OCID')}
-                </label>
-                <input
-                  id="sm-oci-tenancy"
-                  className="dktx-input dktx-mono"
-                  value={tenancyOcid}
-                  onChange={(e) => setTenancyOcid(e.target.value)}
-                  placeholder="ocid1.tenancy.oc1..example"
-                />
-              </div>
-
-              <div className="dktx-field">
-                <label className="dktx-label" htmlFor="sm-oci-user">
-                  {bi('Mã người dùng (User OCID)', 'User OCID')}
-                </label>
-                <input
-                  id="sm-oci-user"
-                  className="dktx-input dktx-mono"
-                  value={userOcid}
-                  onChange={(e) => setUserOcid(e.target.value)}
-                  placeholder="ocid1.user.oc1..example"
-                />
-              </div>
-
-              <div className="dktx-field">
-                <label className="dktx-label" htmlFor="sm-oci-region">
-                  {bi('Khu vực gốc (Home Region)', 'Home Region')}
-                </label>
-                <OciRegionSelect
-                  id="sm-oci-region"
-                  value={homeRegion}
-                  onChange={setHomeRegion}
-                  pregrouped={groupedRegions}
-                  showFreeTierExplanation
-                />
-              </div>
-
-              {isAdmin ? (
-                <button
-                  type="button"
-                  className="sm-btn sm-btn-primary"
-                  onClick={handleStep1Continue}
-                >
-                  {bi('Tiếp tục sang Bước 2 →', 'Continue to Step 2 →')}
-                </button>
-              ) : (
-                <div className="sm-impact-box">
-                  {bi(
-                    'Chỉ tài khoản Administrator mới có quyền thêm tài khoản Oracle mới.',
-                    'Only Administrators can add new Oracle accounts.',
-                  )}
-                </div>
+          <div>
+            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>
+              {bi('Thêm tài khoản Oracle (1 bước)', 'Add Oracle Account (1-Step)')}
+            </h2>
+            <div className="dktx-hint">
+              {bi(
+                'Tự động điền từ file cấu hình [DEFAULT] hoặc nhập trực tiếp. Bắt đầu ở chế độ Chỉ xem — không cần xác nhận 2FA.',
+                'Paste your [DEFAULT] OCI config to auto-fill, or enter fields directly. Starts in Read-only mode — no 2FA needed.',
               )}
-            </>
-          )}
+            </div>
+          </div>
 
-          {addStep === 2 && generatedKey && (
-            <>
-              {/* Item 2: Unmistakable Oracle API Key label & Amber accent */}
-              <div className="sm-key-oracle-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <strong style={{ fontSize: 14, color: '#fde68a' }}>
-                    ☁{' '}
-                    {bi(
-                      'Khoá API Oracle (để HVR xem/bật/tắt máy qua Oracle). KHÔNG phải khoá SSH để vào máy.',
-                      'Oracle API Key (for HVR to view/power machines via Oracle). NOT the SSH key to log into Linux.',
-                    )}
-                  </strong>
-                </div>
-                <div className="dktx-hint" style={{ color: '#fef3c7' }}>
-                  ✓{' '}
-                  {bi(
-                    'Khoá bí mật do HVR tự giữ kín bên trong; bạn chỉ dán mã công khai lên Oracle Cloud.',
-                    'Private half stays safely locked inside HVR; paste only the public half into Oracle.',
-                  )}
-                </div>
+          <div className="dktx-field">
+            <label className="dktx-label" htmlFor="sm-oci-paste">
+              {bi('Dán nhanh cấu hình [DEFAULT] từ Oracle (tùy chọn)', 'Quick-fill: Paste Oracle [DEFAULT] config (optional)')}
+            </label>
+            <textarea
+              id="sm-oci-paste"
+              className="dktx-input dktx-mono"
+              rows={3}
+              value={ociConfigPaste}
+              onChange={(e) => handleOciConfigPaste(e.target.value)}
+              placeholder={"[DEFAULT]\nuser=ocid1.user.oc1..example\ntenancy=ocid1.tenancy.oc1..example\nregion=ap-singapore-1"}
+            />
+          </div>
+
+          <div className="dktx-field">
+            <label className="dktx-label" htmlFor="sm-oci-label">
+              {bi('Tên gợi nhớ cho tài khoản này', 'Friendly account name')}
+            </label>
+            <input
+              id="sm-oci-label"
+              className="dktx-input"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="Oracle Chính"
+            />
+          </div>
+
+          <div className="dktx-field">
+            <label className="dktx-label" htmlFor="sm-oci-tenancy">
+              {bi('Mã nhà Oracle (Tenancy OCID)', 'Tenancy OCID')}
+            </label>
+            <input
+              id="sm-oci-tenancy"
+              className="dktx-input dktx-mono"
+              value={tenancyOcid}
+              onChange={(e) => setTenancyOcid(e.target.value)}
+              placeholder="ocid1.tenancy.oc1..example"
+            />
+          </div>
+
+          <div className="dktx-field">
+            <label className="dktx-label" htmlFor="sm-oci-user">
+              {bi('Mã người dùng (User OCID)', 'User OCID')}
+            </label>
+            <input
+              id="sm-oci-user"
+              className="dktx-input dktx-mono"
+              value={userOcid}
+              onChange={(e) => setUserOcid(e.target.value)}
+              placeholder="ocid1.user.oc1..example"
+            />
+          </div>
+
+          <div className="dktx-field">
+            <label className="dktx-label" htmlFor="sm-oci-region">
+              {bi('Khu vực gốc (Home Region)', 'Home Region')}
+            </label>
+            <OciRegionSelect
+              id="sm-oci-region"
+              value={homeRegion}
+              onChange={setHomeRegion}
+              pregrouped={groupedRegions}
+              showFreeTierExplanation
+            />
+          </div>
+
+          {!generatedKey ? (
+            isAdmin ? (
+              <button
+                type="button"
+                className="sm-btn"
+                disabled={generatingKey}
+                onClick={() => void handleGenerateKeyDirect()}
+              >
+                {generatingKey
+                  ? bi('Đang tạo khoá…', 'Generating key…')
+                  : bi('🔑 Tạo Khoá API Oracle công khai', '🔑 Generate Oracle API Public Key')}
+              </button>
+            ) : (
+              <div className="sm-impact-box">
+                {bi(
+                  'Chỉ tài khoản Administrator mới có quyền thêm tài khoản Oracle mới.',
+                  'Only Administrators can add new Oracle accounts.',
+                )}
               </div>
-
+            )
+          ) : (
+            <div className="sm-key-oracle-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <strong style={{ fontSize: 13.5, color: '#fde68a' }}>
+                ☁ {bi('Dán khoá công khai này vào Oracle → User Settings → API Keys → Add API Key:', 'Paste this public key into Oracle → User Settings → API Keys → Add API Key:')}
+              </strong>
               <button
                 type="button"
                 className="sm-btn sm-btn-primary"
@@ -823,76 +813,48 @@ export function SimpleOracleWizard({
                   ? bi('✓ Đã sao chép Khoá API Oracle!', '✓ Oracle API public key copied!')
                   : bi('📋 Sao chép Khoá API Oracle công khai', '📋 Copy Oracle API public key')}
               </button>
-
-              <CollapsibleBlock
-                storageKey="oracle-api-pubkey"
-                summary={bi('Xem mã Khoá API Oracle & Fingerprint', 'View Oracle API key & Fingerprint')}
-                badgeText="API Key"
-                badgeClass="dktx-badge dktx-badge-warn"
-                defaultExpanded={false}
-              >
-                <pre className="sm-code-box">{generatedKey.publicKeyPem}</pre>
-                <div className="dktx-hint" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                  Fingerprint: <span className="dktx-mono">{generatedKey.fingerprint}</span>
-                </div>
-              </CollapsibleBlock>
-
-              <CollapsibleBlock
-                storageKey="oracle-step2-guide"
-                summary={bi('3 bước dán Khoá API trên Oracle Cloud', '3 steps to paste API key in Oracle Cloud')}
-                defaultExpanded={accounts.length === 0}
-              >
-                <ol className="sm-checklist">
-                  <li>{bi('Mở User Settings → kéo xuống mục API Keys → bấm Add API Key.', 'Open User Settings → API Keys → Add API Key.')}</li>
-                  <li>{bi('Chọn dòng "Paste a public key" rồi dán đoạn mã vừa sao chép.', 'Choose "Paste a public key" and paste the copied text.')}</li>
-                  <li>{bi('Bấm Add để lưu lại, rồi bấm nút Sang Bước 3 bên dưới.', 'Click Add to save, then continue below.')}</li>
-                </ol>
-              </CollapsibleBlock>
-
-              <div className="sm-btn-grid-2">
-                <button type="button" className="sm-btn" onClick={() => setAddStep(1)}>
-                  ← {bi('Quay lại', 'Back')}
-                </button>
-                <button type="button" className="sm-btn sm-btn-primary" onClick={() => setAddStep(3)}>
-                  {bi('Sang Bước 3 →', 'To Step 3 →')}
-                </button>
+              <div className="dktx-hint" style={{ color: '#fef3c7', overflowWrap: 'anywhere' }}>
+                Fingerprint: <span className="dktx-mono">{generatedKey.fingerprint}</span>
               </div>
-            </>
+            </div>
           )}
 
-          {addStep === 3 && (
-            <>
-              <button
-                type="button"
-                className="sm-btn sm-btn-primary"
-                onClick={handleStep3TestAndSave}
-              >
-                {bi('Kiểm tra kết nối & Hoàn tất', 'Test connection & Finish')}
-              </button>
+          {isAdmin && (
+            <button
+              type="button"
+              className="sm-btn sm-btn-primary"
+              disabled={savingAccount || !generatedKey}
+              onClick={() => void handleSaveAndConnectDirect()}
+            >
+              {savingAccount
+                ? bi('Đang kiểm tra kết nối & lưu…', 'Testing connection & saving…')
+                : bi('✓ Lưu & Kết nối ngay (Chỉ xem)', '✓ Save & Connect (Read-only)')}
+            </button>
+          )}
 
-              {step3Result?.ok && step3Result.account && (
-                <>
-                  <div className="sm-safe-note">
-                    <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 4 }}>
-                      🟢{' '}
-                      {bi(
-                        `Đã thấy ${step3Result.account.instanceCount ?? 0} máy, gói miễn phí: an toàn`,
-                        `Found ${step3Result.account.instanceCount ?? 0} machine(s), free tier: safe`,
-                      )}
-                    </div>
-                    <div>
-                      {bi('Đang theo dõi khu vực:', 'Monitoring regions:')}{' '}
-                      {(step3Result.discoveredRegions?.length
-                        ? step3Result.discoveredRegions
-                        : [homeRegion]
-                      )
-                        .map((r) => getOciRegionShortLabel(r, lang))
-                        .join(', ')}
-                    </div>
-                  </div>
-                  <div className="sm-btn-grid-2">
-                    <button
-                      type="button"
+          {step3Result?.ok && step3Result.account && (
+            <>
+              <div className="sm-safe-note">
+                <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 4 }}>
+                  🟢{' '}
+                  {bi(
+                    `Đã thấy ${step3Result.account.instanceCount ?? 0} máy, gói miễn phí: an toàn`,
+                    `Found ${step3Result.account.instanceCount ?? 0} machine(s), free tier: safe`,
+                  )}
+                </div>
+                <div>
+                  {bi('Đang theo dõi khu vực:', 'Monitoring regions:')}{' '}
+                  {(step3Result.discoveredRegions?.length
+                    ? step3Result.discoveredRegions
+                    : [homeRegion]
+                  )
+                    .map((r) => getOciRegionShortLabel(r, lang))
+                    .join(', ')}
+                </div>
+              </div>
+              <div className="sm-btn-grid-2">
+                <button
+                  type="button"
                       className="sm-btn"
                       onClick={() => {
                         setSelectedControlAcctId(step3Result.account!.id);
@@ -915,11 +877,9 @@ export function SimpleOracleWizard({
               {step3Result && !step3Result.ok && (
                 <PlainErrorAlert
                   error={step3Result.error}
-                  onRetry={() => setAddStep(2)}
+                  onRetry={() => void handleSaveAndConnectDirect()}
                 />
               )}
-            </>
-          )}
         </section>
       )}
 
