@@ -3202,6 +3202,7 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
       {
         method: 'POST',
         jar: revokePollJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
         body: { state: revokeStart.data.state, pollToken: revokeStart.data.pollToken },
       },
     );
@@ -3210,12 +3211,16 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     const revokePatch = await apiRequest(baseUrl, `/api/users/${encodeURIComponent(ownerUser.id)}`, {
       method: 'PATCH',
       jar: lateAdmin.jar,
-      body: { clearGoogle: true, stepUp: { totpCode: lateAdmin.wallet.nextCode() } },
+      body: {
+        clearGoogle: true,
+        stepUp: { totpCode: lateAdmin.wallet.nextCode(), typedConfirmation: ownerUser.loginName },
+      },
     });
     assert.equal(revokePatch.status, 200);
     const mfaAfterRevoke = await apiRequest(baseUrl, '/api/auth/google/mfa', {
       method: 'POST',
       jar: revokePollJar,
+      headers: { 'X-Forwarded-For': '100.64.0.50' },
       body: { totpCode: '123456' },
     });
     assert.equal(mfaAfterRevoke.status, 403);
