@@ -42,6 +42,7 @@ internal sealed class HvrMainWindow : Form
     private readonly Button _reloadButton;
     private readonly Button _keysButton;
     private readonly Button _settingsButton;
+    private readonly Button _adminPanelButton;
     private readonly Button _browserButton;
     private readonly Button _languageButton;
     private readonly ToolTip _toolTip;
@@ -53,6 +54,8 @@ internal sealed class HvrMainWindow : Form
     private readonly WebView2 _webView;
 
     private Uri? _configuredDashboardUri;
+    private Uri? _pairedAdminPanelUri;
+    private bool _viewingAdminPanel;
     private string _currentTargetUrl = HelperConfigStore.DefaultDashboardUrl;
     private CoreWebView2Environment? _webViewEnvironment;
     private TaskCompletionSource<bool>? _browserExitedTcs;
@@ -163,6 +166,9 @@ internal sealed class HvrMainWindow : Form
         _settingsButton = MakeToolbarButton();
         _settingsButton.Click += (_, _) => _openPairingSettings();
 
+        _adminPanelButton = MakeToolbarButton();
+        _adminPanelButton.Click += (_, _) => _ = ToggleAdminPanelAsync();
+
         _browserButton = MakeToolbarButton();
         _browserButton.Click += (_, _) =>
         {
@@ -182,6 +188,7 @@ internal sealed class HvrMainWindow : Form
         _topBar.Controls.Add(_reloadButton);
         _topBar.Controls.Add(_keysButton);
         _topBar.Controls.Add(_settingsButton);
+        _topBar.Controls.Add(_adminPanelButton);
         _topBar.Controls.Add(_browserButton);
         _topBar.Controls.Add(_languageButton);
         _topBar.Controls.Add(_statusLabel);
@@ -264,9 +271,11 @@ internal sealed class HvrMainWindow : Form
     internal Panel ContentHostPanel => _contentHost;
     internal Label StatusLabel => _statusLabel;
     internal IReadOnlyList<Button> ToolbarButtons =>
-        [_backButton, _reloadButton, _keysButton, _settingsButton, _browserButton, _languageButton];
+        [_backButton, _reloadButton, _keysButton, _settingsButton, _adminPanelButton, _browserButton, _languageButton];
 
     internal Uri? ConfiguredDashboardUri => _configuredDashboardUri;
+    internal Uri? PairedAdminPanelUri => _pairedAdminPanelUri;
+    internal bool ViewingAdminPanel => _viewingAdminPanel;
 
     internal Panel OverlayPanel => _overlayPanel;
 
@@ -503,9 +512,10 @@ internal sealed class HvrMainWindow : Form
         }
 
         _configuredDashboardUri = dashUri;
+        _viewingAdminPanel = false;
         _currentTargetUrl = targetUrl;
         _statusKind = StatusDisplayKind.Navigating;
-        ApplyStatusText();
+        ApplyLocalization();
 
         if (_webViewUnavailable)
         {
@@ -688,9 +698,20 @@ internal sealed class HvrMainWindow : Form
             if (IsDisposed) return;
             if (!args.IsSuccess && args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
             {
+                if (_viewingAdminPanel && _pairedAdminPanelUri is not null)
+                {
+                    ShowAdminPanelUnreachableOverlay(_pairedAdminPanelUri.Host, args.WebErrorStatus.ToString());
+                    return;
+                }
                 _statusKind = StatusDisplayKind.Waiting;
                 _waitingErrorStatus = args.WebErrorStatus.ToString();
                 ApplyStatusText();
+            }
+            else if (_viewingAdminPanel && _pairedAdminPanelUri is not null)
+            {
+                _overlayPanel.Visible = false;
+                _statusKind = StatusDisplayKind.Connected;
+                ApplyStatusText(_pairedAdminPanelUri.Authority);
             }
             else if (_configuredDashboardUri is not null)
             {
@@ -710,7 +731,7 @@ internal sealed class HvrMainWindow : Form
             return;
         }
 
-        if (IsAllowedInAppNavigation(targetUri, _configuredDashboardUri))
+        if (IsAllowedInAppNavigation(targetUri, _configuredDashboardUri, _pairedAdminPanelUri))
         {
             return;
         }
@@ -725,7 +746,7 @@ internal sealed class HvrMainWindow : Form
     private void OnFrameNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
         if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var targetUri) ||
-            !IsAllowedInAppNavigation(targetUri, _configuredDashboardUri))
+            !IsAllowedInAppNavigation(targetUri, _configuredDashboardUri, _pairedAdminPanelUri))
         {
             e.Cancel = true;
         }
@@ -778,7 +799,117 @@ internal sealed class HvrMainWindow : Form
     /// (allowing localhost/127.0.0.1 loopback equivalence on matching scheme+port plus about:blank/blob:),
     /// routing any external HTTP(S) links safely out to the system browser and blocking unsafe schemes.
     /// </summary>
-    internal static bool IsAllowedInAppNavigation(Uri targetUri, Uri? configuredDashboardUri)
+    internal static Uri? ResolvePairedAdminPanelUri(string? rawAdminUrl, Uri? pairedBridgeUri)
+    {
+        if (string.IsNullOrWhiteSpace(rawAdminUrl) ||
+            !Uri.TryCreate(rawAdminUrl.Trim(), UriKind.Absolute, out var candidate))
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrEmpty(candidate.UserInfo))
+        {
+            return null;
+        }
+
+        var isHttp = string.Equals(candidate.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(candidate.Scheme, "https", StringComparison.OrdinalIgnoreCase);
+        if (!isHttp)
+        {
+            return null;
+        }
+
+        if (!TailscaleGuard.IsPrivateMeshHost(candidate.Host) &&
+            !TailscaleGuard.IsLoopbackHost(candidate.Host))
+        {
+            return null;
+        }
+
+        if (pairedBridgeUri is not null)
+        {
+            var sameHost = string.Equals(candidate.Host, pairedBridgeUri.Host, StringComparison.OrdinalIgnoreCase) ||
+                           (TailscaleGuard.IsLoopbackHost(candidate.Host) && TailscaleGuard.IsLoopbackHost(pairedBridgeUri.Host));
+            if (!sameHost)
+            {
+                return null;
+            }
+        }
+
+        return candidate;
+    }
+
+    internal bool SetPairedAdminPanelUrl(string? adminUrl, string? pairedBridgeUrl)
+    {
+        Uri? bridgeUri = null;
+        if (!string.IsNullOrWhiteSpace(pairedBridgeUrl))
+        {
+            Uri.TryCreate(pairedBridgeUrl.Trim(), UriKind.Absolute, out bridgeUri);
+        }
+        _pairedAdminPanelUri = ResolvePairedAdminPanelUri(adminUrl, bridgeUri);
+        return _pairedAdminPanelUri is not null;
+    }
+
+    internal void ShowAdminPanelUnreachableOverlay(string? host, string? errorCode = null)
+    {
+        if (IsDisposed) return;
+        var isVi = _language == HvrUiLanguage.Vi;
+        var targetHost = string.IsNullOrWhiteSpace(host) ? "HNMO" : host;
+        var title = isVi
+            ? "Không kết nối được tới Trang Quản Trị HNMO"
+            : "Cannot Reach HNMO Admin Panel";
+        var detail = isVi
+            ? $"Không thể mở Trang Quản Trị tại {targetHost}. Hãy kiểm tra HNMO và Tailscale đang chạy trên máy chủ đó, rồi bấm Tải lại."
+            : $"Could not reach the HNMO Admin Panel at {targetHost}. Make sure HNMO and Tailscale are running on that computer, then click Reload.";
+        if (!string.IsNullOrWhiteSpace(errorCode))
+        {
+            detail += $"\r\n({errorCode})";
+        }
+        _overlayTitleLabel.Text = title;
+        _overlayDetailLabel.Text = detail;
+        _overlayBrowserButton.Visible = _pairedAdminPanelUri is not null;
+        _overlayPanel.Visible = true;
+        _overlayPanel.BringToFront();
+        _statusKind = StatusDisplayKind.Custom;
+        _customStatusText = title;
+        ApplyStatusText();
+    }
+
+    internal async Task ToggleAdminPanelAsync()
+    {
+        if (IsDisposed) return;
+        if (_viewingAdminPanel && _configuredDashboardUri is not null)
+        {
+            await NavigateToDashboardAsync(_configuredDashboardUri.AbsoluteUri, _configuredDashboardUri.AbsoluteUri);
+            return;
+        }
+
+        if (_pairedAdminPanelUri is null)
+        {
+            _viewingAdminPanel = true;
+            ApplyLocalization();
+            var isVi = _language == HvrUiLanguage.Vi;
+            _overlayTitleLabel.Text = isVi
+                ? "Trang Quản Trị HNMO chưa sẵn sàng"
+                : "HNMO Admin Panel Not Paired Yet";
+            _overlayDetailLabel.Text = isVi
+                ? "Hãy ghép nối HVR với máy chủ HNMO qua mạng riêng Tailscale trước. Trang Quản Trị dùng đăng nhập riêng và không lưu mật khẩu trên HVR."
+                : "Pair HVR with an HNMO server over Tailscale first. The Admin Panel uses its own independent login and never stores passwords in HVR.";
+            _overlayBrowserButton.Visible = false;
+            _overlayPanel.Visible = true;
+            _overlayPanel.BringToFront();
+            return;
+        }
+
+        _viewingAdminPanel = true;
+        _currentTargetUrl = _pairedAdminPanelUri.AbsoluteUri;
+        ApplyLocalization();
+        await EnsureWebViewReadyAsync().ConfigureAwait(true);
+        if (IsDisposed || _webView.CoreWebView2 is null) return;
+        _overlayPanel.Visible = false;
+        _webView.CoreWebView2.Navigate(_pairedAdminPanelUri.AbsoluteUri);
+    }
+
+    internal static bool IsAllowedInAppNavigation(Uri targetUri, Uri? configuredDashboardUri, Uri? pairedAdminPanelUri = null)
     {
         if (targetUri is null || !targetUri.IsAbsoluteUri)
         {
@@ -793,17 +924,22 @@ internal sealed class HvrMainWindow : Form
 
         if (string.Equals(targetUri.Scheme, "blob", StringComparison.OrdinalIgnoreCase))
         {
-            return configuredDashboardUri is not null &&
-                   Uri.TryCreate(targetUri.AbsolutePath, UriKind.Absolute, out var innerUri) &&
-                   IsSameAppOrigin(innerUri, configuredDashboardUri);
+            return Uri.TryCreate(targetUri.AbsolutePath, UriKind.Absolute, out var innerUri) &&
+                   ((configuredDashboardUri is not null && IsSameAppOrigin(innerUri, configuredDashboardUri)) ||
+                    (pairedAdminPanelUri is not null && IsSameAppOrigin(innerUri, pairedAdminPanelUri)));
         }
 
-        if (configuredDashboardUri is null)
+        if (configuredDashboardUri is not null && IsSameAppOrigin(targetUri, configuredDashboardUri))
         {
-            return false;
+            return true;
         }
 
-        return IsSameAppOrigin(targetUri, configuredDashboardUri);
+        if (pairedAdminPanelUri is not null && IsSameAppOrigin(targetUri, pairedAdminPanelUri))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -870,6 +1006,9 @@ internal sealed class HvrMainWindow : Form
         _reloadButton.Text = isVi ? "↻ Tải lại" : "↻ Reload";
         _keysButton.Text = isVi ? "Khóa SSH" : "SSH Keys";
         _settingsButton.Text = isVi ? "Cài đặt" : "Settings";
+        _adminPanelButton.Text = _viewingAdminPanel
+            ? (isVi ? "← Bảng HVR" : "← HVR Console")
+            : (isVi ? "Quản trị HNMO" : "Admin Panel");
         _browserButton.Text = isVi ? "↗ Mở trình duyệt" : "↗ Open in Browser";
         _languageButton.Text = isVi ? "VI / EN" : "EN / VI";
 
@@ -877,6 +1016,7 @@ internal sealed class HvrMainWindow : Form
         _toolTip.SetToolTip(_reloadButton, isVi ? "Tải lại giao diện HVR" : "Reload HVR console");
         _toolTip.SetToolTip(_keysButton, isVi ? "Quản lý khóa SSH lưu cục bộ (Windows DPAPI)" : "Manage local DPAPI-protected SSH keys");
         _toolTip.SetToolTip(_settingsButton, isVi ? "Pairing Token, Origins & cài đặt kết nối" : "Pairing Token, Origins & connection settings");
+        _toolTip.SetToolTip(_adminPanelButton, isVi ? "Mở Trang Quản Trị HNMO ngay trong cửa sổ HVR (không lưu mật khẩu)" : "Open paired HNMO Admin Panel inside HVR (no stored password)");
         _toolTip.SetToolTip(_browserButton, isVi ? "Mở bảng điều khiển trong trình duyệt mặc định" : "Open console in your default browser");
         _toolTip.SetToolTip(_languageButton, isVi ? "Chuyển ngôn ngữ thanh công cụ (VI / EN)" : "Switch toolbar language (EN / VI)");
 

@@ -849,7 +849,7 @@ export function SimpleHnmoView({
                       rel="noopener noreferrer"
                       className="sm-btn sm-btn-primary"
                     >
-                      🌐 {bi('Mở trang quản trị', 'Open Admin Panel')}
+                      🌐 {bi('Mở Trang Quản Trị HNMO (Đăng nhập riêng)', 'Open HNMO Admin Panel (Own Login)')}
                     </a>
                   )}
                   {canSafe && (
