@@ -1,4 +1,6 @@
+import { createReadStream } from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type Response } from 'express';
 import {
@@ -15,6 +17,7 @@ import {
   HnmoBridgeError,
   type HnmoRealmAction,
 } from '../services/hnmoBridge.js';
+import { exportAndStoreEncryptedBackup } from '../services/hnmoEncryptedBackup.js';
 import {
   asyncRoute,
   getParam,
@@ -314,6 +317,12 @@ export function createHnmoRouter(services: AppServices): Router {
         allowedTailnetSuffix: services.config.tailnetSuffix,
       });
 
+      const updatedLink =
+        services.repos.hnmoLinks.updateEncryptedBackupConfig(instance.id, {
+          nightlyEnabled: true,
+          ...(redeemed.backupKeyId ? { keyId: redeemed.backupKeyId } : {}),
+        }) ?? link;
+
       services.repos.audit.log({
         actorUserId: auth.user.id,
         actorLoginName: auth.user.loginName,
@@ -332,13 +341,15 @@ export function createHnmoRouter(services: AppServices): Router {
       });
 
       res.json({
-        link,
+        link: updatedLink,
         device: {
           deviceId: redeemed.deviceId,
           name: redeemed.name,
           role: redeemed.role,
           createdUtc: redeemed.createdUtc,
         },
+        ...(redeemed.recoveryKey ? { recoveryKey: redeemed.recoveryKey } : {}),
+        ...(redeemed.backupKeyId ? { backupKeyId: redeemed.backupKeyId } : {}),
       });
     } catch (err) {
       services.repos.audit.log({
@@ -1172,6 +1183,159 @@ export function createHnmoRouter(services: AppServices): Router {
       } catch (err) {
         handleBridgeError(res, err);
       }
+    }),
+  );
+
+  router.get(
+    '/:instanceId/encrypted-backups',
+    requireAuth(services),
+    requireRole(services, 'fleet:read'),
+    asyncRoute((req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const link = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+      if (!link) {
+        res.status(404).json({ error: 'No HNMO Bridge link configured for this instance.' });
+        return;
+      }
+      const backups = services.repos.hnmoLinks
+        .listEncryptedBackups(instanceId)
+        .map(({ storedPath: _stored, ...entry }) => entry);
+      res.json({
+        status: link.encryptedBackup ?? null,
+        backups,
+      });
+    }),
+  );
+
+  router.post(
+    '/:instanceId/encrypted-backup',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_safe'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const instanceId = getParam(req, 'instanceId');
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+
+      const dataDir = services.config.dataDir;
+      if (!dataDir || dataDir === 'memory') {
+        res.status(400).json({ error: 'Persistent dataDir is required to store encrypted backups.' });
+        return;
+      }
+
+      try {
+        const result = await exportAndStoreEncryptedBackup({
+          instanceId,
+          target: resolved.target,
+          hnmoBridge: services.hnmoBridge,
+          hnmoLinks: services.repos.hnmoLinks,
+          backupsRootDir: path.join(dataDir, 'hnmo-backups'),
+          hostNames: [resolved.instance.displayName, resolved.instance.tailscaleHostname],
+        });
+        const updatedLink = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+
+        services.repos.audit.log({
+          actorUserId: auth.user.id,
+          actorLoginName: auth.user.loginName,
+          actorRole: auth.user.role,
+          sourceIp: auth.sourceIp,
+          operation: 'hnmo:encrypted_backup_export',
+          targetType: 'hnmo_link',
+          targetId: instanceId,
+          outcome: 'success',
+          details: {
+            fileName: result.entry.fileName,
+            sha256: result.entry.sha256,
+            prunedCount: result.prunedCount,
+          },
+        });
+
+        res.json({
+          ok: true,
+          entry: result.entry,
+          prunedCount: result.prunedCount,
+          link: updatedLink,
+        });
+      } catch (err) {
+        handleBridgeError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/:instanceId/encrypted-backup-config',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute((req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const instanceId = getParam(req, 'instanceId');
+      const link = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+      if (!link) {
+        res.status(404).json({ error: 'No HNMO Bridge link configured for this instance.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        nightlyEnabled?: unknown;
+        recoveryKeyConfirmed?: unknown;
+      };
+      if (body.nightlyEnabled !== undefined && typeof body.nightlyEnabled !== 'boolean') {
+        res.status(400).json({ error: 'nightlyEnabled must be a boolean.' });
+        return;
+      }
+      if (
+        body.recoveryKeyConfirmed !== undefined &&
+        typeof body.recoveryKeyConfirmed !== 'boolean'
+      ) {
+        res.status(400).json({ error: 'recoveryKeyConfirmed must be a boolean.' });
+        return;
+      }
+
+      const updated = services.repos.hnmoLinks.updateEncryptedBackupConfig(instanceId, {
+        ...(typeof body.nightlyEnabled === 'boolean'
+          ? { nightlyEnabled: body.nightlyEnabled }
+          : {}),
+        ...(body.recoveryKeyConfirmed === true ? { recoveryKeyConfirmed: true } : {}),
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo:encrypted_backup_config',
+        targetType: 'hnmo_link',
+        targetId: instanceId,
+        outcome: 'success',
+        details: {
+          nightlyEnabled: updated?.encryptedBackup?.nightlyEnabled,
+          recoveryKeyConfirmed: Boolean(updated?.encryptedBackup?.recoveryKeyConfirmedAt),
+        },
+      });
+
+      res.json({ ok: true, link: updated });
+    }),
+  );
+
+  router.get(
+    '/:instanceId/encrypted-backups/:backupId/download',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_destructive'),
+    asyncRoute(async (req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const backupId = getParam(req, 'backupId');
+      const record = services.repos.hnmoLinks.getEncryptedBackupRecord(instanceId, backupId);
+      if (!record) {
+        res.status(404).json({ error: 'Encrypted backup not found.' });
+        return;
+      }
+
+      const safeAttachmentName =
+        record.fileName.replace(/["\\\r\n\x00-\x1f\x7f]/g, '') || 'hnmo-backup.enc';
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeAttachmentName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      await pipeline(createReadStream(record.storedPath), res);
     }),
   );
 

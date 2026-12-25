@@ -30,6 +30,8 @@ import {
   type HelperSshTicketResponse,
   type HnmoConnectionCheckResult,
   type HnmoControlStatus,
+  type HnmoEncryptedBackupEntry,
+  type HnmoEncryptedBackupStatus,
   type HnmoLinkSummary,
   type HubLinkedServerSummary,
   type HvrUpdateStatus,
@@ -1198,7 +1200,12 @@ export function createApiClient(options: ApiClientOptions = {}) {
       instanceId: string,
       input: { bridgeBaseUrl: string; pairingCode: string; deviceName?: string; enabled?: boolean },
       stepUp: StepUpProof,
-    ): Promise<{ link: HnmoLinkSummary; device?: unknown }> {
+    ): Promise<{
+      link: HnmoLinkSummary;
+      device?: unknown;
+      recoveryKey?: string | null;
+      backupKeyId?: string | null;
+    }> {
       const { data } = await request<unknown>(`/api/hnmo/${encodeURIComponent(instanceId)}/pair`, {
         method: 'POST',
         body: { ...input, stepUp },
@@ -1207,6 +1214,8 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return {
         link: (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary),
         device: rec?.device,
+        recoveryKey: typeof rec?.recoveryKey === 'string' ? rec.recoveryKey : null,
+        backupKeyId: typeof rec?.backupKeyId === 'string' ? rec.backupKeyId : null,
       };
     },
 
@@ -1349,6 +1358,49 @@ export function createApiClient(options: ApiClientOptions = {}) {
         {
           method: 'POST',
           body: { scope },
+        },
+      );
+      return data;
+    },
+
+    async listEncryptedHnmoBackups(instanceId: string): Promise<{
+      status: HnmoEncryptedBackupStatus | null;
+      backups: HnmoEncryptedBackupEntry[];
+    }> {
+      const { data } = await request<{
+        status: HnmoEncryptedBackupStatus | null;
+        backups: HnmoEncryptedBackupEntry[];
+      }>(`/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backups`);
+      return data;
+    },
+
+    async triggerEncryptedHnmoBackup(instanceId: string): Promise<{
+      ok: boolean;
+      entry: HnmoEncryptedBackupEntry;
+      prunedCount: number;
+      link?: HnmoLinkSummary | null;
+    }> {
+      const { data } = await request<{
+        ok: boolean;
+        entry: HnmoEncryptedBackupEntry;
+        prunedCount: number;
+        link?: HnmoLinkSummary | null;
+      }>(`/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backup`, {
+        method: 'POST',
+        body: {},
+      });
+      return data;
+    },
+
+    async updateEncryptedHnmoBackupConfig(
+      instanceId: string,
+      input: { nightlyEnabled?: boolean; recoveryKeyConfirmed?: boolean },
+    ): Promise<{ ok: boolean; link?: HnmoLinkSummary | null }> {
+      const { data } = await request<{ ok: boolean; link?: HnmoLinkSummary | null }>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backup-config`,
+        {
+          method: 'POST',
+          body: input,
         },
       );
       return data;

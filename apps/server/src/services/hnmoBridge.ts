@@ -1,3 +1,4 @@
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
   extractHnmoPairingCode,
@@ -1074,6 +1075,8 @@ export class HnmoBridgeClient {
         role: 'Administrator',
         token: `mock-bearer-${code.toLowerCase()}`,
         createdUtc: new Date().toISOString(),
+        recoveryKey: `HNMO-REC-MOCK-${code.toUpperCase()}`,
+        backupKeyId: 'mock-key-1',
       };
     }
 
@@ -1125,6 +1128,12 @@ export class HnmoBridgeClient {
         typeof rec.createdUtc === 'string' && rec.createdUtc.trim()
           ? rec.createdUtc
           : new Date().toISOString(),
+      ...(typeof rec.recoveryKey === 'string' && rec.recoveryKey.trim()
+        ? { recoveryKey: rec.recoveryKey.trim() }
+        : {}),
+      ...(typeof rec.backupKeyId === 'string' && rec.backupKeyId.trim()
+        ? { backupKeyId: rec.backupKeyId.trim() }
+        : {}),
     };
   }
 
@@ -2057,5 +2066,143 @@ export class HnmoBridgeClient {
       '/api/control/v2/autostart',
       { enabled: Boolean(enabled) },
     );
+  }
+
+  /**
+   * Streams an archive already encrypted on HNMO (`POST /api/control/v2/backups/encrypted-export`).
+   * The encryption key never leaves HNMO / the owner's recovery copy, and headers do not name the host.
+   */
+  async openEncryptedBackupStream(
+    target: HnmoBridgeTarget,
+    opts: { keyId?: string } = {},
+    abortSignal?: AbortSignal,
+  ): Promise<{
+    stream: Readable;
+    fileName: string;
+    sha256: string | null;
+    contentLength: number | null;
+    createdUtc: string;
+    keyId: string | null;
+  }> {
+    const path = '/api/control/v2/backups/encrypted-export';
+    const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
+    const token = (target.bearerToken ?? target.hostToken ?? '').trim();
+    if (!token) {
+      throw new HnmoBridgeError('INVALID_ARGUMENT', 'HNMO Bridge bearer token is required.', path);
+    }
+    const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
+    const nowIso = new Date().toISOString();
+    const compactTs = nowIso.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+
+    if (useMock) {
+      const keyMaterial = createHash('sha256')
+        .update(opts.keyId || 'mock-key-1', 'utf8')
+        .digest();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', keyMaterial, iv);
+      const plaintext = Buffer.from(
+        JSON.stringify({ kind: 'hnmo-mock-backup', createdUtc: nowIso }),
+        'utf8',
+      );
+      const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const encryptedBuf = Buffer.concat([
+        Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+        iv,
+        tag,
+        ciphertext,
+      ]);
+      const sha256 = createHash('sha256').update(encryptedBuf).digest('hex');
+      const fileName = `hnmo-enc-${compactTs}-${randomBytes(3).toString('hex')}.enc`;
+      return {
+        stream: Readable.from([encryptedBuf]),
+        fileName,
+        sha256,
+        contentLength: encryptedBuf.byteLength,
+        createdUtc: nowIso,
+        keyId: opts.keyId ?? 'mock-key-1',
+      };
+    }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        controller.abort();
+      } else {
+        abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref?.();
+
+    try {
+      const fetchImpl = this.customFetch ?? fetch;
+      const response = await fetchImpl(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/octet-stream, application/json',
+        },
+        body: JSON.stringify(opts.keyId ? { keyId: opts.keyId } : {}),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const rawText = await response.text().catch(() => '');
+        let parsed: unknown = null;
+        if (rawText.trim()) {
+          try {
+            parsed = JSON.parse(rawText) as unknown;
+          } catch {
+            parsed = null;
+          }
+        }
+        throw this.buildHttpError(path, response.status, parsed, rawText);
+      }
+
+      if (!response.body) {
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export returned an empty body.',
+          path,
+          response.status,
+        );
+      }
+
+      const headerName = response.headers.get('x-backup-filename')?.trim() ?? '';
+      const cleanHeaderName = headerName.replace(/[^a-zA-Z0-9._-]/g, '');
+      const fileName =
+        cleanHeaderName && cleanHeaderName.endsWith('.enc')
+          ? cleanHeaderName
+          : `hnmo-enc-${compactTs}-${randomBytes(3).toString('hex')}.enc`;
+      const sha256Header = response.headers.get('x-backup-sha256')?.trim().toLowerCase() ?? null;
+      const sizeHeader = response.headers.get('x-backup-size-bytes')?.trim() ?? '';
+      const contentLength =
+        /^\d+$/.test(sizeHeader) ? Number(sizeHeader) : null;
+      const createdUtc =
+        response.headers.get('x-backup-created-utc')?.trim() || nowIso;
+
+      const stream = Readable.fromWeb(
+        response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+      );
+
+      return {
+        stream,
+        fileName,
+        sha256: sha256Header && /^[0-9a-f]{64}$/.test(sha256Header) ? sha256Header : null,
+        contentLength,
+        createdUtc,
+        keyId: opts.keyId ?? null,
+      };
+    } finally {
+      clearTimeout(timer);
+      if (abortSignal) {
+        abortSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   }
 }

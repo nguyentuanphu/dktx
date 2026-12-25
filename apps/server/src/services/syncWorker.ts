@@ -17,6 +17,7 @@ import type { OciSigningCredentials } from '../oci/signer.js';
 import type { AuditLogInput, AuditLogger } from '../security/audit.js';
 import type { AlertEngine } from './alertEngine.js';
 import type { HnmoBridgeClient } from './hnmoBridge.js';
+import { runNightlyEncryptedBackupsIfDue } from './hnmoEncryptedBackup.js';
 
 export interface SyncWorkerRepositories {
   oracleAccounts: Pick<
@@ -50,6 +51,7 @@ export interface SyncWorkerAuditLogger {
 
 export interface SyncWorkerOptions {
   providerFactory?: (mode: OracleProviderMode) => Pick<IOciProvider, 'syncAccount'>;
+  backupsRootDir?: string;
 }
 
 export interface SyncAccountResult {
@@ -85,6 +87,7 @@ export class SyncWorker {
   private readonly providerFactory: (
     mode: OracleProviderMode,
   ) => Pick<IOciProvider, 'syncAccount'>;
+  private readonly backupsRootDir: string | null;
 
   private timer: NodeJS.Timeout | null = null;
   private allSyncInFlight: Promise<SyncAllResult> | null = null;
@@ -104,6 +107,7 @@ export class SyncWorker {
     this.auditLogger = auditLogger;
     this.intervalMs = Math.max(1_000, Math.floor(intervalMs));
     this.providerFactory = options.providerFactory ?? createOciProvider;
+    this.backupsRootDir = options.backupsRootDir ?? null;
   }
 
   private safeAudit(input: AuditLogInput): void {
@@ -508,6 +512,22 @@ export class SyncWorker {
 
       const succeeded = results.filter((r) => r.ok).length;
       const failed = results.length - succeeded;
+
+      if (
+        this.backupsRootDir &&
+        'listLinks' in this.repos.hnmoLinks &&
+        typeof this.repos.hnmoLinks.listLinks === 'function'
+      ) {
+        await runNightlyEncryptedBackupsIfDue({
+          hnmoBridge: this.hnmoBridge,
+          hnmoLinks: this.repos.hnmoLinks as DktxRepositories['hnmoLinks'],
+          instances: this.repos.instances,
+          oracleAccounts: this.repos.oracleAccounts,
+          backupsRootDir: this.backupsRootDir,
+        }).catch(() => {
+          // Nightly backup failures are isolated per link and recorded in last_encrypted_backup_error.
+        });
+      }
 
       return {
         startedAt,

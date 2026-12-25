@@ -783,6 +783,9 @@ export interface HnmoPairingRedeemResult {
   role: ControlV2DeviceRole;
   token: string;
   createdUtc: string;
+  /** Optional one-time backup recovery key returned once at pairing (never stored on HVR). */
+  recoveryKey?: string | null;
+  backupKeyId?: string | null;
 }
 
 // Normalized HNMO control status summary persisted per link
@@ -881,6 +884,27 @@ export interface HnmoControlStatus {
   faults?: HnmoFaultEntry[];
 }
 
+export interface HnmoEncryptedBackupEntry {
+  id: string;
+  instanceId: string;
+  fileName: string;
+  sha256: string;
+  sizeBytes: number;
+  createdUtc: string;
+  keyId?: string | null;
+}
+
+export interface HnmoEncryptedBackupStatus {
+  nightlyEnabled: boolean;
+  keyId?: string | null;
+  recoveryKeyConfirmedAt?: string | null;
+  lastBackupAt?: string | null;
+  lastBackupSha256?: string | null;
+  lastError?: string | null;
+  retainedCount: number;
+  maxRetained: number;
+}
+
 export interface HnmoLinkSummary {
   instanceId: string;
   bridgeBaseUrl: string;
@@ -896,6 +920,7 @@ export interface HnmoLinkSummary {
   lastPolledAt: string | null;
   lastStatus: HnmoControlStatus | null;
   lastError: string | null;
+  encryptedBackup?: HnmoEncryptedBackupStatus;
 }
 
 // Windows Helper local loopback & dktx:// URI contract

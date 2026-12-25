@@ -7,6 +7,7 @@ import {
   type ControlV2BackupEntry,
   type ControlV2PlayerEntry,
   type HnmoConnectionCheckResult,
+  type HnmoEncryptedBackupEntry,
   type HnmoLinkSummary,
   type StepUpProof,
   type UserProfile,
@@ -146,6 +147,9 @@ export function SimpleHnmoView({
   const [kickRealm, setKickRealm] = useState('s6');
   const [kickPlayerName, setKickPlayerName] = useState('');
   const [broadcastText, setBroadcastText] = useState('');
+  const [oneTimeRecoveryKey, setOneTimeRecoveryKey] = useState<string | null>(null);
+  const [encBackups, setEncBackups] = useState<HnmoEncryptedBackupEntry[] | null>(null);
+  const [encBackupBusy, setEncBackupBusy] = useState(false);
 
   const [pendingAction, setPendingAction] = useState<PendingHnmoAction | null>(null);
   const [stepUpBusy, setStepUpBusy] = useState(false);
@@ -283,7 +287,7 @@ export function SimpleHnmoView({
     try {
       if (pendingAction.kind === 'pair') {
         setNeedsGoogleHost(false);
-        await api.pairHnmo(
+        const pairResult = await api.pairHnmo(
           selectedInstance.id,
           {
             bridgeBaseUrl: pendingAction.bridgeBaseUrl,
@@ -293,6 +297,9 @@ export function SimpleHnmoView({
           },
           proof,
         );
+        if (pairResult.recoveryKey) {
+          setOneTimeRecoveryKey(pairResult.recoveryKey);
+        }
         setPairingCode('');
         setBanner(
           bi(
@@ -396,6 +403,68 @@ export function SimpleHnmoView({
     }
   };
 
+  const handleTriggerEncryptedBackup = async () => {
+    if (!selectedInstance) return;
+    setEncBackupBusy(true);
+    setError(null);
+    try {
+      const res = await api.triggerEncryptedHnmoBackup(selectedInstance.id);
+      setBanner(
+        bi(
+          `Đã lưu bản sao lưu mã hóa: ${res.entry.fileName}`,
+          `Stored encrypted backup: ${res.entry.fileName}`,
+        ),
+      );
+      const listed = await api.listEncryptedHnmoBackups(selectedInstance.id);
+      setEncBackups(listed.backups);
+      await onRefreshLinks();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setEncBackupBusy(false);
+    }
+  };
+
+  const handleConfirmRecoveryKey = async () => {
+    if (!selectedInstance) return;
+    setEncBackupBusy(true);
+    setError(null);
+    try {
+      await api.updateEncryptedHnmoBackupConfig(selectedInstance.id, {
+        recoveryKeyConfirmed: true,
+      });
+      setOneTimeRecoveryKey(null);
+      setBanner(
+        bi(
+          'Đã xác nhận bạn đã lưu khóa khôi phục.',
+          'Confirmed recovery key has been saved.',
+        ),
+      );
+      await onRefreshLinks();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setEncBackupBusy(false);
+    }
+  };
+
+  const handleToggleNightlyEncryptedBackup = async () => {
+    if (!selectedInstance || !selectedLink) return;
+    const next = !(selectedLink.encryptedBackup?.nightlyEnabled ?? true);
+    setEncBackupBusy(true);
+    setError(null);
+    try {
+      await api.updateEncryptedHnmoBackupConfig(selectedInstance.id, {
+        nightlyEnabled: next,
+      });
+      await onRefreshLinks();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setEncBackupBusy(false);
+    }
+  };
+
   return (
     <div className="sm-page">
       <div className="sm-page-head">
@@ -418,6 +487,39 @@ export function SimpleHnmoView({
       />
 
       {banner && <div className="sm-safe-note">✓ {banner}</div>}
+      {oneTimeRecoveryKey && selectedInstance && (
+        <section className="sm-card" role="alert">
+          <strong style={{ fontSize: 15 }}>
+            🔐 {bi('Khóa khôi phục sao lưu (chỉ hiện 1 lần)', 'One-Time Backup Recovery Key')}
+          </strong>
+          <p className="dktx-hint" style={{ margin: '4px 0' }}>
+            {bi(
+              'Khóa này không được lưu trên máy nhận. Hãy sao chép và cất giữ an toàn ngay bây giờ để khôi phục bản sao lưu mã hóa.',
+              'This key is never stored on the receiving server. Copy and save it safely now to restore encrypted backups.',
+            )}
+          </p>
+          <div className="dktx-mono" style={{ padding: 10, borderRadius: 8, background: 'var(--bg-input)', wordBreak: 'break-all' }}>
+            {oneTimeRecoveryKey}
+          </div>
+          <div className="sm-btn-grid-2" style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className="sm-btn"
+              onClick={() => void navigator.clipboard?.writeText(oneTimeRecoveryKey)}
+            >
+              📋 {bi('Sao chép khóa', 'Copy key')}
+            </button>
+            <button
+              type="button"
+              className="sm-btn sm-btn-primary"
+              disabled={encBackupBusy}
+              onClick={() => void handleConfirmRecoveryKey()}
+            >
+              ✓ {bi('Tôi đã lưu khóa này', 'I saved this key')}
+            </button>
+          </div>
+        </section>
+      )}
       {needsGoogleHost ? (
         <section className="sm-card" role="alert">
           <div style={{ fontWeight: 700, fontSize: 15 }}>
@@ -966,6 +1068,83 @@ export function SimpleHnmoView({
                     🔒 {bi('Khóa khẩn cấp (Dừng toàn bộ cụm game)', 'Emergency Lock')}
                   </button>
                 )}
+
+                {/* Nightly Encrypted Backup to Paired Machine (Keep Last 7) */}
+                <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 13.5 }}>
+                      🔐 {bi('Sao lưu mã hóa hằng đêm (giữ 7 bản)', 'Nightly Encrypted Backup (keep 7)')}
+                    </strong>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        className={`sm-chip-btn${selectedLink.encryptedBackup?.nightlyEnabled !== false ? ' active' : ''}`}
+                        disabled={encBackupBusy}
+                        onClick={() => void handleToggleNightlyEncryptedBackup()}
+                      >
+                        {selectedLink.encryptedBackup?.nightlyEnabled !== false
+                          ? bi('✓ Tự động mỗi đêm', '✓ Nightly ON')
+                          : bi('Đang tắt', 'Nightly OFF')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="dktx-hint">
+                    {bi('Bản mã hóa gần nhất:', 'Last encrypted copy:')}{' '}
+                    <strong>
+                      {selectedLink.encryptedBackup?.lastBackupAt
+                        ? formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt)
+                        : bi('Chưa có', 'None yet')}
+                    </strong>{' '}
+                    · {selectedLink.encryptedBackup?.retainedCount ?? 0}/7 ·{' '}
+                    {selectedLink.encryptedBackup?.recoveryKeyConfirmedAt
+                      ? bi('✓ Đã xác nhận khóa khôi phục', '✓ Recovery key confirmed')
+                      : bi('⚠ Chưa xác nhận khóa khôi phục', '⚠ Recovery key not confirmed')}
+                  </div>
+                  {selectedLink.encryptedBackup?.lastError && (
+                    <div className="dktx-alert-banner dktx-alert-warning">
+                      {selectedLink.encryptedBackup.lastError}
+                    </div>
+                  )}
+                  <div className="sm-btn-grid-2">
+                    {canSafe && (
+                      <button
+                        type="button"
+                        className="sm-btn"
+                        disabled={encBackupBusy}
+                        onClick={() => void handleTriggerEncryptedBackup()}
+                      >
+                        🔐 {encBackupBusy ? '…' : bi('Sao lưu mã hóa ngay', 'Encrypted backup now')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      onClick={() => {
+                        if (encBackups) {
+                          setEncBackups(null);
+                        } else if (selectedInstance) {
+                          void api.listEncryptedHnmoBackups(selectedInstance.id).then((r) => setEncBackups(r.backups));
+                        }
+                      }}
+                    >
+                      🗂 {encBackups ? bi('Ẩn 7 bản mã hóa', 'Hide encrypted copies') : bi('Xem các bản mã hóa', 'View encrypted copies')}
+                    </button>
+                  </div>
+                  {encBackups && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                      {encBackups.length === 0 ? (
+                        <div className="dktx-hint">{bi('Chưa có bản sao lưu mã hóa nào.', 'No encrypted copies yet.')}</div>
+                      ) : (
+                        encBackups.map((b) => (
+                          <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                            <span className="dktx-mono">{b.fileName}</span>
+                            <span className="dktx-hint">{formatShortTimestamp(b.createdUtc)}</span>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
 
                 {/* Connection Check & Test from Outside */}
                 <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

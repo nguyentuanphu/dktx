@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import test from 'node:test';
@@ -30,6 +33,11 @@ import {
   HnmoBridgeClient,
   HnmoBridgeError,
 } from '../src/services/hnmoBridge.js';
+import {
+  decryptHnmoEncryptedPayload,
+  exportAndStoreEncryptedBackup,
+  runNightlyEncryptedBackupsIfDue,
+} from '../src/services/hnmoEncryptedBackup.js';
 import { SafetyLockManager } from '../src/services/safetyLock.js';
 import { HelperSshTicketService } from '../src/services/helperTicket.js';
 import {
@@ -1946,4 +1954,158 @@ test('HnmoBridgeClient PR 2: supports theme sync (without mutating brand), crash
   assert.equal(st.crashState?.reasonCode, 'DB_START_FAILED');
   assert.equal(st.faults?.length, 1);
   assert.equal(st.faults?.[0]?.reasonCode, 'PORT_BLOCKED');
+});
+
+test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never stores key, and restores byte-for-byte with recovery key', async () => {
+  const { db, repos } = createTestRepos();
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-pr3-enc-'));
+  try {
+    const acc = repos.oracleAccounts.createAccount({
+      label: 'PR3 Account',
+      providerMode: 'sandbox_mock',
+      homeRegion: 'ap-singapore-1',
+      regions: ['ap-singapore-1'],
+      privilegeMode: 'operator',
+      tenancyOcid: 'ocid1.tenancy.oc1..mockpr3',
+      userOcid: 'ocid1.user.oc1..mockpr3',
+      keyFingerprint: 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99',
+    });
+    const inst = repos.instances.upsertInstance({
+      oracleAccountId: acc.id,
+      ociInstanceId: 'ocid1.instance.oc1.sin.pr3',
+      displayName: 'sg-a1-secret-host',
+      region: 'ap-singapore-1',
+      compartmentId: 'ocid1.compartment.oc1..pr3',
+      lifecycleState: 'RUNNING',
+      shape: 'VM.Standard.A1.Flex',
+      ocpus: 4,
+      memoryGb: 24,
+      publicIp: null,
+      privateIp: '10.0.0.10',
+      tailscaleIp: '100.64.0.10',
+      tailscaleHostname: 'sg-a1-secret-host.tailnet.ts.net',
+      osName: 'Windows',
+    });
+    repos.hnmoLinks.upsertPairedLink({
+      instanceId: inst.id,
+      bridgeBaseUrl: 'http://100.64.0.10:8080',
+      bearerToken: 'tok-pr3',
+      pairedDeviceId: 'dev-pr3',
+      pairedDeviceName: 'HVR',
+      pairedRole: 'Administrator',
+    });
+
+    // Recovery key exists ONLY on HNMO / owner's offline copy — NEVER passed to HVR!
+    const recoveryKey = `HNMO-REC-${randomBytes(16).toString('hex')}`;
+    const originalPlaintext = Buffer.from(
+      JSON.stringify({
+        secretDatabaseDump: 'CREATE TABLE Character (Name TEXT); INSERT INTO Character VALUES ("Hero1");',
+        realm: 's6',
+      }),
+      'utf8',
+    );
+
+    let seq = 0;
+    const bridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        seq += 1;
+        const iv = randomBytes(12);
+        const aesKey = createHash('sha256').update(recoveryKey, 'utf8').digest();
+        const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
+        const ciphertext = Buffer.concat([cipher.update(originalPlaintext), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        const encryptedPayload = Buffer.concat([
+          Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+          iv,
+          tag,
+          ciphertext,
+        ]);
+        const sha256 = createHash('sha256').update(encryptedPayload).digest('hex');
+        const createdUtc = new Date(Date.UTC(2026, 11, 25, 1, seq, 0)).toISOString();
+
+        return new Response(encryptedPayload, {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            // Intentionally include host name in header to verify HVR strips/anonymizes it!
+            'x-backup-filename': `sg-a1-secret-host-backup-${seq}.enc`,
+            'x-backup-sha256': sha256,
+            'x-backup-size-bytes': String(encryptedPayload.byteLength),
+            'x-backup-created-utc': createdUtc,
+          },
+        });
+      },
+    });
+
+    const target = {
+      bridgeBaseUrl: 'http://100.64.0.10:8080',
+      bearerToken: 'tok-pr3',
+      mockMode: false,
+    };
+
+    // Export 9 backups -> retention must prune oldest 2 and keep last 7
+    let lastPruned = 0;
+    for (let i = 0; i < 9; i += 1) {
+      const res = await exportAndStoreEncryptedBackup({
+        instanceId: inst.id,
+        target,
+        hnmoBridge: bridge,
+        hnmoLinks: repos.hnmoLinks,
+        backupsRootDir: tmpDir,
+        hostNames: [inst.displayName, inst.tailscaleHostname],
+      });
+      lastPruned = res.prunedCount;
+    }
+    assert.equal(lastPruned, 1);
+
+    const retained = repos.hnmoLinks.listEncryptedBackups(inst.id);
+    assert.equal(retained.length, 7);
+
+    // Filenames on disk must NOT name the host, and only 7 files exist on disk
+    const instanceBackupDir = join(tmpDir, inst.id.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    const diskFiles = readdirSync(instanceBackupDir);
+    assert.equal(diskFiles.length, 7);
+    for (const f of diskFiles) {
+      assert.equal(f.toLowerCase().includes('sg-a1-secret-host'), false);
+    }
+
+    // Stored file is encrypted ciphertext (no plaintext leak, no recoveryKey stored)
+    const newest = retained[0]!;
+    const diskBytes = readFileSync(newest.storedPath);
+    assert.equal(diskBytes.toString('utf8').includes('secretDatabaseDump'), false);
+    assert.equal(diskBytes.toString('utf8').includes(recoveryKey), false);
+
+    // Real restore test: decrypt stored .enc file using ONLY the recovery key
+    const restored = decryptHnmoEncryptedPayload(diskBytes, recoveryKey);
+    assert.deepEqual(restored, originalPlaintext);
+
+    // Wrong recovery key fails authentication tag check
+    assert.throws(() => decryptHnmoEncryptedPayload(diskBytes, 'WRONG-RECOVERY-KEY'));
+
+    // Nightly scheduler: skips before 24h, runs after 24h
+    const skipRes = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: Date.UTC(2026, 11, 25, 2, 0, 0),
+    });
+    assert.equal(skipRes.length, 0);
+
+    const dueRes = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: Date.UTC(2026, 11, 26, 3, 0, 0),
+    });
+    assert.equal(dueRes.length, 1);
+    assert.equal(dueRes[0]?.ok, true);
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+  } finally {
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

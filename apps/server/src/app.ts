@@ -103,6 +103,12 @@ export function createApp(
     hnmoBridge,
     repos.audit,
     config.syncIntervalMs,
+    {
+      backupsRootDir:
+        config.dataDir && config.dataDir !== 'memory'
+          ? path.join(config.dataDir, 'hnmo-backups')
+          : undefined,
+    },
   );
 
   const safetyLocks = new SafetyLockManager(
