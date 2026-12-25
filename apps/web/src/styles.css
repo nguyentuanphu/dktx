@@ -1,24 +1,26 @@
 :root {
   color-scheme: dark;
-  --bg-root: #070b12;
-  --bg-surface: #0e1624;
-  --bg-surface-elevated: #142033;
-  --bg-surface-hover: #1b2b44;
-  --bg-input: #09101b;
-  --border-subtle: rgba(148, 163, 184, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.32);
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
-  --accent: #38bdf8;
-  --accent-hover: #0ea5e9;
-  --accent-soft: rgba(56, 189, 248, 0.15);
-  --success: #10b981;
-  --success-soft: rgba(16, 185, 129, 0.15);
-  --warning: #f59e0b;
-  --warning-soft: rgba(245, 158, 11, 0.15);
-  --danger: #ef4444;
-  --danger-soft: rgba(239, 68, 68, 0.16);
+  --bg-root: #111613;
+  --bg-surface: #191f1b;
+  --bg-surface-elevated: #1d251f;
+  --bg-surface-hover: #24372b;
+  --bg-input: #141a16;
+  --border-subtle: #303b32;
+  --border-strong: #6f8a77;
+  --text-primary: #edf1e9;
+  --text-secondary: #a3b1a6;
+  --text-muted: #8f9e92;
+  --accent: #9ed6ae;
+  --accent-hover: #b4e3c1;
+  --accent-soft: #24372b;
+  --btn-bg: #37483c;
+  --btn-border: #6f8a77;
+  --success: #9ed6ae;
+  --success-soft: #24372b;
+  --warning: #f1c67e;
+  --warning-soft: #3a2f21;
+  --danger: #f5a68f;
+  --danger-soft: #3c2923;
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
@@ -87,7 +89,7 @@ pre,
 .dktx-shell {
   display: flex;
   min-height: 100vh;
-  background: radial-gradient(circle at top right, rgba(56, 189, 248, 0.06), transparent 45%), var(--bg-root);
+  background: var(--bg-root);
 }
 
 .dktx-sidebar {

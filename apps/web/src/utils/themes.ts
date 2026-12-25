@@ -1,0 +1,261 @@
+export type HvrThemeId = 'green' | 'blue' | 'gold' | 'red' | 'violet';
+
+export const DEFAULT_HVR_THEME: HvrThemeId = 'green';
+
+export interface HvrThemeTokens {
+  '--bg-root': string;
+  '--bg-surface': string;
+  '--bg-surface-elevated': string;
+  '--bg-surface-hover': string;
+  '--bg-input': string;
+  '--border-subtle': string;
+  '--border-strong': string;
+  '--text-primary': string;
+  '--text-secondary': string;
+  '--text-muted': string;
+  '--accent': string;
+  '--accent-hover': string;
+  '--accent-soft': string;
+  '--btn-bg': string;
+  '--btn-border': string;
+  '--success': string;
+  '--success-soft': string;
+  '--warning': string;
+  '--warning-soft': string;
+  '--danger': string;
+  '--danger-soft': string;
+}
+
+export interface HvrThemePreset {
+  id: HvrThemeId;
+  labelVi: string;
+  labelEn: string;
+  swatchHex: string;
+  tokens: HvrThemeTokens;
+}
+
+/**
+ * Shared warning & danger colors kept constant across all themes.
+ */
+const SHARED_ALERT_TOKENS = {
+  '--success': '#9ed6ae',
+  '--success-soft': '#24372b',
+  '--warning': '#f1c67e',
+  '--warning-soft': '#3a2f21',
+  '--danger': '#f5a68f',
+  '--danger-soft': '#3c2923',
+} as const;
+
+export const HVR_THEMES: Record<HvrThemeId, HvrThemePreset> = {
+  green: {
+    id: 'green',
+    labelVi: 'Xanh rêu (Mặc định)',
+    labelEn: 'Green (Default)',
+    swatchHex: '#9ed6ae',
+    tokens: {
+      '--bg-root': '#111613',
+      '--bg-surface': '#191f1b',
+      '--bg-surface-elevated': '#1d251f',
+      '--bg-surface-hover': '#24372b',
+      '--bg-input': '#141a16',
+      '--border-subtle': '#303b32',
+      '--border-strong': '#6f8a77',
+      '--text-primary': '#edf1e9',
+      '--text-secondary': '#a3b1a6',
+      '--text-muted': '#8f9e92',
+      '--accent': '#9ed6ae',
+      '--accent-hover': '#b4e3c1',
+      '--accent-soft': '#24372b',
+      '--btn-bg': '#37483c',
+      '--btn-border': '#6f8a77',
+      ...SHARED_ALERT_TOKENS,
+    },
+  },
+  blue: {
+    id: 'blue',
+    labelVi: 'Xanh dương',
+    labelEn: 'Blue',
+    swatchHex: '#7dd3fc',
+    tokens: {
+      '--bg-root': '#070b12',
+      '--bg-surface': '#0e1624',
+      '--bg-surface-elevated': '#142033',
+      '--bg-surface-hover': '#1b2b44',
+      '--bg-input': '#09101b',
+      '--border-subtle': '#273549',
+      '--border-strong': '#5b7aa6',
+      '--text-primary': '#f1f5f9',
+      '--text-secondary': '#a5b4c8',
+      '--text-muted': '#8fa1b8',
+      '--accent': '#7dd3fc',
+      '--accent-hover': '#bae6fd',
+      '--accent-soft': '#162942',
+      '--btn-bg': '#1e3552',
+      '--btn-border': '#5b7aa6',
+      ...SHARED_ALERT_TOKENS,
+    },
+  },
+  gold: {
+    id: 'gold',
+    labelVi: 'Vàng đồng',
+    labelEn: 'Gold',
+    swatchHex: '#f1c67e',
+    tokens: {
+      '--bg-root': '#15130f',
+      '--bg-surface': '#1e1b15',
+      '--bg-surface-elevated': '#252119',
+      '--bg-surface-hover': '#332c20',
+      '--bg-input': '#171410',
+      '--border-subtle': '#3a3326',
+      '--border-strong': '#8b7752',
+      '--text-primary': '#f4efe6',
+      '--text-secondary': '#bdb29f',
+      '--text-muted': '#a79b87',
+      '--accent': '#f1c67e',
+      '--accent-hover': '#f7d8a3',
+      '--accent-soft': '#332919',
+      '--btn-bg': '#433826',
+      '--btn-border': '#8b7752',
+      ...SHARED_ALERT_TOKENS,
+    },
+  },
+  red: {
+    id: 'red',
+    labelVi: 'Đỏ trầm',
+    labelEn: 'Red',
+    swatchHex: '#f5a68f',
+    tokens: {
+      '--bg-root': '#161111',
+      '--bg-surface': '#201818',
+      '--bg-surface-elevated': '#271e1e',
+      '--bg-surface-hover': '#352525',
+      '--bg-input': '#191313',
+      '--border-subtle': '#3d2c2c',
+      '--border-strong': '#8f6666',
+      '--text-primary': '#f4eceb',
+      '--text-secondary': '#c0aaaa',
+      '--text-muted': '#aa9494',
+      '--accent': '#f5a68f',
+      '--accent-hover': '#f9c2b2',
+      '--accent-soft': '#36211d',
+      '--btn-bg': '#472d2a',
+      '--btn-border': '#8f6666',
+      ...SHARED_ALERT_TOKENS,
+    },
+  },
+  violet: {
+    id: 'violet',
+    labelVi: 'Tím',
+    labelEn: 'Violet',
+    swatchHex: '#c4b5fd',
+    tokens: {
+      '--bg-root': '#121018',
+      '--bg-surface': '#1a1724',
+      '--bg-surface-elevated': '#211d2e',
+      '--bg-surface-hover': '#2d2640',
+      '--bg-input': '#14111c',
+      '--border-subtle': '#352e4a',
+      '--border-strong': '#7b6da6',
+      '--text-primary': '#f0edf7',
+      '--text-secondary': '#b5acc9',
+      '--text-muted': '#9f96b6',
+      '--accent': '#c4b5fd',
+      '--accent-hover': '#ddd6fe',
+      '--accent-soft': '#282040',
+      '--btn-bg': '#362d52',
+      '--btn-border': '#7b6da6',
+      ...SHARED_ALERT_TOKENS,
+    },
+  },
+};
+
+export const HVR_THEME_LIST: HvrThemePreset[] = [
+  HVR_THEMES.green,
+  HVR_THEMES.blue,
+  HVR_THEMES.gold,
+  HVR_THEMES.red,
+  HVR_THEMES.violet,
+];
+
+export function isHvrThemeId(value: unknown): value is HvrThemeId {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(HVR_THEMES, value);
+}
+
+/**
+ * Interface for syncing theme preference per user (and later with paired HNMO launcher).
+ */
+export interface HvrThemeSyncAdapter {
+  readTheme: (userId?: string | null) => HvrThemeId;
+  writeTheme: (theme: HvrThemeId, userId?: string | null) => void;
+}
+
+const THEME_STORAGE_PREFIX = 'dktx.ui.theme';
+
+function themeStorageKey(userId?: string | null): string {
+  const clean = typeof userId === 'string' ? userId.trim() : '';
+  return clean ? `${THEME_STORAGE_PREFIX}.${clean}` : THEME_STORAGE_PREFIX;
+}
+
+export const localThemeSyncAdapter: HvrThemeSyncAdapter = {
+  readTheme(userId?: string | null): HvrThemeId {
+    if (typeof window === 'undefined') return DEFAULT_HVR_THEME;
+    try {
+      const scoped = window.localStorage.getItem(themeStorageKey(userId));
+      if (isHvrThemeId(scoped)) return scoped;
+      const fallback = window.localStorage.getItem(THEME_STORAGE_PREFIX);
+      if (isHvrThemeId(fallback)) return fallback;
+    } catch {
+      // Ignore storage errors cleanly.
+    }
+    return DEFAULT_HVR_THEME;
+  },
+  writeTheme(theme: HvrThemeId, userId?: string | null): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_PREFIX, theme);
+      if (userId && userId.trim()) {
+        window.localStorage.setItem(themeStorageKey(userId), theme);
+      }
+    } catch {
+      // Ignore storage errors cleanly.
+    }
+  },
+};
+
+export function applyThemeToDocument(themeId: HvrThemeId): void {
+  if (typeof document === 'undefined') return;
+  const preset = HVR_THEMES[themeId] ?? HVR_THEMES[DEFAULT_HVR_THEME];
+  const root = document.documentElement;
+  root.dataset.theme = preset.id;
+  for (const [varName, value] of Object.entries(preset.tokens)) {
+    root.style.setProperty(varName, value);
+  }
+}
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace(/^#/, '');
+  if (clean.length !== 6) {
+    throw new Error(`Expected 6-digit hex color, got "${hex}"`);
+  }
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+export function relativeLuminance(hex: string): number {
+  const [r, g, b] = parseHexRgb(hex).map((c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+export function contrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
