@@ -12,6 +12,7 @@ export const MAX_RETAINED_ENCRYPTED_BACKUPS = 7;
 export const NIGHTLY_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const BASE_FAILURE_BACKOFF_MS = 60 * 60 * 1000; // 1 hour minimum
 export const MIN_FREE_SPACE_MARGIN_BYTES = 64 * 1024 * 1024; // 64 MiB headroom
+export const DEFAULT_ENCRYPTED_BACKUP_MAGIC = Buffer.from('HNMO-ENC-V1\n', 'utf8');
 
 const inFlightByInstance = new Set<string>();
 let filenameCounter = 0;
@@ -66,6 +67,8 @@ export interface ExportEncryptedBackupParams {
   >;
   backupsRootDir: string;
   keyId?: string;
+  source?: 'nightly' | 'manual';
+  expectedMagic?: Buffer | null;
   headerTimeoutMs?: number;
   idleTimeoutMs?: number;
   maxRetained?: number;
@@ -122,6 +125,9 @@ export async function exportAndStoreEncryptedBackup(
       );
     }
 
+    const source = params.source === 'manual' ? 'manual' : 'nightly';
+    const expectedMagic =
+      params.expectedMagic === undefined ? DEFAULT_ENCRYPTED_BACKUP_MAGIC : params.expectedMagic;
     const receivedAtIso = new Date(params.nowMs ?? Date.now()).toISOString();
     const fileName = generateEncryptedBackupFilename(receivedAtIso);
     const finalPath = join(instanceDir, fileName);
@@ -129,13 +135,49 @@ export async function exportAndStoreEncryptedBackup(
 
     const hash = createHash('sha256');
     let sizeBytes = 0;
+    let headerChecked = !expectedMagic || expectedMagic.byteLength === 0;
+    let headerBuf = Buffer.alloc(0);
 
     const meterTransform = new Transform({
       transform(chunk, _encoding, callback) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (sizeBytes + buf.byteLength > opened.contentLength) {
+          callback(
+            new Error(
+              `Encrypted backup exceeded announced size of ${opened.contentLength} bytes.`,
+            ),
+          );
+          return;
+        }
+        if (!headerChecked && expectedMagic) {
+          headerBuf = Buffer.concat([headerBuf, buf]);
+          if (headerBuf.byteLength >= expectedMagic.byteLength) {
+            if (!headerBuf.subarray(0, expectedMagic.byteLength).equals(expectedMagic)) {
+              callback(
+                new Error(
+                  'Refusing unencrypted or unrecognized backup stream (invalid encrypted header).',
+                ),
+              );
+              return;
+            }
+            headerChecked = true;
+            headerBuf = Buffer.alloc(0);
+          }
+        }
         hash.update(buf);
         sizeBytes += buf.byteLength;
         callback(null, buf);
+      },
+      flush(callback) {
+        if (!headerChecked && expectedMagic) {
+          callback(
+            new Error(
+              'Refusing unencrypted or truncated backup stream (missing encrypted header).',
+            ),
+          );
+          return;
+        }
+        callback();
       },
     });
 
@@ -169,25 +211,29 @@ export async function exportAndStoreEncryptedBackup(
       sizeBytes,
       createdUtc: opened.createdUtc,
       storedPath: finalPath,
-      keyId: opened.keyId ?? effectiveKeyId ?? null,
+      keyId: opened.keyId ?? null,
+      source,
       receivedAt: receivedAtIso,
     });
 
-    // Use HVR's own arrival clock (not HNMO's header clock) for due/retention tracking.
+    // Use HVR's own arrival clock (not HNMO's header clock) and store only HNMO's returned keyId.
     params.hnmoLinks.recordEncryptedBackupResult(params.instanceId, {
       lastBackupAt: receivedAtIso,
       sha256: computedSha,
+      keyId: opened.keyId ?? null,
       error: null,
       attemptAt: receivedAtIso,
     });
 
-    // Prune ONLY after the new copy has been verified and committed.
-    const all = params.hnmoLinks.listEncryptedBackups(params.instanceId);
+    // Prune ONLY nightly copies beyond maxRetained (keep manual copies apart from the 7 nightly ones).
     let prunedCount = 0;
-    for (const stale of all.slice(maxRetained)) {
-      params.hnmoLinks.deleteEncryptedBackupRecord(stale.id);
-      await rm(stale.storedPath, { force: true }).catch(() => {});
-      prunedCount += 1;
+    if (source === 'nightly') {
+      const nightlyCopies = params.hnmoLinks.listEncryptedBackups(params.instanceId, 'nightly');
+      for (const stale of nightlyCopies.slice(maxRetained)) {
+        params.hnmoLinks.deleteEncryptedBackupRecord(stale.id);
+        await rm(stale.storedPath, { force: true }).catch(() => {});
+        prunedCount += 1;
+      }
     }
 
     return { entry, prunedCount };
@@ -233,17 +279,26 @@ export async function runNightlyEncryptedBackupsIfDue(params: {
       }
     }
 
-    const lastAt = link.encryptedBackup.lastBackupAt
-      ? Date.parse(link.encryptedBackup.lastBackupAt)
-      : NaN;
-    if (Number.isFinite(lastAt)) {
-      // Nightly window: run between 03:00 and 05:00 local time, at most once per local day.
-      const hour = new Date(nowMs).getHours();
-      if (hour < 3 || hour >= 5) {
+    const nightlyCopies = params.hnmoLinks.listEncryptedBackups(link.instanceId, 'nightly');
+    const latestNightly = nightlyCopies[0];
+    const lastNightlyAt = latestNightly
+      ? Date.parse(latestNightly.receivedAt)
+      : link.encryptedBackup.lastBackupAt
+        ? Date.parse(link.encryptedBackup.lastBackupAt)
+        : NaN;
+
+    if (Number.isFinite(lastNightlyAt)) {
+      // At most 1 automatic nightly copy per local calendar day.
+      if (formatLocalCalendarDate(lastNightlyAt) === formatLocalCalendarDate(nowMs)) {
         continue;
       }
-      if (formatLocalCalendarDate(lastAt) === formatLocalCalendarDate(nowMs)) {
-        continue;
+      // Due at any hour if >= 24h have elapsed; otherwise wait for the 03:00-05:00 local window.
+      const elapsedMs = nowMs - lastNightlyAt;
+      if (elapsedMs < NIGHTLY_BACKUP_INTERVAL_MS) {
+        const hour = new Date(nowMs).getHours();
+        if (hour < 3 || hour >= 5) {
+          continue;
+        }
       }
     }
 

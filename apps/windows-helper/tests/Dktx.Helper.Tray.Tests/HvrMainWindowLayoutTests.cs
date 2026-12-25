@@ -321,6 +321,8 @@ public sealed class HvrMainWindowLayoutTests : IDisposable
         var dashboardUri = new Uri("http://127.0.0.1:3410/");
         Assert.True(HvrMainWindow.IsAllowedInAppNavigation(valid, dashboardUri, valid));
         Assert.False(HvrMainWindow.IsAllowedInAppNavigation(new Uri("https://evil.example/"), dashboardUri, valid));
+        Assert.True(HvrMainWindow.IsAllowedDownloadUri("http://100.64.0.10:8080/adminpanel/export.zip", dashboardUri, valid));
+        Assert.False(HvrMainWindow.IsAllowedDownloadUri("https://evil.example/payload.exe", dashboardUri, valid));
     }
 
     [Fact]

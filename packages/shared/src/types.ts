@@ -892,6 +892,7 @@ export interface HnmoEncryptedBackupEntry {
   sizeBytes: number;
   createdUtc: string;
   keyId?: string | null;
+  source?: 'nightly' | 'manual';
 }
 
 export interface HnmoEncryptedBackupStatus {

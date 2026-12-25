@@ -90,6 +90,19 @@ const CANONICAL_REALMS = [
   { key: 'classic', label: 'Classic 0.97d' },
 ] as const;
 
+function formatRelativeAge(isoUtc: string | null | undefined, lang: 'vi' | 'en'): string | null {
+  if (!isoUtc) return null;
+  const ms = Date.parse(isoUtc);
+  if (!Number.isFinite(ms)) return null;
+  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+  if (diffMin < 1) return lang === 'vi' ? 'vừa xong' : 'just now';
+  if (diffMin < 60) return lang === 'vi' ? `${diffMin} phút trước` : `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 48) return lang === 'vi' ? `${diffHours} giờ trước` : `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  return lang === 'vi' ? `${diffDays} ngày trước` : `${diffDays}d ago`;
+}
+
 /**
  * Simple Mode HNMO Game Fleet ("Khu vực HNMO" / Screen 3): displays all 4 canonical realms,
  * live player list, backup list/download, host-window state, and one-time Code/QR pairing.
@@ -1097,7 +1110,7 @@ export function SimpleHnmoView({
                     {bi('Bản mã hóa gần nhất:', 'Last encrypted copy:')}{' '}
                     <strong>
                       {selectedLink.encryptedBackup?.lastBackupAt
-                        ? formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt)
+                        ? `${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt)} (${formatRelativeAge(selectedLink.encryptedBackup.lastBackupAt, lang) ?? ''})`
                         : bi('Chưa có', 'None yet')}
                     </strong>{' '}
                     · {selectedLink.encryptedBackup?.retainedCount ?? 0}/7 ·{' '}

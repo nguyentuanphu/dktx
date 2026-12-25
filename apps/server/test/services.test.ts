@@ -2097,7 +2097,10 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     // Point 5: HNMO sending the same x-backup-filename twice must NOT overwrite older copy
     const sameNameBridge = new HnmoBridgeClient({
       fetchFn: async () => {
-        const buf = Buffer.from('opaque-enc-payload', 'utf8');
+        const buf = Buffer.concat([
+          Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+          Buffer.from('opaque-enc-payload', 'utf8'),
+        ]);
         const sha = createHash('sha256').update(buf).digest('hex');
         return new Response(buf, {
           status: 200,
@@ -2241,7 +2244,10 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     const skewedBridge = new HnmoBridgeClient({
       fetchFn: async () => {
         skewSeq += 1;
-        const buf = Buffer.from(`skew-payload-${skewSeq}`, 'utf8');
+        const buf = Buffer.concat([
+          Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+          Buffer.from(`skew-payload-${skewSeq}`, 'utf8'),
+        ]);
         const sha = createHash('sha256').update(buf).digest('hex');
         const remoteUtc = skewSeq === 1 ? '2036-01-01T00:00:00Z' : '2016-01-01T00:00:00Z';
         return new Response(buf, {
@@ -2283,35 +2289,142 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
       'Oldest copy by arrival must be pruned even if its remote header said +10 years (2036)',
     );
 
-    // Point 5 (PR 23-2): Nightly scheduler skips outside 03:00-05:00 local window, runs inside 03:00-05:00 next day
-    const outsideWindowMs = new Date(2026, 11, 27, 14, 0, 0).getTime();
-    const skipOutside = await runNightlyEncryptedBackupsIfDue({
+    // Point 5 (PR 23-2): Nightly scheduler skips outside 03:00-05:00 when < 24h & same/next day,
+    // runs at most 1 auto copy per day, AND runs at any hour when >= 24h have elapsed!
+    const sameDayAfternoon = new Date(2026, 11, 26, 14, 0, 0).getTime();
+    const skipSameDay = await runNightlyEncryptedBackupsIfDue({
       hnmoBridge: bridge,
       hnmoLinks: repos.hnmoLinks,
       instances: repos.instances,
       oracleAccounts: repos.oracleAccounts,
       backupsRootDir: tmpDir,
-      nowMs: outsideWindowMs,
+      nowMs: sameDayAfternoon,
     });
-    assert.equal(skipOutside.length, 0);
+    assert.equal(skipSameDay.length, 0);
 
-    const insideWindowMs = new Date(2026, 11, 27, 3, 30, 0).getTime();
-    const dueRes = await runNightlyEncryptedBackupsIfDue({
+    // Next day at 14:00 (> 24h since baseArrivalMs 04:00 Dec 26) -> due at ANY hour!
+    const nextDayAfternoon = new Date(2026, 11, 27, 14, 0, 0).getTime();
+    const dueAfter24h = await runNightlyEncryptedBackupsIfDue({
       hnmoBridge: bridge,
       hnmoLinks: repos.hnmoLinks,
       instances: repos.instances,
       oracleAccounts: repos.oracleAccounts,
       backupsRootDir: tmpDir,
-      nowMs: insideWindowMs,
+      nowMs: nextDayAfternoon,
     });
-    assert.equal(dueRes.length, 1);
-    assert.equal(dueRes[0]?.ok, true);
-    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+    assert.equal(dueAfter24h.length, 1);
+    assert.equal(dueAfter24h[0]?.ok, true);
 
-    // Point 3 (PR 23-2): Removing the server keeps its 7 backup copies as orphans instead of silently cascading away
+    // Second run same day -> skipped (at most 1 automatic copy per day)
+    const skipSecondSameDay = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: nextDayAfternoon + 2 * 60 * 60 * 1000,
+    });
+    assert.equal(skipSecondSameDay.length, 0);
+
+    // Item 4 (HVR-109): Manual copies are kept apart from the 7 nightly ones
+    await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      instanceLabel: inst.displayName,
+      target,
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+      source: 'manual',
+    });
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id, 'nightly').length, 7);
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id, 'manual').length, 1);
+
+    // Item 5 (HVR-109): Unencrypted stream (e.g. plain ZIP/JSON) is refused on first bytes
+    const plainZipBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const plain = Buffer.from('PK\x03\x04plain-unencrypted-zip-payload', 'utf8');
+        const sha = createHash('sha256').update(plain).digest('hex');
+        return new Response(plain, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(plain.byteLength),
+            'x-backup-created-utc': '2026-12-26T00:00:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: plainZipBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /unencrypted/i,
+    );
+
+    // Item 6 (HVR-109): Stream sending more bytes than announced stops immediately
+    const overSizeBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const chunk = Buffer.concat([Buffer.from('HNMO-ENC-V1\n', 'utf8'), Buffer.alloc(64, 0x41)]);
+        const sha = createHash('sha256').update(chunk).digest('hex');
+        return new Response(chunk, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': '10',
+            'x-backup-created-utc': '2026-12-26T00:00:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: overSizeBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /exceeded announced size/i,
+    );
+
+    // Item 7 (HVR-109): Stores keyId returned by HNMO (x-backup-key-id), not requested keyId
+    const keyHeaderBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const enc = Buffer.concat([Buffer.from('HNMO-ENC-V1\n', 'utf8'), randomBytes(32)]);
+        const sha = createHash('sha256').update(enc).digest('hex');
+        return new Response(enc, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(enc.byteLength),
+            'x-backup-created-utc': '2026-12-26T00:00:00Z',
+            'x-backup-key-id': 'hnmo-rotated-key-2026',
+          },
+        });
+      },
+    });
+    const keyRes = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      target,
+      hnmoBridge: keyHeaderBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+      keyId: 'old-requested-key',
+      source: 'manual',
+    });
+    assert.equal(keyRes.entry.keyId, 'hnmo-rotated-key-2026');
+    assert.equal(repos.hnmoLinks.getLinkByInstanceId(inst.id)?.encryptedBackup?.keyId, 'hnmo-rotated-key-2026');
+
+    // Point 3 (PR 23-2): Removing the server keeps its backup copies as orphans instead of silently cascading away
     db.prepare('DELETE FROM instances WHERE id = ?').run(inst.id);
     const orphans = repos.hnmoLinks.listOrphanEncryptedBackups();
-    assert.equal(orphans.length, 7);
+    assert.ok(orphans.length >= 7);
     assert.equal(orphans[0]?.instanceLabel, 'sg-a1-secret-host');
   } finally {
     db.close();

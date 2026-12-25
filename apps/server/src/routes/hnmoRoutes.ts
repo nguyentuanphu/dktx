@@ -34,6 +34,7 @@ const DESTRUCTIVE_HNMO_ACTIONS = new Set([
   'realm:stop',
   'stop',
   'host:restart',
+  'host:start',
   'restart-countdown',
   'maintenance',
   'update',
@@ -68,7 +69,7 @@ async function probeExternalTcpPort(host: string, port: number, timeoutMs = 2500
 }
 
 function isDestructiveHnmoAction(action: string, season: string): boolean {
-  if (action === 'restart' && !season) {
+  if ((action === 'restart' || action === 'start') && !season) {
     return true;
   }
   return DESTRUCTIVE_HNMO_ACTIONS.has(action);
@@ -243,14 +244,49 @@ export function createHnmoRouter(services: AppServices): Router {
     requireAuth(services),
     requireRole(services, 'oci:account_write'),
     asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
       const backupId = getParam(req, 'backupId');
       const record = services.repos.hnmoLinks.getEncryptedBackupById(backupId);
       if (!record) {
         res.status(404).json({ error: 'Orphan encrypted backup not found.' });
         return;
       }
+
+      const stillExists = services.repos.instances.getInstanceById(record.instanceId);
+      if (stillExists) {
+        res.status(409).json({
+          error: 'Server still exists; cannot delete backup via orphan endpoint.',
+        });
+        return;
+      }
+
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'hnmo_link',
+        targetId: record.instanceId,
+        targetName: record.fileName,
+      });
+      if (!ok) return;
+
       services.repos.hnmoLinks.deleteEncryptedBackupRecord(backupId);
       await rm(record.storedPath, { force: true }).catch(() => {});
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo:encrypted_backup_orphan_delete',
+        targetType: 'hnmo_link',
+        targetId: record.instanceId,
+        outcome: 'success',
+        details: {
+          backupId,
+          fileName: record.fileName,
+          sha256: record.sha256,
+        },
+      });
+
       res.json({ ok: true });
     }),
   );
@@ -349,7 +385,7 @@ export function createHnmoRouter(services: AppServices): Router {
         services.repos.hnmoLinks.updateEncryptedBackupConfig(instance.id, {
           nightlyEnabled: true,
           ...(redeemed.backupKeyId ? { keyId: redeemed.backupKeyId } : {}),
-          ...(redeemed.backupKeySaved ? { recoveryKeyConfirmed: true } : {}),
+          recoveryKeyConfirmed: Boolean(redeemed.backupKeySaved),
         }) ?? link;
 
       services.repos.audit.log({
@@ -816,6 +852,26 @@ export function createHnmoRouter(services: AppServices): Router {
         return;
       }
 
+      if (action === 'kick-player' || action === 'broadcast') {
+        if (!canPerform(auth.user.role, 'hnmo:control_destructive')) {
+          services.repos.audit.log({
+            actorUserId: auth.user.id,
+            actorLoginName: auth.user.loginName,
+            actorRole: auth.user.role,
+            sourceIp: auth.sourceIp,
+            operation: 'hnmo:control_destructive',
+            targetType: 'hnmo_link',
+            targetId: instanceId,
+            outcome: 'denied',
+            details: { action, reason: 'insufficient_role' },
+          });
+          res.status(403).json({
+            error: 'Administrator role required for kick and broadcast operations.',
+          });
+          return;
+        }
+      }
+
       const isDestructive = isDestructiveHnmoAction(action, season);
       if (isDestructive) {
         if (!canPerform(auth.user.role, 'hnmo:control_destructive')) {
@@ -856,6 +912,16 @@ export function createHnmoRouter(services: AppServices): Router {
           (action === 'restart' && !season) ||
           (action === 'start' && !season)
         ) {
+          if (
+            (action === 'host:start' || (action === 'start' && !season)) &&
+            resolved.link.lastStatus?.healthy &&
+            !resolved.link.lastStatus?.crashState?.crashed
+          ) {
+            res.status(409).json({
+              error: 'HNMO is already running on this host; use host:restart to restart it.',
+            });
+            return;
+          }
           result = await services.hnmoBridge.restartHost(target, {
             confirmText,
             confirm: payload.confirm === false ? false : true,
@@ -1279,6 +1345,7 @@ export function createHnmoRouter(services: AppServices): Router {
           hnmoBridge: services.hnmoBridge,
           hnmoLinks: services.repos.hnmoLinks,
           backupsRootDir: path.join(dataDir, 'hnmo-backups'),
+          source: 'manual',
         });
         const updatedLink = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
 
@@ -1370,6 +1437,7 @@ export function createHnmoRouter(services: AppServices): Router {
     requireAuth(services),
     requireRole(services, 'hnmo:control_destructive'),
     asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
       const instanceId = getParam(req, 'instanceId');
       const backupId = getParam(req, 'backupId');
       const record = services.repos.hnmoLinks.getEncryptedBackupRecord(instanceId, backupId);
@@ -1384,6 +1452,23 @@ export function createHnmoRouter(services: AppServices): Router {
       res.setHeader('Content-Disposition', `attachment; filename="${safeAttachmentName}"`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       await pipeline(createReadStream(record.storedPath), res);
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo:encrypted_backup_download',
+        targetType: 'hnmo_link',
+        targetId: instanceId,
+        outcome: 'success',
+        details: {
+          backupId,
+          fileName: safeAttachmentName,
+          sha256: record.sha256,
+          bytes: record.sizeBytes,
+        },
+      });
     }),
   );
 

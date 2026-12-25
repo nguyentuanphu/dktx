@@ -300,6 +300,7 @@ export function initSchema(db: DatabaseSync): void {
       created_utc TEXT NOT NULL,
       stored_path TEXT NOT NULL,
       key_id TEXT,
+      source TEXT NOT NULL DEFAULT 'nightly',
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_hnmo_enc_backups_inst ON hnmo_encrypted_backups(instance_id, created_at DESC);
@@ -467,15 +468,18 @@ export function initSchema(db: DatabaseSync): void {
         created_utc TEXT NOT NULL,
         stored_path TEXT NOT NULL,
         key_id TEXT,
+        source TEXT NOT NULL DEFAULT 'nightly',
         created_at TEXT NOT NULL
       );
-      INSERT INTO hnmo_encrypted_backups_new (id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at)
-      SELECT id, instance_id, NULL, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at
+      INSERT INTO hnmo_encrypted_backups_new (id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at)
+      SELECT id, instance_id, NULL, file_name, sha256, size_bytes, created_utc, stored_path, key_id, 'nightly', created_at
       FROM hnmo_encrypted_backups;
       DROP TABLE hnmo_encrypted_backups;
       ALTER TABLE hnmo_encrypted_backups_new RENAME TO hnmo_encrypted_backups;
       CREATE INDEX IF NOT EXISTS idx_hnmo_enc_backups_inst ON hnmo_encrypted_backups(instance_id, created_at DESC);
     `);
+  } else if (!encCols.has('source')) {
+    db.exec("ALTER TABLE hnmo_encrypted_backups ADD COLUMN source TEXT NOT NULL DEFAULT 'nightly';");
   }
 
   if ((encCol && encCol.notnull === 1) || !hasExpires) {

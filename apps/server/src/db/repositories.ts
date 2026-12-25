@@ -2715,6 +2715,8 @@ export class HnmoLinksRepository {
     if (input.recoveryKeyConfirmed === true) {
       sets.push('backup_key_confirmed_at = ?');
       params.push(now);
+    } else if (input.recoveryKeyConfirmed === false) {
+      sets.push('backup_key_confirmed_at = NULL');
     }
     params.push(instanceId);
     this.db
@@ -2728,6 +2730,7 @@ export class HnmoLinksRepository {
     input: {
       lastBackupAt?: string;
       sha256?: string | null;
+      keyId?: string | null;
       error?: string | null;
       attemptAt?: string;
     },
@@ -2739,6 +2742,7 @@ export class HnmoLinksRepository {
         `UPDATE hnmo_links
          SET last_encrypted_backup_at = COALESCE(?, last_encrypted_backup_at),
              last_encrypted_backup_sha256 = COALESCE(?, last_encrypted_backup_sha256),
+             backup_key_id = COALESCE(?, backup_key_id),
              last_encrypted_backup_attempt_at = ?,
              encrypted_backup_failures = CASE WHEN ? THEN COALESCE(encrypted_backup_failures, 0) + 1 ELSE 0 END,
              last_encrypted_backup_error = ?,
@@ -2748,6 +2752,7 @@ export class HnmoLinksRepository {
       .run(
         input.lastBackupAt ?? null,
         input.sha256 ?? null,
+        input.keyId ?? null,
         now,
         hasError ? 1 : 0,
         input.error ?? null,
@@ -2766,15 +2771,17 @@ export class HnmoLinksRepository {
     createdUtc: string;
     storedPath: string;
     keyId?: string | null;
+    source?: 'nightly' | 'manual';
     receivedAt?: string;
   }): HnmoEncryptedBackupEntry {
     const id = input.id ?? randomUUID();
     const now = input.receivedAt ?? new Date().toISOString();
+    const source = input.source === 'manual' ? 'manual' : 'nightly';
     this.db
       .prepare(
         `INSERT INTO hnmo_encrypted_backups (
-           id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2786,6 +2793,7 @@ export class HnmoLinksRepository {
         input.createdUtc,
         input.storedPath,
         input.keyId ?? null,
+        source,
         now,
       );
     return {
@@ -2796,18 +2804,28 @@ export class HnmoLinksRepository {
       sizeBytes: input.sizeBytes,
       createdUtc: input.createdUtc,
       keyId: input.keyId ?? null,
+      source,
     };
   }
 
-  listEncryptedBackups(instanceId: string): Array<HnmoEncryptedBackupEntry & { storedPath: string; receivedAt: string }> {
-    const rows = this.db
-      .prepare(
-        `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at
+  listEncryptedBackups(
+    instanceId: string,
+    sourceFilter?: 'nightly' | 'manual',
+  ): Array<HnmoEncryptedBackupEntry & { storedPath: string; receivedAt: string }> {
+    const sql = sourceFilter
+      ? `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at
+         FROM hnmo_encrypted_backups
+         WHERE instance_id = ? AND source = ?
+         ORDER BY created_at DESC, rowid DESC`
+      : `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at
          FROM hnmo_encrypted_backups
          WHERE instance_id = ?
-         ORDER BY created_at DESC, rowid DESC`,
-      )
-      .all(instanceId) as Row[];
+         ORDER BY created_at DESC, rowid DESC`;
+    const rows = (
+      sourceFilter
+        ? this.db.prepare(sql).all(instanceId, sourceFilter)
+        : this.db.prepare(sql).all(instanceId)
+    ) as Row[];
     return rows.map((r) => ({
       id: String(r.id),
       instanceId: String(r.instance_id),
@@ -2817,6 +2835,7 @@ export class HnmoLinksRepository {
       createdUtc: String(r.created_utc),
       storedPath: String(r.stored_path),
       keyId: asNullableString(r.key_id),
+      source: r.source === 'manual' ? 'manual' : 'nightly',
       receivedAt: String(r.created_at),
     }));
   }
@@ -2824,7 +2843,7 @@ export class HnmoLinksRepository {
   listOrphanEncryptedBackups(): Array<HnmoEncryptedBackupEntry & { storedPath: string; instanceLabel: string | null; receivedAt: string }> {
     const rows = this.db
       .prepare(
-        `SELECT b.id, b.instance_id, b.instance_label, b.file_name, b.sha256, b.size_bytes, b.created_utc, b.stored_path, b.key_id, b.created_at
+        `SELECT b.id, b.instance_id, b.instance_label, b.file_name, b.sha256, b.size_bytes, b.created_utc, b.stored_path, b.key_id, b.source, b.created_at
          FROM hnmo_encrypted_backups b
          LEFT JOIN instances i ON i.id = b.instance_id
          WHERE i.id IS NULL
@@ -2841,6 +2860,7 @@ export class HnmoLinksRepository {
       createdUtc: String(r.created_utc),
       storedPath: String(r.stored_path),
       keyId: asNullableString(r.key_id),
+      source: r.source === 'manual' ? 'manual' : 'nightly',
       receivedAt: String(r.created_at),
     }));
   }

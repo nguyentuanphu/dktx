@@ -5309,6 +5309,128 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
         },
       });
       assert.equal(lockNoTyped.status, 428, lockNoTyped.rawText);
+
+      // Items 1 & 2 (HVR-109): Operator gets 403 on host:start, start (no season), kick-player, broadcast;
+      // Admin gets 428 without typed name on host:start and 409 when HNMO is already running.
+      const opUserRes = await apiRequest(baseUrl, '/api/users', {
+        method: 'POST',
+        jar,
+        body: {
+          loginName: 'pr22op',
+          password: 'StrongOperator!2026',
+          role: 'Operator',
+        },
+      });
+      assert.equal(opUserRes.status, 201, opUserRes.rawText);
+      const opJar = new CookieJar();
+      const opLogin = await apiRequest(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        jar: opJar,
+        body: { loginName: 'pr22op', password: 'StrongOperator!2026' },
+      });
+      assert.equal(opLogin.status, 200, opLogin.rawText);
+
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'host:start' },
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'start' },
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'kick-player', season: 's6', payload: { realm: 's6', playerName: 'P1' } },
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'broadcast', payload: { message: 'Hi' } },
+        })).status,
+        403,
+      );
+
+      // Admin without typed name on host:start -> 428; with typed name while healthy -> 409
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar,
+          body: { action: 'host:start' },
+        })).status,
+        428,
+      );
+
+      // Poll first so lastStatus.healthy is true
+      await apiRequest(baseUrl, `/api/hnmo/${inst.id}/poll`, { method: 'POST', jar });
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar,
+          body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+        })).status,
+        409,
+      );
+
+      // Item 8 & Item 4 (HVR-109): encrypted backup download writes audit log; orphan delete checks server gone + audit log
+      const encExport = await apiRequest<{ entry: { id: string; fileName: string } }>(
+        baseUrl,
+        `/api/hnmo/${inst.id}/encrypted-backup`,
+        { method: 'POST', jar, body: {} },
+      );
+      assert.equal(encExport.status, 200, encExport.rawText);
+
+      const dlRes = await fetch(`${baseUrl}/api/hnmo/${inst.id}/encrypted-backups/${encExport.data.entry.id}/download`, {
+        headers: { Cookie: jar.header() },
+      });
+      assert.equal(dlRes.status, 200);
+      await dlRes.arrayBuffer();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const dlAudit = ctx.repos.db
+        .prepare("SELECT operation FROM audit_log WHERE operation = 'hnmo:encrypted_backup_download'")
+        .all();
+      assert.ok(dlAudit.length >= 1);
+
+      // Orphan delete while server still exists -> 409
+      const orphanWhileAlive = await apiRequest(
+        baseUrl,
+        `/api/hnmo/encrypted-backups/orphans/${encExport.data.entry.id}`,
+        { method: 'DELETE', jar, body: { stepUp: { typedConfirmation: encExport.data.entry.fileName } } },
+      );
+      assert.equal(orphanWhileAlive.status, 409);
+
+      // Remove instance, then orphan delete requires typed confirmation and writes audit log
+      ctx.repos.db.prepare('DELETE FROM instances WHERE id = ?').run(inst.id);
+      const orphanNoConfirm = await apiRequest(
+        baseUrl,
+        `/api/hnmo/encrypted-backups/orphans/${encExport.data.entry.id}`,
+        { method: 'DELETE', jar, body: {} },
+      );
+      assert.equal(orphanNoConfirm.status, 428);
+
+      const orphanOk = await apiRequest(
+        baseUrl,
+        `/api/hnmo/encrypted-backups/orphans/${encExport.data.entry.id}`,
+        { method: 'DELETE', jar, body: { stepUp: { typedConfirmation: encExport.data.entry.fileName } } },
+      );
+      assert.equal(orphanOk.status, 200, orphanOk.rawText);
+      const orphanAudit = ctx.repos.db
+        .prepare("SELECT operation FROM audit_log WHERE operation = 'hnmo:encrypted_backup_orphan_delete'")
+        .all();
+      assert.ok(orphanAudit.length >= 1);
     } finally {
       await ctx.close();
       rmSync(tmpDir, { recursive: true, force: true });

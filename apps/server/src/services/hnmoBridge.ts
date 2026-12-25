@@ -2269,12 +2269,14 @@ export class HnmoBridgeClient {
         },
       });
 
+      const responseKeyId = response.headers.get('x-backup-key-id')?.trim() || null;
+
       return {
         stream,
         sha256: sha256Header,
         contentLength,
         createdUtc: createdHeader,
-        keyId: opts.keyId ?? null,
+        keyId: responseKeyId,
         abort: () => {
           closed = true;
           controller.abort();

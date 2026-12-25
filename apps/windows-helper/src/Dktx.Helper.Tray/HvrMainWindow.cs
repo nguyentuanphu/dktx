@@ -720,9 +720,22 @@ internal sealed class HvrMainWindow : Form
             }
             else if (_viewingAdminPanel && _pairedAdminPanelUri is not null)
             {
-                _overlayPanel.Visible = false;
-                _statusKind = StatusDisplayKind.Connected;
-                ApplyStatusText(_pairedAdminPanelUri.Authority);
+                if (_configuredDashboardUri is not null &&
+                    _webView.Source is not null &&
+                    IsSameAppOrigin(_webView.Source, _configuredDashboardUri))
+                {
+                    _viewingAdminPanel = false;
+                    _currentTargetUrl = _configuredDashboardUri.AbsoluteUri;
+                    ApplyLocalization();
+                    _statusKind = StatusDisplayKind.Connected;
+                    ApplyStatusText();
+                }
+                else
+                {
+                    _overlayPanel.Visible = false;
+                    _statusKind = StatusDisplayKind.Connected;
+                    ApplyStatusText(_pairedAdminPanelUri.Authority);
+                }
             }
             else if (_configuredDashboardUri is not null)
             {
@@ -775,7 +788,7 @@ internal sealed class HvrMainWindow : Form
 
     private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
     {
-        if (!IsAllowedDownloadUri(e.DownloadOperation?.Uri, _configuredDashboardUri))
+        if (!IsAllowedDownloadUri(e.DownloadOperation?.Uri, _configuredDashboardUri, _pairedAdminPanelUri))
         {
             e.Cancel = true;
             e.Handled = true;
@@ -978,10 +991,9 @@ internal sealed class HvrMainWindow : Form
     /// Allows downloads only when initiated from the configured Control Plane origin
     /// (including same-origin <c>blob:</c> exports such as .rdp and backup archives).
     /// </summary>
-    internal static bool IsAllowedDownloadUri(string? rawUri, Uri? configuredDashboardUri)
+    internal static bool IsAllowedDownloadUri(string? rawUri, Uri? configuredDashboardUri, Uri? pairedAdminPanelUri = null)
     {
-        if (configuredDashboardUri is null ||
-            string.IsNullOrWhiteSpace(rawUri) ||
+        if (string.IsNullOrWhiteSpace(rawUri) ||
             !Uri.TryCreate(rawUri, UriKind.Absolute, out var uri))
         {
             return false;
@@ -992,7 +1004,7 @@ internal sealed class HvrMainWindow : Form
             return false;
         }
 
-        return IsAllowedInAppNavigation(uri, configuredDashboardUri);
+        return IsAllowedInAppNavigation(uri, configuredDashboardUri, pairedAdminPanelUri);
     }
 
     private static bool IsSameAppOrigin(Uri a, Uri b)
