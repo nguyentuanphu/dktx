@@ -118,7 +118,7 @@ export function SetupGuidePage({
   onNavigate,
   onFleetChanged,
 }: SetupGuidePageProps) {
-  const { simpleMode } = useSimpleMode();
+  const { simpleMode, bi } = useSimpleMode();
   const isAdmin = canPerform(user.role, 'oci:account_write');
   const canApplyMatches = canPerform(user.role, 'oci:account_write');
   const canPair = canPerform(user.role, 'devices:manage');
@@ -880,8 +880,8 @@ export function SetupGuidePage({
             onClick={() => setShowAdvancedAcl((v) => !v)}
           >
             {showAdvancedAcl
-              ? 'Ẩn Tailscale ACL nâng cao (Mode T) ▴ / Hide Advanced Tailscale ACL (Mode T) ▴'
-              : 'Hiện Tailscale ACL nâng cao (Mode T) ▾ / Show Advanced Tailscale ACL (Mode T) ▾'}
+              ? bi('Ẩn Tailscale ACL nâng cao (Mode T) ▴', 'Hide Advanced Tailscale ACL (Mode T) ▴')
+              : bi('Hiện Tailscale ACL nâng cao (Mode T) ▾', 'Show Advanced Tailscale ACL (Mode T) ▾')}
           </button>
         </div>
       )}
