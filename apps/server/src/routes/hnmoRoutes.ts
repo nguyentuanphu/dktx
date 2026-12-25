@@ -928,13 +928,20 @@ export function createHnmoRouter(services: AppServices): Router {
               confirm: payload.confirm === false ? false : true,
             });
           } catch (startErr) {
-            if (isHostStart) {
-              res.status(502).json({
-                error: "HNMO doesn't answer on that computer and must be started there.",
-                messageVi: 'HNMO không phản hồi trên máy chủ đó — hãy mở HNMO trực tiếp trên máy chủ.',
-                code: 'BRIDGE_UNREACHABLE',
-              });
-              return;
+            const isUnreachableOrTimeout =
+              !(startErr instanceof HnmoBridgeError) ||
+              startErr.code === 'BRIDGE_UNREACHABLE';
+            if (isHostStart && isUnreachableOrTimeout) {
+              throw new HnmoBridgeError(
+                'BRIDGE_UNREACHABLE',
+                "HNMO doesn't answer on that computer and must be started there.",
+                '/api/control/v2/restart',
+                502,
+                {
+                  messageVi:
+                    'HNMO không phản hồi trên máy chủ đó — hãy mở HNMO trực tiếp trên máy chủ.',
+                },
+              );
             }
             throw startErr;
           }

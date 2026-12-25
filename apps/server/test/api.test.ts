@@ -28,6 +28,7 @@ import type {
   VpsInstance,
 } from '@dktx/shared';
 import { createApp, type DktxAppContext } from '../src/app.js';
+import { HnmoBridgeError } from '../src/services/hnmoBridge.js';
 import { createSetupRouter } from '../src/routes/setupRoutes.js';
 import type { AppServices } from '../src/routes/middleware.js';
 import { computeTotpCode, hashPassword } from '../src/security/auth.js';
@@ -5405,6 +5406,52 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
         );
         assert.equal(unreachableStart.status, 502, unreachableStart.rawText);
         assert.match(unreachableStart.data.error ?? '', /doesn't answer on that computer/i);
+
+        // Timeout (BRIDGE_UNREACHABLE) -> 502 "HNMO doesn't answer on that computer..."
+        ctx.hnmoBridge.restartHost = async () => {
+          throw new HnmoBridgeError(
+            'BRIDGE_UNREACHABLE',
+            'request timed out after 8000ms',
+            '/api/control/v2/restart',
+          );
+        };
+        const timeoutStart = await apiRequest<{ error?: string }>(
+          baseUrl,
+          `/api/hnmo/${inst.id}/action`,
+          {
+            method: 'POST',
+            jar,
+            body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+          },
+        );
+        assert.equal(timeoutStart.status, 502, timeoutStart.rawText);
+        assert.match(timeoutStart.data.error ?? '', /doesn't answer on that computer/i);
+
+        // Refusal from an HNMO that DOES answer (BRIDGE_HTTP_ERROR) -> keeps its own message & status
+        ctx.hnmoBridge.getStatus = async (t) => {
+          const st = await origGetStatus(t);
+          return { ...st, healthy: false, crashState: { crashed: true, reasonCode: 'EXIT' } };
+        };
+        ctx.hnmoBridge.restartHost = async () => {
+          throw new HnmoBridgeError(
+            'BRIDGE_HTTP_ERROR',
+            'Pairing ended on this computer.',
+            '/api/control/v2/restart',
+            403,
+          );
+        };
+        const refusedStart = await apiRequest<{ error?: string; code?: string }>(
+          baseUrl,
+          `/api/hnmo/${inst.id}/action`,
+          {
+            method: 'POST',
+            jar,
+            body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+          },
+        );
+        assert.equal(refusedStart.status, 403, refusedStart.rawText);
+        assert.equal(refusedStart.data.error, 'Pairing ended on this computer.');
+        assert.equal(refusedStart.data.code, 'REPAIR_REQUIRED');
 
         // Crashed -> Start goes through (200 OK)
         ctx.hnmoBridge.getStatus = async (t) => {
