@@ -37,6 +37,7 @@ export const KV_GOOGLE_CLIENT_SECRET_LEGACY = 'auth.google.client_secret';
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._~-]{16,256}$/;
 const MAX_EXCHANGE_RESPONSE_BYTES = 8 * 1024;
 const MAX_ASSERTION_LIFETIME_SEC = 600;
+const MAX_CONSUMED_ASSERTION_ENTRIES = 5000;
 
 // Bounded single-use assertion replay cache across active short-lived Hub assertions.
 const consumedAssertionDigests = new Map<string, number>();
@@ -47,13 +48,6 @@ function recordSingleUseAssertion(
   jti: string,
   nonce: string,
 ): boolean {
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (consumedAssertionDigests.size > 1000) {
-    for (const [k, exp] of consumedAssertionDigests) {
-      if (exp <= nowSec) consumedAssertionDigests.delete(k);
-    }
-  }
-
   const assertionDigest = createHash('sha256').update(rawDigestInput).digest('hex');
   const jtiKey = `jti:${createHash('sha256').update(jti.trim()).digest('hex')}`;
   const nonceKey = `nonce:${createHash('sha256').update(nonce).digest('hex')}`;
@@ -63,6 +57,18 @@ function recordSingleUseAssertion(
     consumedAssertionDigests.has(nonceKey)
   ) {
     return false;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (consumedAssertionDigests.size > 1000) {
+    for (const [k, exp] of consumedAssertionDigests) {
+      if (exp <= nowSec) consumedAssertionDigests.delete(k);
+    }
+  }
+  while (consumedAssertionDigests.size + 3 > MAX_CONSUMED_ASSERTION_ENTRIES) {
+    const oldestKey = consumedAssertionDigests.keys().next().value;
+    if (oldestKey === undefined) break;
+    consumedAssertionDigests.delete(oldestKey);
   }
 
   const expiry = Math.max(expSec + 60, nowSec + 300);
@@ -159,6 +165,7 @@ export type GoogleAllowlistLookupResult =
       status: 'matched';
       user: UserAuthRecord;
       newlyPinned: boolean;
+      pendingPinSub?: string;
     }
   | {
       status: 'sub_mismatch';
@@ -311,12 +318,6 @@ export function resolveTrustedCallbackOrigin(
     }
   }
 
-  const originHeader =
-    typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-  if (originHeader && trusted.has(originHeader)) {
-    return originHeader;
-  }
-
   const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
   if (hostHeader) {
     const isEncrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
@@ -336,6 +337,12 @@ export function resolveTrustedCallbackOrigin(
         // Ignore
       }
     }
+  }
+
+  const originHeader =
+    typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader && trusted.has(originHeader)) {
+    return originHeader;
   }
 
   return defaultOrigin;
@@ -484,6 +491,58 @@ function mapHubExchangeFailureCode(
   return 'token_invalid';
 }
 
+async function readBoundedExchangeText(res: globalThis.Response, maxBytes: number): Promise<string> {
+  const clHeader = res.headers?.get?.('content-length');
+  if (clHeader) {
+    const parsedLen = Number(clHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new HubAuthExchangeError(
+        'token_invalid',
+        'Hub exchange response exceeded maximum allowed size.',
+        res.status,
+      );
+    }
+  }
+
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    const rawText = await res.text();
+    if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+      throw new HubAuthExchangeError(
+        'token_invalid',
+        'Hub exchange response exceeded maximum allowed size.',
+        res.status,
+      );
+    }
+    return rawText;
+  }
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new HubAuthExchangeError(
+            'token_invalid',
+            'Hub exchange response exceeded maximum allowed size.',
+            res.status,
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
+}
+
 /**
  * Exchanges a single-use opaque Hub relay code (`POST /api/hvr-auth/exchange`) for a
  * domain-separated Ed25519-signed HVR identity assertion.
@@ -508,6 +567,7 @@ export async function exchangeHubAuthCode(
   }
 
   let res: Response;
+  let rawText: string;
   try {
     res = await fetch(runtime.exchangeUrl, {
       method: 'POST',
@@ -524,21 +584,16 @@ export async function exchangeHubAuthCode(
       }),
       signal: AbortSignal.timeout(8_000),
     });
+    rawText = await readBoundedExchangeText(res, MAX_EXCHANGE_RESPONSE_BYTES);
   } catch (err) {
+    if (err instanceof HubAuthExchangeError) {
+      throw err;
+    }
     throw new HubAuthExchangeError(
       'hub_unreachable',
       err instanceof Error
         ? `Cannot reach ${runtime.hubOrigin}: ${err.message}`
         : `Cannot reach ${runtime.hubOrigin}.`,
-    );
-  }
-
-  const rawText = await res.text();
-  if (Buffer.byteLength(rawText, 'utf8') > MAX_EXCHANGE_RESPONSE_BYTES) {
-    throw new HubAuthExchangeError(
-      'token_invalid',
-      'Hub exchange response exceeded maximum allowed size.',
-      res.status,
     );
   }
 
@@ -739,6 +794,9 @@ export function verifyHubIdentityAssertion(
   if (claims.exp <= nowSec - 30) {
     throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion has expired (exp).');
   }
+  if (claims.exp < claims.nbf) {
+    throw new HubAuthExchangeError('token_invalid', 'Hub identity assertion exp precedes nbf.');
+  }
   if (claims.exp < claims.iat || claims.exp - claims.iat > MAX_ASSERTION_LIFETIME_SEC) {
     throw new HubAuthExchangeError(
       'token_invalid',
@@ -774,6 +832,7 @@ export function verifyHubIdentityAssertion(
 export function matchAndPinAllowlistedGoogleUser(
   usersRepo: UsersRepository,
   claims: VerifiedGoogleClaims,
+  options: { deferPin?: boolean } = {},
 ): GoogleAllowlistLookupResult {
   const bySub = usersRepo.findByGoogleSub(claims.sub);
   if (bySub) {
@@ -784,6 +843,14 @@ export function matchAndPinAllowlistedGoogleUser(
   if (byEmail) {
     if (byEmail.googleSub && byEmail.googleSub !== claims.sub) {
       return { status: 'sub_mismatch', user: byEmail };
+    }
+    if (options.deferPin) {
+      return {
+        status: 'matched',
+        user: byEmail,
+        newlyPinned: !byEmail.googleSub,
+        ...(byEmail.googleSub ? {} : { pendingPinSub: claims.sub }),
+      };
     }
     const pinned = usersRepo.pinGoogleSub(byEmail.id, claims.sub, claims.email);
     if (!pinned) {

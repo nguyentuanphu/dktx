@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
 import type { Role } from '@dktx/shared';
 import {
   buildTotpUri,
@@ -84,6 +84,7 @@ const USER_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 
 interface DesktopGoogleAuthTx {
   sourceIp: string;
+  startedAtIso: string;
   deviceLabel: string;
   userCodeHash: string;
   pollHash: string;
@@ -93,6 +94,8 @@ interface DesktopGoogleAuthTx {
   launched: boolean;
   status: 'pending' | 'awaiting_approval' | 'ready' | 'error';
   userId?: string;
+  googleSub?: string;
+  pendingPinSub?: string;
   verifiedEmail?: string;
   userLoginName?: string;
   userRole?: Role;
@@ -133,7 +136,7 @@ function normalizeUserCodeInput(raw: unknown): string {
 function sendDesktopGoogleResultHtml(res: Response, ok: boolean, detail: string, statusOverride?: number): void {
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'none'; style-src 'unsafe-inline'",
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'self'; frame-ancestors 'none'",
   );
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -157,6 +160,8 @@ function sendDesktopGoogleApprovalHtml(
     state: string;
     csrfToken: string;
     deviceLabel: string;
+    requesterIp: string;
+    startedAtIso: string;
     verifiedEmail: string;
     userLoginName: string;
     userRole: string;
@@ -165,11 +170,13 @@ function sendDesktopGoogleApprovalHtml(
 ): void {
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'",
   );
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   const safeDevice = escapeHtml(opts.deviceLabel);
+  const safeIp = escapeHtml(opts.requesterIp);
+  const safeStarted = escapeHtml(opts.startedAtIso);
   const safeEmail = escapeHtml(opts.verifiedEmail);
   const safeLogin = escapeHtml(opts.userLoginName);
   const safeRole = escapeHtml(opts.userRole);
@@ -200,7 +207,9 @@ function sendDesktopGoogleApprovalHtml(
         `<div class="meta">` +
         `<div><strong>Google account:</strong> ${safeEmail}</div>` +
         `<div><strong>Control Plane user:</strong> ${safeLogin} (${safeRole})</div>` +
-        `<div><strong>Requesting device:</strong> ${safeDevice}</div>` +
+        `<div><strong>Requesting device:</strong> ${safeDevice} <span style="color:#94a3b8">(reported by the device)</span></div>` +
+        `<div><strong>Requester IP:</strong> ${safeIp}</div>` +
+        `<div><strong>Started (UTC):</strong> ${safeStarted}</div>` +
         `</div>` +
         `<div class="warn">Only approve if YOU started sign-in on this HVR desktop device. Never approve a link sent to you from another computer or person.</div>` +
         errHtml +
@@ -273,13 +282,35 @@ function verifyUserSecondFactor(
 const DUMMY_PASSWORD_HASH = hashPassword('DummyFallbackPassword!2026');
 
 function sanitizeDeviceLabel(raw: unknown, userAgent: string): string {
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    return raw.trim().slice(0, 80);
+  if (typeof raw === 'string') {
+    const cleaned = raw
+      .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/g, '')
+      .trim()
+      .slice(0, 80);
+    if (cleaned.length > 0) {
+      return cleaned;
+    }
   }
   if (/Windows/i.test(userAgent)) return 'Windows Browser';
   if (/Mac/i.test(userAgent)) return 'macOS Browser';
   if (/Linux/i.test(userAgent)) return 'Linux Browser';
   return 'Web Client';
+}
+
+function isUserGoogleLinkValid(
+  user: UserAuthRecord,
+  expectedSub: string | undefined,
+  expectedEmail: string | undefined,
+): boolean {
+  const cleanSub = (expectedSub ?? '').trim();
+  const cleanEmail = (expectedEmail ?? '').trim().toLowerCase();
+  if (!cleanSub || !cleanEmail) return false;
+  if (user.googleSub) {
+    return user.googleSub === cleanSub;
+  }
+  return Boolean(
+    user.googleEmail && user.googleEmail.trim().toLowerCase() === cleanEmail,
+  );
 }
 
 function extractClientChallenge(response: unknown): string | null {
@@ -1443,9 +1474,11 @@ export function createAuthRouter(
       services.repos.kvConfig.delete(KV_GOOGLE_CLIENT_ID_LEGACY);
       services.repos.kvConfig.delete(KV_GOOGLE_CLIENT_SECRET_LEGACY);
 
+      const callbackOrigin = resolveTrustedCallbackOrigin(services.config, req);
       const updated = resolveGoogleRuntimeConfig(
         services.config,
         services.repos.kvConfig,
+        callbackOrigin,
       );
 
       services.repos.audit.log({
@@ -1585,6 +1618,7 @@ export function createAuthRouter(
 
       desktopGoogleTxMap.set(bundle.state, {
         sourceIp,
+        startedAtIso: new Date().toISOString(),
         deviceLabel,
         userCodeHash,
         pollHash,
@@ -1637,6 +1671,8 @@ export function createAuthRouter(
       }
 
       tx.launched = true;
+      const remainingMs = Math.max(1000, tx.expiresAtMs - Date.now());
+      const remainingSec = Math.max(1, Math.floor(remainingMs / 1000));
       setChallenge(
         `oauth_google:${state}`,
         {
@@ -1648,7 +1684,7 @@ export function createAuthRouter(
           }),
           purpose: 'authenticate',
         },
-        5 * 60_000,
+        remainingMs,
       );
 
       setTransientCookie(
@@ -1657,7 +1693,7 @@ export function createAuthRouter(
         services.config,
         GOOGLE_STATE_COOKIE,
         state,
-        300,
+        remainingSec,
         '/api/auth/google',
       );
 
@@ -1761,6 +1797,21 @@ export function createAuthRouter(
         redirectError(errorCode);
       };
 
+      if (desktopMode) {
+        const activeTx = desktopGoogleTxMap.get(state);
+        if (!activeTx || Date.now() > activeTx.expiresAtMs || activeTx.status !== 'pending') {
+          if (activeTx && Date.now() > activeTx.expiresAtMs) {
+            desktopGoogleTxMap.delete(state);
+          }
+          sendDesktopGoogleResultHtml(
+            res,
+            false,
+            'Desktop Google sign-in session expired or was cancelled before completion. Please retry inside HVR.',
+          );
+          return;
+        }
+      }
+
       const runtime = resolveGoogleRuntimeConfig(
         services.config,
         services.repos.kvConfig,
@@ -1842,10 +1893,10 @@ export function createAuthRouter(
           targetType: 'google_hub_relay',
           targetId: 'callback',
           outcome: 'failed',
-          details: {
-            code: reasonCode,
-            reason: err instanceof Error ? err.message : 'assertion_verification_failed',
-          },
+            details: {
+              code: reasonCode,
+              reason: (err instanceof Error ? err.message : 'assertion_verification_failed').slice(0, 200),
+            },
         });
         finishFailure(reasonCode);
         return;
@@ -1854,6 +1905,7 @@ export function createAuthRouter(
       const lookup = matchAndPinAllowlistedGoogleUser(
         services.repos.users,
         claims,
+        { deferPin: desktopMode },
       );
       if (lookup.status !== 'matched') {
         services.repos.audit.log({
@@ -1905,6 +1957,8 @@ export function createAuthRouter(
         const approveCsrfToken = randomBytes(24).toString('base64url');
         tx.status = 'awaiting_approval';
         tx.userId = user.id;
+        tx.googleSub = claims.sub;
+        tx.pendingPinSub = lookup.pendingPinSub;
         tx.verifiedEmail = claims.email;
         tx.userLoginName = user.loginName;
         tx.userRole = user.role;
@@ -1913,13 +1967,14 @@ export function createAuthRouter(
         tx.approveCsrfHash = createHash('sha256').update(approveCsrfToken).digest('hex');
         tx.approvalAttempts = 0;
 
+        const remainingSec = Math.max(1, Math.floor((tx.expiresAtMs - Date.now()) / 1000));
         setTransientCookie(
           req,
           res,
           services.config,
           GOOGLE_DESKTOP_APPROVE_COOKIE,
           approveCookieSecret,
-          300,
+          remainingSec,
           '/api/auth/google',
         );
 
@@ -1927,6 +1982,8 @@ export function createAuthRouter(
           state,
           csrfToken: approveCsrfToken,
           deviceLabel: tx.deviceLabel,
+          requesterIp: tx.sourceIp,
+          startedAtIso: tx.startedAtIso,
           verifiedEmail: claims.email,
           userLoginName: user.loginName,
           userRole: user.role,
@@ -1934,6 +1991,11 @@ export function createAuthRouter(
         return;
       }
 
+      const ua =
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent']
+          : '';
+      const webDeviceLabel = sanitizeDeviceLabel(undefined, ua);
       const sfDecision = decideSecondFactorForSignIn(services, req, user);
 
       if (!sfDecision.allow) {
@@ -1968,12 +2030,17 @@ export function createAuthRouter(
           return;
         }
         const mfaToken = generateRandomToken(24);
+        const expiresAtMs = Date.now() + 5 * 60_000;
         setChallenge(
           `gmfa:${mfaToken}`,
           {
             challenge: JSON.stringify({
               newlyPinned: lookup.newlyPinned,
               flow: 'hub_relay',
+              deviceLabel: webDeviceLabel,
+              googleSub: claims.sub,
+              verifiedEmail: claims.email,
+              expiresAtMs,
             }),
             userId: user.id,
             purpose: 'authenticate',
@@ -1994,16 +2061,12 @@ export function createAuthRouter(
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
-      const ua =
-        typeof req.headers['user-agent'] === 'string'
-          ? req.headers['user-agent']
-          : '';
       createIssuedSession(
         services,
         req,
         res,
         user.id,
-        sanitizeDeviceLabel(undefined, ua),
+        webDeviceLabel,
         false,
       );
 
@@ -2030,6 +2093,7 @@ export function createAuthRouter(
 
   router.post(
     '/google/desktop-approve',
+    express.urlencoded({ extended: false, limit: '32kb' }),
     asyncRoute((req, res) => {
       const sourceIp = extractSourceIp(req);
       const ipLimit = services.loginLimiter.check(`gdesk:approve:${sourceIp}`, 30, 60_000);
@@ -2052,7 +2116,7 @@ export function createAuthRouter(
       };
       const state = typeof body.state === 'string' ? body.state.trim() : '';
       const csrfToken = typeof body.csrfToken === 'string' ? body.csrfToken.trim() : '';
-      const decision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : 'approve';
+      const decision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : '';
       const cookieSecret = readRequestCookie(req.headers.cookie, GOOGLE_DESKTOP_APPROVE_COOKIE) ?? '';
 
       const tx = state ? desktopGoogleTxMap.get(state) : undefined;
@@ -2117,6 +2181,16 @@ export function createAuthRouter(
         return;
       }
 
+      if (decision !== 'approve') {
+        sendDesktopGoogleResultHtml(
+          res,
+          false,
+          'Unsupported desktop confirmation action. Choose Approve or Deny on the confirmation page.',
+          400,
+        );
+        return;
+      }
+
       const normalizedCode = normalizeUserCodeInput(body.userCode);
       const providedCodeHash = normalizedCode
         ? createHash('sha256').update(normalizedCode).digest('hex')
@@ -2154,12 +2228,67 @@ export function createAuthRouter(
           state,
           csrfToken: nextCsrfToken,
           deviceLabel: tx.deviceLabel,
+          requesterIp: tx.sourceIp,
+          startedAtIso: tx.startedAtIso,
           verifiedEmail: tx.verifiedEmail ?? '',
           userLoginName: tx.userLoginName ?? '',
           userRole: tx.userRole ?? 'Unknown',
           errorMessage: `Confirmation code did not match the code shown in HVR (attempt ${tx.approvalAttempts} of 5).`,
         });
         return;
+      }
+
+      const currentUser = tx.userId ? services.repos.users.findById(tx.userId) : null;
+      if (!currentUser || currentUser.isDisabled) {
+        tx.status = 'error';
+        tx.errorCode = 'user_disabled';
+        clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+        sendDesktopGoogleResultHtml(res, false, 'This Control Plane user account is unavailable.', 403);
+        return;
+      }
+      if (currentUser.lockedUntil && Date.parse(currentUser.lockedUntil) > Date.now()) {
+        tx.status = 'error';
+        tx.errorCode = 'account_locked';
+        clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+        sendDesktopGoogleResultHtml(res, false, 'This Control Plane user account is temporarily locked.', 429);
+        return;
+      }
+
+      const linkValid = isUserGoogleLinkValid(currentUser, tx.googleSub, tx.verifiedEmail);
+      if (!linkValid) {
+        tx.status = 'error';
+        tx.errorCode = 'not_allowlisted';
+        clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+        sendDesktopGoogleResultHtml(
+          res,
+          false,
+          'This account’s Google allowlist entry changed before approval.',
+          403,
+        );
+        return;
+      }
+
+      const expectedEmail = (tx.verifiedEmail ?? '').trim().toLowerCase();
+      if (tx.pendingPinSub && !currentUser.googleSub) {
+        let pinned: UserAuthRecord | null = null;
+        try {
+          pinned = services.repos.users.pinGoogleSub(currentUser.id, tx.pendingPinSub, expectedEmail);
+        } catch {
+          pinned = null;
+        }
+        if (!pinned) {
+          tx.status = 'error';
+          tx.errorCode = 'sub_mismatch';
+          clearTransientCookie(req, res, services.config, GOOGLE_DESKTOP_APPROVE_COOKIE, '/api/auth/google');
+          sendDesktopGoogleResultHtml(
+            res,
+            false,
+            'Google account subject mismatch while pinning allowlist.',
+            409,
+          );
+          return;
+        }
+        tx.newlyPinned = true;
       }
 
       tx.status = 'ready';
@@ -2238,6 +2367,12 @@ export function createAuthRouter(
         res.json({ status: 'error', error: 'account_locked' });
         return;
       }
+      if (!isUserGoogleLinkValid(user, tx.googleSub, tx.verifiedEmail)) {
+        res.json({ status: 'error', error: 'not_allowlisted' });
+        return;
+      }
+
+      const approvedDeviceLabel = tx.deviceLabel || sanitizeDeviceLabel(body.deviceLabel, '');
 
       const sfDecision = decideSecondFactorForSignIn(services, req, user);
 
@@ -2251,12 +2386,17 @@ export function createAuthRouter(
           return;
         }
         const mfaToken = generateRandomToken(24);
+        const expiresAtMs = Date.now() + 5 * 60_000;
         setChallenge(
           `gmfa:${mfaToken}`,
           {
             challenge: JSON.stringify({
               newlyPinned: Boolean(tx.newlyPinned),
               flow: 'hub_relay_desktop',
+              deviceLabel: approvedDeviceLabel,
+              googleSub: tx.googleSub,
+              verifiedEmail: tx.verifiedEmail,
+              expiresAtMs,
             }),
             userId: user.id,
             purpose: 'authenticate',
@@ -2277,16 +2417,12 @@ export function createAuthRouter(
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
-      const ua =
-        typeof req.headers['user-agent'] === 'string'
-          ? req.headers['user-agent']
-          : '';
       createIssuedSession(
         services,
         req,
         res,
         user.id,
-        sanitizeDeviceLabel(body.deviceLabel, ua),
+        approvedDeviceLabel,
         false,
       );
 
@@ -2301,6 +2437,7 @@ export function createAuthRouter(
         outcome: 'success',
         details: {
           method: 'hub_relay_desktop',
+          deviceLabel: approvedDeviceLabel,
           via: sfDecision.via,
           mfaVerified: false,
           newlyPinned: Boolean(tx.newlyPinned),
@@ -2309,6 +2446,37 @@ export function createAuthRouter(
 
       const refreshed = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);
       res.json({ status: 'authenticated', user: refreshed });
+    }),
+  );
+
+  router.post(
+    '/google/desktop-cancel',
+    asyncRoute((req, res) => {
+      const sourceIp = extractSourceIp(req);
+      const ipLimit = services.loginLimiter.check(`gdesk:cancel:${sourceIp}`, 60, 60_000);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
+        res.status(429).json({ error: 'Too many cancellation requests. Please wait.' });
+        return;
+      }
+      pruneDesktopGoogleTx();
+      const body = (req.body ?? {}) as { state?: unknown; pollToken?: unknown };
+      const state = typeof body.state === 'string' ? body.state.trim() : '';
+      const pollToken = typeof body.pollToken === 'string' ? body.pollToken.trim() : '';
+      const tx = state ? desktopGoogleTxMap.get(state) : undefined;
+      if (!tx) {
+        res.json({ ok: true });
+        return;
+      }
+      const providedHash = pollToken
+        ? createHash('sha256').update(pollToken).digest('hex')
+        : '';
+      if (!providedHash || !constantTimeStringEquals(providedHash, tx.pollHash)) {
+        res.status(403).json({ error: 'Invalid desktop sign-in handoff token.' });
+        return;
+      }
+      desktopGoogleTxMap.delete(state);
+      res.json({ ok: true });
     }),
   );
 
@@ -2368,29 +2536,63 @@ export function createAuthRouter(
           return JSON.parse(stored.challenge) as {
             newlyPinned?: boolean;
             flow?: string;
+            deviceLabel?: string;
+            googleSub?: string;
+            verifiedEmail?: string;
+            expiresAtMs?: number;
             attempts?: number;
           };
         } catch {
           return {};
         }
       })();
+      const remainingMfaMs =
+        typeof parsedChallenge.expiresAtMs === 'number'
+          ? parsedChallenge.expiresAtMs - Date.now()
+          : 5 * 60_000;
+      if (remainingMfaMs <= 0) {
+        res.status(401).json({ error: 'Google MFA session expired. Sign in with Google again.' });
+        return;
+      }
+
+      const runtime = resolveGoogleRuntimeConfig(services.config, services.repos.kvConfig);
+      if (!runtime.enabled || !isUserGoogleLinkValid(user, parsedChallenge.googleSub, parsedChallenge.verifiedEmail)) {
+        res.status(403).json({ error: 'Google sign-in is disabled or this account link is no longer valid.' });
+        return;
+      }
+
       const currentAttempts = typeof parsedChallenge.attempts === 'number' ? parsedChallenge.attempts : 0;
 
       const reStoreMfaChallenge = (nextAttempts: number) => {
+        const ttlMs = Math.max(1000, remainingMfaMs);
         setChallenge(
           `gmfa:${rawToken}`,
           {
             challenge: JSON.stringify({
               newlyPinned: Boolean(parsedChallenge.newlyPinned),
               flow: parsedChallenge.flow ?? 'hub_relay',
+              ...(parsedChallenge.deviceLabel ? { deviceLabel: parsedChallenge.deviceLabel } : {}),
+              ...(parsedChallenge.googleSub ? { googleSub: parsedChallenge.googleSub } : {}),
+              ...(parsedChallenge.verifiedEmail ? { verifiedEmail: parsedChallenge.verifiedEmail } : {}),
+              ...(typeof parsedChallenge.expiresAtMs === 'number'
+                ? { expiresAtMs: parsedChallenge.expiresAtMs }
+                : {}),
               attempts: nextAttempts,
             }),
             userId: user.id,
             purpose: 'authenticate',
           },
-          5 * 60_000,
+          ttlMs,
         );
-        setTransientCookie(req, res, services.config, GOOGLE_MFA_COOKIE, rawToken, 300, '/');
+        setTransientCookie(
+          req,
+          res,
+          services.config,
+          GOOGLE_MFA_COOKIE,
+          rawToken,
+          Math.max(1, Math.floor(ttlMs / 1000)),
+          '/',
+        );
       };
 
       if (!totpCode && !recoveryCode) {
@@ -2435,7 +2637,7 @@ export function createAuthRouter(
         req,
         res,
         user.id,
-        sanitizeDeviceLabel(body.deviceLabel, ua),
+        parsedChallenge.deviceLabel || sanitizeDeviceLabel(body.deviceLabel, ua),
         true,
         trustedId,
       );
