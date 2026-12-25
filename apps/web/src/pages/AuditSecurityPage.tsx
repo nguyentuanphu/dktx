@@ -133,7 +133,7 @@ export function AuditSecurityPage({
   helperBridge: helperBridgeProp,
   onUserUpdated,
 }: AuditSecurityPageProps) {
-  const { bi } = useSimpleMode();
+  const { lang, bi } = useSimpleMode();
   const isAdmin = canPerform(user.role, 'users:manage');
   const canAudit = canPerform(user.role, 'audit:read');
   const canDevices = canPerform(user.role, 'devices:manage');
@@ -321,13 +321,13 @@ export function AuditSecurityPage({
       setBanner({
         kind: report.userOnly ? 'success' : 'warning',
         text: report.userOnly
-          ? `Applied strict user-only Windows ACL on ${report.directoryPath}.`
-          : `ACL updated with warnings: ${report.issues.join(' | ')}`,
+          ? bi(`Đã khóa quyền thư mục chỉ cho user hiện tại trên ${report.directoryPath}.`, `Applied strict user-only Windows ACL on ${report.directoryPath}.`)
+          : bi(`Đã cập nhật quyền thư mục (có cảnh báo): ${report.issues.join(' | ')}`, `ACL updated with warnings: ${report.issues.join(' | ')}`),
       });
     } catch (err) {
       setBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to apply user-only folder permissions via HVR.exe.',
+        text: err instanceof Error ? err.message : bi('Không thể sửa quyền thư mục qua HVR.exe.', 'Unable to apply user-only folder permissions via HVR.exe.'),
       });
     } finally {
       setFixingHelperAcl(false);
@@ -358,10 +358,12 @@ export function AuditSecurityPage({
     setStepUpError(null);
     setPendingDialog({
       kind: 'erase_local_data',
-      title: 'Erase Local Control Plane Data',
-      description:
+      title: bi('Xóa dữ liệu Control Plane cục bộ', 'Erase Local Control Plane Data'),
+      description: bi(
+        'Xóa toàn bộ tài khoản HVR cục bộ, khóa Oracle đã mã hóa, passkey, phiên đăng nhập, nhật ký, master.key và file bootstrap trên máy này. Máy chủ Oracle Cloud và HNMO vẫn giữ nguyên.',
         'Removes all local dktx accounts, encrypted Oracle API keys, Tailscale ACL audit tokens, passkeys, sessions, audit logs, master.key, and bootstrap files on this host. Oracle Cloud instances and HNMO servers are untouched.',
-      confirmLabel: 'Erase All Local Control Plane Data',
+      ),
+      confirmLabel: bi('Xóa toàn bộ dữ liệu cục bộ', 'Erase All Local Control Plane Data'),
       requiredTargetName: 'erase-local-data',
     });
   };
@@ -394,7 +396,7 @@ export function AuditSecurityPage({
     event.preventDefault();
     const clean = totpVerifyCode.replace(/\D/g, '').slice(0, 6);
     if (clean.length !== 6) {
-      setBanner({ kind: 'error', text: 'Enter the 6-digit code from your authenticator app.' });
+      setBanner({ kind: 'error', text: bi('Nhập mã 6 số từ ứng dụng xác thực.', 'Enter the 6-digit code from your authenticator app.') });
       return;
     }
     setTotpBusy(true);
@@ -407,11 +409,11 @@ export function AuditSecurityPage({
         setBackupCodes(res.backupCodes);
       }
       onUserUpdated?.({ ...user, totpEnabled: true });
-      setBanner({ kind: 'success', text: 'TOTP 2FA enabled successfully.' });
+      setBanner({ kind: 'success', text: bi('Đã bật xác thực TOTP 2FA thành công.', 'TOTP 2FA enabled successfully.') });
     } catch (err) {
       setBanner({
         kind: 'error',
-        text: err instanceof ApiError ? err.message : 'Invalid TOTP verification code.',
+        text: err instanceof ApiError ? err.message : bi('Mã xác thực TOTP không hợp lệ.', 'Invalid TOTP verification code.'),
       });
     } finally {
       setTotpBusy(false);
@@ -433,11 +435,11 @@ export function AuditSecurityPage({
       const nextCount = res.passkeyCount ?? user.passkeyCount + 1;
       onUserUpdated?.({ ...user, passkeyCount: nextCount });
       await loadSelfSecurity();
-      setBanner({ kind: 'success', text: 'Registered WebAuthn Passkey successfully.' });
+      setBanner({ kind: 'success', text: bi('Đã đăng ký Passkey thành công.', 'Registered WebAuthn Passkey successfully.') });
     } catch (err) {
       setBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Passkey registration cancelled or failed.',
+        text: err instanceof Error ? err.message : bi('Đã hủy hoặc lỗi khi đăng ký Passkey.', 'Passkey registration cancelled or failed.'),
       });
     } finally {
       setPasskeyBusy(false);
@@ -449,11 +451,11 @@ export function AuditSecurityPage({
     try {
       await api.revokeSession(sessionId);
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-      setBanner({ kind: 'info', text: 'Session revoked.' });
+      setBanner({ kind: 'info', text: bi('Đã thu hồi phiên đăng nhập.', 'Session revoked.') });
     } catch (err) {
       setBanner({
         kind: 'error',
-        text: err instanceof ApiError ? err.message : 'Failed to revoke session.',
+        text: err instanceof ApiError ? err.message : bi('Không thể thu hồi phiên đăng nhập.', 'Failed to revoke session.'),
       });
     }
   };
@@ -465,12 +467,12 @@ export function AuditSecurityPage({
       await loadSelfSecurity();
       setBanner({
         kind: 'info',
-        text: `Revoked ${res.revokedCount ?? 0} other session(s).`,
+        text: bi(`Đã thu hồi ${res.revokedCount ?? 0} phiên đăng nhập khác.`, `Revoked ${res.revokedCount ?? 0} other session(s).`),
       });
     } catch (err) {
       setBanner({
         kind: 'error',
-        text: err instanceof ApiError ? err.message : 'Failed to revoke other sessions.',
+        text: err instanceof ApiError ? err.message : bi('Không thể thu hồi các phiên khác.', 'Failed to revoke other sessions.'),
       });
     }
   };
@@ -483,13 +485,13 @@ export function AuditSecurityPage({
       if (pendingDialog.kind === 'disable_totp') {
         await api.disableTotp(proof);
         onUserUpdated?.({ ...user, totpEnabled: false });
-        setBanner({ kind: 'info', text: 'TOTP 2FA disabled.' });
+        setBanner({ kind: 'info', text: bi('Đã tắt xác thực TOTP.', 'TOTP 2FA disabled.') });
       } else if (pendingDialog.kind === 'delete_passkey') {
         await api.deletePasskey(pendingDialog.passkey.id, proof);
         const refreshed = await api.listPasskeys();
         setPasskeys(refreshed);
         onUserUpdated?.({ ...user, passkeyCount: refreshed.length });
-        setBanner({ kind: 'info', text: `Deleted passkey "${pendingDialog.passkey.label}".` });
+        setBanner({ kind: 'info', text: bi(`Đã xóa Passkey "${pendingDialog.passkey.label}".`, `Deleted passkey "${pendingDialog.passkey.label}".`) });
       } else if (pendingDialog.kind === 'create_user' || pendingDialog.kind === 'create_user_google') {
         const created = await api.createUser({
           loginName: pendingDialog.loginName,
@@ -502,7 +504,7 @@ export function AuditSecurityPage({
         setNewUserName('');
         setNewUserPassword('');
         setNewUserGoogleEmail('');
-        setBanner({ kind: 'success', text: `Created user "${created.loginName}" (${created.role}).` });
+        setBanner({ kind: 'success', text: bi(`Đã tạo người dùng "${created.loginName}" (${created.role}).`, `Created user "${created.loginName}" (${created.role}).`) });
       } else if (pendingDialog.kind === 'update_user') {
         const updated = await api.updateUser(pendingDialog.userId, {
           role: pendingDialog.role,
@@ -517,7 +519,7 @@ export function AuditSecurityPage({
         if (updated.id === user.id) {
           onUserUpdated?.(updated);
         }
-        setBanner({ kind: 'success', text: `Updated user "${updated.loginName}".` });
+        setBanner({ kind: 'success', text: bi(`Đã cập nhật "${updated.loginName}".`, `Updated user "${updated.loginName}".`) });
       } else if (pendingDialog.kind === 'update_google_config') {
         const saved = await api.updateGoogleAuthConfig({
           enabled: pendingDialog.enabled,
@@ -528,8 +530,8 @@ export function AuditSecurityPage({
         setBanner({
           kind: 'success',
           text: saved.enabled
-            ? 'Google Sign-In via hnmo.au enabled.'
-            : 'Google Sign-In disabled (local Break-Glass login remains active).',
+            ? bi('Đã bật đăng nhập Google qua hnmo.au.', 'Google Sign-In via hnmo.au enabled.')
+            : bi('Đã tắt đăng nhập Google (vẫn giữ đăng nhập cục bộ).', 'Google Sign-In disabled (local Break-Glass login remains active).'),
         });
       } else if (pendingDialog.kind === 'pair_device') {
         const res = await api.pairDevice({
@@ -814,8 +816,8 @@ export function AuditSecurityPage({
                       <td>
                         <strong>{pk.label}</strong>
                       </td>
-                      <td>{formatShortTimestamp(pk.createdAt)}</td>
-                      <td>{formatShortTimestamp(pk.lastUsedAt)}</td>
+                      <td>{formatShortTimestamp(pk.createdAt, lang)}</td>
+                      <td>{formatShortTimestamp(pk.lastUsedAt, lang)}</td>
                       <td>
                         <button
                           type="button"
@@ -878,47 +880,47 @@ export function AuditSecurityPage({
         {sessions.length === 0 ? (
           <div className="dktx-hint">{bi('Không có phiên nào đang hoạt động.', 'No active sessions found.')}</div>
         ) : (
-          <div className="dktx-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%' }}>
-            <table className="dktx-table">
-              <thead>
-                <tr>
-                  <th>{bi('Thiết bị', 'Device')}</th>
-                  <th>{bi('Địa chỉ IP', 'Source IP')}</th>
-                  <th>{bi('Hoạt động cuối', 'Last Seen')}</th>
-                  <th>{bi('Hết hạn', 'Expires')}</th>
-                  <th>{bi('Thao tác', 'Action')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sessions.map((s) => (
-                  <tr key={s.id}>
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <strong>{s.deviceLabel}</strong>
-                        {s.current && <span className="dktx-badge dktx-badge-ok">{bi('Hiện tại', 'Current')}</span>}
-                      </div>
-                      <div className="dktx-hint" style={{ fontSize: 11 }}>
-                        {s.userAgent}
-                      </div>
-                    </td>
-                    <td>
-                      <code className="dktx-code">{s.ipAddress}</code>
-                    </td>
-                    <td>{formatShortTimestamp(s.lastSeenAt)}</td>
-                    <td>{formatShortTimestamp(s.expiresAt)}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="dktx-btn dktx-btn-danger dktx-btn-sm"
-                        onClick={() => void handleRevokeSession(s.id)}
-                      >
-                        {s.current ? bi('Đăng xuất', 'Sign out') : bi('Thu hồi', 'Revoke')}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: 10 }}>
+            {sessions.map((s) => (
+              <div
+                key={s.id}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  background: 'rgba(15, 23, 42, 0.55)',
+                  border: '1px solid rgba(148, 163, 184, 0.18)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                    <strong>{s.deviceLabel}</strong>
+                    {s.current && <span className="dktx-badge dktx-badge-ok">{bi('Hiện tại', 'Current')}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-danger dktx-btn-sm"
+                    onClick={() => void handleRevokeSession(s.id)}
+                  >
+                    {s.current ? bi('Đăng xuất', 'Sign out') : bi('Thu hồi', 'Revoke')}
+                  </button>
+                </div>
+                <div style={{ fontSize: 12.5 }}>
+                  <span className="dktx-hint">{bi('Địa chỉ IP:', 'Source IP:')}</span>{' '}
+                  <code className="dktx-code" style={{ whiteSpace: 'nowrap' }}>{s.ipAddress}</code>
+                </div>
+                <div className="dktx-hint" style={{ fontSize: 12 }}>
+                  {bi('Hoạt động cuối:', 'Last seen:')} {formatShortTimestamp(s.lastSeenAt, lang)} ·{' '}
+                  {bi('Hết hạn:', 'Expires:')} {formatShortTimestamp(s.expiresAt, lang)}
+                </div>
+                <div className="dktx-hint" style={{ fontSize: 11, wordBreak: 'break-word' }}>
+                  {s.userAgent}
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </section>
@@ -956,21 +958,28 @@ export function AuditSecurityPage({
           {googleConfig && (
             <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 12, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
               <div>
-                <strong>Identity Relay Hub:</strong> <code className="dktx-code">{googleConfig.hubOrigin}</code>{' '}
+                <strong>{bi('Máy chủ định danh:', 'Identity Relay Hub:')}</strong> <code className="dktx-code">{googleConfig.hubOrigin}</code>{' '}
                 {googleConfig.keyPinned && googleConfig.keyId ? (
-                  <span className="dktx-hint">(Pinned Key ID: <code>{googleConfig.keyId}</code>)</span>
+                  <span className="dktx-hint">
+                    ({bi('Mã khóa đã ghim:', 'Pinned Key ID:')} <code>{googleConfig.keyId}</code>)
+                  </span>
                 ) : (
-                  <span className="dktx-hint">(Key not yet pinned; Local Break-Glass Admin Login remains active)</span>
+                  <span className="dktx-hint">
+                    ({bi('Chưa ghim khóa; đăng nhập Admin cục bộ vẫn hoạt động', 'Key not yet pinned; Local Break-Glass Admin Login remains active')})
+                  </span>
                 )}
               </div>
               <div>
-                <strong>Control Plane Callback:</strong>{' '}
+                <strong>{bi('Địa chỉ callback:', 'Control Plane Callback:')}</strong>{' '}
                 <code className="dktx-code" style={{ wordBreak: 'break-all' }}>
                   {googleConfig.redirectUri}
                 </code>
               </div>
               <div className="dktx-hint" style={{ fontSize: 12 }}>
-                When approving a sign-in, hnmo.au shows/verifies this receiving HVR callback origin and records this Control Plane host/VPS IP for the code exchange in your hnmo.au sign-in history.
+                {bi(
+                  'Khi xác nhận đăng nhập, hnmo.au sẽ đối chiếu đúng địa chỉ callback này và ghi lại vào lịch sử đăng nhập.',
+                  'When approving a sign-in, hnmo.au shows/verifies this receiving HVR callback origin and records this Control Plane host/VPS IP for the code exchange in your hnmo.au sign-in history.',
+                )}
               </div>
             </div>
           )}
@@ -1456,7 +1465,7 @@ export function AuditSecurityPage({
                         {u.isDisabled ? bi('Đã khóa', 'Disabled') : bi('Hoạt động', 'Active')}
                       </span>
                     </td>
-                    <td>{formatShortTimestamp(u.lastLoginAt)}</td>
+                    <td>{formatShortTimestamp(u.lastLoginAt, lang)}</td>
                     <td>
                       <button
                         type="button"
@@ -1615,7 +1624,7 @@ export function AuditSecurityPage({
                   auditEntries.map((entry) => (
                     <tr key={entry.id}>
                       <td>{entry.seq}</td>
-                      <td>{formatShortTimestamp(entry.timestampUtc)}</td>
+                      <td>{formatShortTimestamp(entry.timestampUtc, lang)}</td>
                       <td>
                         <div>
                           <strong>{entry.actorLoginName}</strong>{' '}
@@ -1687,8 +1696,10 @@ export function AuditSecurityPage({
       ) : (
         <section className="dktx-card" aria-label="Audit Log Access">
           <div className="dktx-hint">
-            Tamper-evident Audit Log viewer, User Management, and Helper Device pairing require{' '}
-            <strong>Administrator</strong> role.
+            {bi(
+              'Mục xem nhật ký kiểm toán, quản lý người dùng và thiết bị chỉ dành cho quyền Administrator.',
+              'Tamper-evident Audit Log viewer, User Management, and Helper Device pairing require Administrator role.',
+            )}
           </div>
         </section>
       )}
@@ -1728,21 +1739,21 @@ export function AuditSecurityPage({
               gap: 10,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <strong>Windows Helper App (<code className="dktx-code">HVR.exe</code>)</strong>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong>{bi('Ứng dụng Windows Helper', 'Windows Helper App')} (<code className="dktx-code">HVR.exe</code>)</strong>
               {helperFolderSecurity ? (
                 <span className={helperFolderSecurity.userOnly ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
-                  {helperFolderSecurity.userOnly ? '✓ User-Only NTFS ACL' : '⚠ Permission Risk'}
+                  {helperFolderSecurity.userOnly ? bi('✓ Chỉ dành cho user', '✓ User-Only NTFS ACL') : bi('⚠ Cảnh báo quyền', '⚠ Permission Risk')}
                 </span>
               ) : (
-                <span className="dktx-badge dktx-badge-muted">HVR.exe Not Paired / Offline</span>
+                <span className="dktx-badge dktx-badge-muted">{bi('Chưa ghép nối / Tắt', 'HVR.exe Not Paired / Offline')}</span>
               )}
             </div>
 
             {helperFolderSecurity ? (
               <>
                 <div className="dktx-hint" style={{ fontSize: 12 }}>
-                  Folder: <code className="dktx-code">{helperFolderSecurity.directoryPath}</code>
+                  {bi('Thư mục:', 'Folder:')} <code className="dktx-code">{helperFolderSecurity.directoryPath}</code>
                   <div style={{ marginTop: 4 }}>{helperFolderSecurity.summary}</div>
                 </div>
                 {helperFolderSecurity.issues.length > 0 && (
@@ -1758,7 +1769,7 @@ export function AuditSecurityPage({
                       disabled={fixingHelperAcl}
                       onClick={() => void handleFixHelperFolderPermissions()}
                     >
-                      {fixingHelperAcl ? 'Enforcing ACL…' : 'Enforce User-Only ACL'}
+                      {fixingHelperAcl ? bi('Đang sửa quyền…', 'Enforcing ACL…') : bi('Khóa quyền user hiện tại', 'Enforce User-Only ACL')}
                     </button>
                   )}
                   <button
@@ -1767,14 +1778,16 @@ export function AuditSecurityPage({
                     disabled={erasingHelperData}
                     onClick={() => void handleEraseHelperLocalData()}
                   >
-                    {erasingHelperData ? 'Erasing HVR Data…' : 'Erase Local Data (HVR.exe)…'}
+                    {erasingHelperData ? bi('Đang xóa dữ liệu…', 'Erasing HVR Data…') : bi('Xóa dữ liệu cục bộ (HVR.exe)…', 'Erase Local Data (HVR.exe)…')}
                   </button>
                 </div>
               </>
             ) : (
               <div className="dktx-hint" style={{ fontSize: 12 }}>
-                Pair or launch <code className="dktx-code">HVR.exe</code> on this Windows PC to inspect{' '}
-                <code className="dktx-code">%LOCALAPPDATA%\HVR-Remote</code> ACLs and erase local Windows vault keys.
+                {bi(
+                  'Mở HVR.exe trên máy Windows này để kiểm tra quyền thư mục dữ liệu và xóa khóa cục bộ khi cần.',
+                  'Pair or launch HVR.exe on this Windows PC to inspect local folder ACLs and erase local Windows vault keys.',
+                )}
               </div>
             )}
           </div>
@@ -1791,14 +1804,14 @@ export function AuditSecurityPage({
               gap: 10,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <strong>Control Plane Server Vault &amp; Database</strong>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong>{bi('Kho khóa & Database Control Plane', 'Control Plane Server Vault & Database')}</strong>
               {localSecurity ? (
                 <span className={localSecurity.userOnlyOk ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
-                  {localSecurity.userOnlyOk ? '✓ User-Only Checked' : '⚠ Permission Risk'}
+                  {localSecurity.userOnlyOk ? bi('✓ Đã khóa quyền user', '✓ User-Only Checked') : bi('⚠ Cảnh báo quyền', '⚠ Permission Risk')}
                 </span>
               ) : (
-                <span className="dktx-badge dktx-badge-muted">{canAudit ? 'Unavailable' : 'Admin Only'}</span>
+                <span className="dktx-badge dktx-badge-muted">{canAudit ? bi('Không khả dụng', 'Unavailable') : bi('Chỉ Admin', 'Admin Only')}</span>
               )}
             </div>
 
@@ -1817,10 +1830,10 @@ export function AuditSecurityPage({
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                       <strong>{folder.label}</strong>
                       <span className={folder.userOnly ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
-                        {folder.userOnly ? 'User-Only' : 'Exposed'}
+                        {folder.userOnly ? bi('Chỉ user này', 'User-Only') : bi('Bị lộ quyền', 'Exposed')}
                       </span>
                     </div>
-                    <div className="dktx-hint" style={{ fontSize: 11, marginTop: 2 }}>
+                    <div className="dktx-hint" style={{ fontSize: 11, marginTop: 2, wordBreak: 'break-all' }}>
                       <code className="dktx-code">{folder.path}</code> · {folder.summary}
                     </div>
                     {folder.issues.length > 0 && (
@@ -1840,7 +1853,7 @@ export function AuditSecurityPage({
                   className="dktx-btn dktx-btn-danger dktx-btn-sm"
                   onClick={handleRequestEraseControlPlane}
                 >
-                  Erase Local Data (Control Plane)…
+                  {bi('Xóa dữ liệu cục bộ (Control Plane)…', 'Erase Local Data (Control Plane)…')}
                 </button>
               </div>
             )}

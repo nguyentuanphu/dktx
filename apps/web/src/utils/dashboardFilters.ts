@@ -394,10 +394,22 @@ export function formatBytesPerSec(value: number | null | undefined): string {
   return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
 }
 
-export function formatShortTimestamp(iso: string | null | undefined): string {
-  if (!iso) return 'Never';
+export function formatShortTimestamp(
+  iso: string | null | undefined,
+  lang: 'vi' | 'en' = 'en',
+): string {
+  if (!iso) return lang === 'vi' ? 'Chưa có' : 'Never';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
+  if (lang === 'vi') {
+    return date.toLocaleString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).replace(',', '');
+  }
   return date.toLocaleString(undefined, {
     month: 'short',
     day: '2-digit',

@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type ChangeEvent } from 'react';
+import { useSimpleMode } from '../context/SimpleModeContext';
 
 export interface SafeSecretInputProps {
   id?: string;
@@ -48,9 +49,12 @@ export function SafeSecretInput({
   required = false,
   disabled = false,
   autoComplete = 'new-password',
-  securityHint = 'Enter locally — never share in chat',
+  securityHint,
 }: SafeSecretInputProps) {
+  const { bi } = useSimpleMode();
   const autoId = useId();
+  const effectiveHint =
+    securityHint ?? bi('Chỉ nhập tại máy — không gửi lên chat', 'Enter locally — never share in chat');
   const inputId = id ?? `secret-${autoId}`;
   const [replacing, setReplacing] = useState(false);
   const [revealed, setRevealed] = useState(false);
@@ -117,7 +121,7 @@ export function SafeSecretInput({
         <label htmlFor={inputId}>{label}</label>
         <span className="dktx-security-hint">
           <span aria-hidden="true">&#128274;</span>
-          {securityHint}
+          {effectiveHint}
         </span>
       </div>
 
@@ -153,7 +157,7 @@ export function SafeSecretInput({
                 rows={rows}
                 value={value}
                 onChange={(e) => onChange(e.target.value)}
-                placeholder={placeholder ?? 'Paste secret or PEM private key locally'}
+                placeholder={placeholder ?? bi('Dán khóa bí mật hoặc PEM tại máy', 'Paste secret or PEM private key locally')}
                 required={required && !hasExistingSecret}
                 disabled={disabled}
                 spellCheck={false}
@@ -167,7 +171,7 @@ export function SafeSecretInput({
                 className="dktx-input"
                 value={value}
                 onChange={(e) => onChange(e.target.value)}
-                placeholder={placeholder ?? 'Enter secret locally'}
+                placeholder={placeholder ?? bi('Nhập bí mật tại máy', 'Enter secret locally')}
                 required={required && !hasExistingSecret}
                 disabled={disabled}
                 autoComplete={autoComplete}
@@ -184,13 +188,13 @@ export function SafeSecretInput({
                 onClick={() => setRevealed((prev) => !prev)}
                 disabled={disabled}
               >
-                {revealed ? 'Mask' : 'Reveal locally'}
+                {revealed ? bi('Ẩn', 'Mask') : bi('Hiện tại máy', 'Reveal locally')}
               </button>
 
               {allowFileUpload && (
                 <label className="dktx-file-label">
                   <span aria-hidden="true">&#128196;</span>
-                  <span>Load .pem file</span>
+                  <span>{bi('Chọn file .pem', 'Load .pem file')}</span>
                   <input
                     type="file"
                     accept={accept}
@@ -210,7 +214,7 @@ export function SafeSecretInput({
                   }}
                   disabled={disabled}
                 >
-                  Clear
+                  {bi('Xóa', 'Clear')}
                 </button>
               )}
             </div>
@@ -222,7 +226,7 @@ export function SafeSecretInput({
                 onClick={handleCancelReplace}
                 disabled={disabled}
               >
-                Cancel replace
+                {bi('Hủy thay đổi', 'Cancel replace')}
               </button>
             )}
           </div>
