@@ -12,6 +12,7 @@ import {
   type ControlV2DeviceRole,
   type GeneratedOciKeySummary,
   type HnmoControlStatus,
+  type HnmoEncryptedBackupEntry,
   type HnmoLinkSummary,
   type IdleReclamationRisk,
   type InstanceMetricPoint,
@@ -2406,6 +2407,18 @@ export class HnmoLinksRepository {
         null,
       ),
       lastError: asNullableString(row.last_error) ?? rePairReason,
+      encryptedBackup: {
+        nightlyEnabled: row.nightly_backup_enabled === undefined ? true : Number(row.nightly_backup_enabled) === 1,
+        keyId: asNullableString(row.backup_key_id),
+        recoveryKeyConfirmedAt: asNullableString(row.backup_key_confirmed_at),
+        lastBackupAt: asNullableString(row.last_encrypted_backup_at),
+        lastBackupSha256: asNullableString(row.last_encrypted_backup_sha256),
+        lastAttemptAt: asNullableString(row.last_encrypted_backup_attempt_at),
+        consecutiveFailures: Number(row.encrypted_backup_failures ?? 0),
+        lastError: asNullableString(row.last_encrypted_backup_error),
+        retainedCount: Number(row.retained_count ?? 0),
+        maxRetained: 7,
+      },
     };
   }
 
@@ -2568,7 +2581,12 @@ export class HnmoLinksRepository {
         `SELECT instance_id, bridge_base_url,
                 (length(host_token_enc) > 0) AS has_host_token,
                 paired_device_id, paired_device_name, paired_role, auth_mode,
-                enabled, last_polled_at, last_status_json, last_error
+                enabled, last_polled_at, last_status_json, last_error,
+                nightly_backup_enabled, backup_key_id, backup_key_confirmed_at,
+                last_encrypted_backup_at, last_encrypted_backup_sha256,
+                last_encrypted_backup_attempt_at, encrypted_backup_failures,
+                last_encrypted_backup_error,
+                (SELECT COUNT(*) FROM hnmo_encrypted_backups b WHERE b.instance_id = hnmo_links.instance_id) AS retained_count
          FROM hnmo_links
          WHERE instance_id = ?`,
       )
@@ -2585,7 +2603,12 @@ export class HnmoLinksRepository {
         `SELECT instance_id, bridge_base_url,
                 (length(host_token_enc) > 0) AS has_host_token,
                 paired_device_id, paired_device_name, paired_role, auth_mode,
-                enabled, last_polled_at, last_status_json, last_error
+                enabled, last_polled_at, last_status_json, last_error,
+                nightly_backup_enabled, backup_key_id, backup_key_confirmed_at,
+                last_encrypted_backup_at, last_encrypted_backup_sha256,
+                last_encrypted_backup_attempt_at, encrypted_backup_failures,
+                last_encrypted_backup_error,
+                (SELECT COUNT(*) FROM hnmo_encrypted_backups b WHERE b.instance_id = hnmo_links.instance_id) AS retained_count
          FROM hnmo_links
          ORDER BY created_at ASC`,
       )
@@ -2667,6 +2690,230 @@ export class HnmoLinksRepository {
     const res = this.db
       .prepare('DELETE FROM hnmo_links WHERE instance_id = ?')
       .run(instanceId);
+    return Number(res.changes) > 0;
+  }
+
+  updateEncryptedBackupConfig(
+    instanceId: string,
+    input: {
+      nightlyEnabled?: boolean;
+      keyId?: string | null;
+      recoveryKeyConfirmed?: boolean;
+    },
+  ): HnmoLinkSummary | null {
+    const now = new Date().toISOString();
+    const sets: string[] = ['updated_at = ?'];
+    const params: SQLInputValue[] = [now];
+    if (typeof input.nightlyEnabled === 'boolean') {
+      sets.push('nightly_backup_enabled = ?');
+      params.push(input.nightlyEnabled ? 1 : 0);
+    }
+    if (input.keyId !== undefined) {
+      sets.push('backup_key_id = ?');
+      params.push(input.keyId);
+    }
+    if (input.recoveryKeyConfirmed === true) {
+      sets.push('backup_key_confirmed_at = ?');
+      params.push(now);
+    } else if (input.recoveryKeyConfirmed === false) {
+      sets.push('backup_key_confirmed_at = NULL');
+    }
+    params.push(instanceId);
+    this.db
+      .prepare(`UPDATE hnmo_links SET ${sets.join(', ')} WHERE instance_id = ?`)
+      .run(...params);
+    return this.getLinkByInstanceId(instanceId);
+  }
+
+  recordEncryptedBackupResult(
+    instanceId: string,
+    input: {
+      lastBackupAt?: string;
+      sha256?: string | null;
+      keyId?: string | null;
+      error?: string | null;
+      attemptAt?: string;
+    },
+  ): void {
+    const now = input.attemptAt ?? new Date().toISOString();
+    const hasError = typeof input.error === 'string' && input.error.length > 0;
+    this.db
+      .prepare(
+        `UPDATE hnmo_links
+         SET last_encrypted_backup_at = COALESCE(?, last_encrypted_backup_at),
+             last_encrypted_backup_sha256 = COALESCE(?, last_encrypted_backup_sha256),
+             backup_key_id = COALESCE(?, backup_key_id),
+             last_encrypted_backup_attempt_at = ?,
+             encrypted_backup_failures = CASE WHEN ? THEN COALESCE(encrypted_backup_failures, 0) + 1 ELSE 0 END,
+             last_encrypted_backup_error = ?,
+             updated_at = ?
+         WHERE instance_id = ?`,
+      )
+      .run(
+        input.lastBackupAt ?? null,
+        input.sha256 ?? null,
+        input.keyId ?? null,
+        now,
+        hasError ? 1 : 0,
+        input.error ?? null,
+        now,
+        instanceId,
+      );
+  }
+
+  addEncryptedBackupRecord(input: {
+    id?: string;
+    instanceId: string;
+    instanceLabel?: string | null;
+    fileName: string;
+    sha256: string;
+    sizeBytes: number;
+    createdUtc: string;
+    storedPath: string;
+    keyId?: string | null;
+    source?: 'nightly' | 'manual';
+    receivedAt?: string;
+  }): HnmoEncryptedBackupEntry {
+    const id = input.id ?? randomUUID();
+    const now = input.receivedAt ?? new Date().toISOString();
+    const source = input.source === 'manual' ? 'manual' : 'nightly';
+    this.db
+      .prepare(
+        `INSERT INTO hnmo_encrypted_backups (
+           id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.instanceId,
+        input.instanceLabel ?? null,
+        input.fileName,
+        input.sha256,
+        input.sizeBytes,
+        input.createdUtc,
+        input.storedPath,
+        input.keyId ?? null,
+        source,
+        now,
+      );
+    return {
+      id,
+      instanceId: input.instanceId,
+      fileName: input.fileName,
+      sha256: input.sha256,
+      sizeBytes: input.sizeBytes,
+      createdUtc: input.createdUtc,
+      keyId: input.keyId ?? null,
+      source,
+    };
+  }
+
+  listEncryptedBackups(
+    instanceId: string,
+    sourceFilter?: 'nightly' | 'manual',
+  ): Array<HnmoEncryptedBackupEntry & { storedPath: string; receivedAt: string }> {
+    const sql = sourceFilter
+      ? `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at
+         FROM hnmo_encrypted_backups
+         WHERE instance_id = ? AND source = ?
+         ORDER BY created_at DESC, rowid DESC`
+      : `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at
+         FROM hnmo_encrypted_backups
+         WHERE instance_id = ?
+         ORDER BY created_at DESC, rowid DESC`;
+    const rows = (
+      sourceFilter
+        ? this.db.prepare(sql).all(instanceId, sourceFilter)
+        : this.db.prepare(sql).all(instanceId)
+    ) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      instanceId: String(r.instance_id),
+      fileName: String(r.file_name),
+      sha256: String(r.sha256),
+      sizeBytes: Number(r.size_bytes),
+      createdUtc: String(r.created_utc),
+      storedPath: String(r.stored_path),
+      keyId: asNullableString(r.key_id),
+      source: r.source === 'manual' ? 'manual' : 'nightly',
+      receivedAt: String(r.created_at),
+    }));
+  }
+
+  listOrphanEncryptedBackups(): Array<HnmoEncryptedBackupEntry & { storedPath: string; instanceLabel: string | null; receivedAt: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT b.id, b.instance_id, b.instance_label, b.file_name, b.sha256, b.size_bytes, b.created_utc, b.stored_path, b.key_id, b.source, b.created_at
+         FROM hnmo_encrypted_backups b
+         LEFT JOIN instances i ON i.id = b.instance_id
+         WHERE i.id IS NULL
+         ORDER BY b.created_at DESC, b.rowid DESC`,
+      )
+      .all() as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      instanceId: String(r.instance_id),
+      instanceLabel: asNullableString(r.instance_label),
+      fileName: String(r.file_name),
+      sha256: String(r.sha256),
+      sizeBytes: Number(r.size_bytes),
+      createdUtc: String(r.created_utc),
+      storedPath: String(r.stored_path),
+      keyId: asNullableString(r.key_id),
+      source: r.source === 'manual' ? 'manual' : 'nightly',
+      receivedAt: String(r.created_at),
+    }));
+  }
+
+  getEncryptedBackupById(id: string): (HnmoEncryptedBackupEntry & { storedPath: string }) | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id
+         FROM hnmo_encrypted_backups
+         WHERE id = ?`,
+      )
+      .get(id) as Row | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      instanceId: String(row.instance_id),
+      fileName: String(row.file_name),
+      sha256: String(row.sha256),
+      sizeBytes: Number(row.size_bytes),
+      createdUtc: String(row.created_utc),
+      storedPath: String(row.stored_path),
+      keyId: asNullableString(row.key_id),
+    };
+  }
+
+  getEncryptedBackupRecord(
+    instanceId: string,
+    id: string,
+  ): (HnmoEncryptedBackupEntry & { storedPath: string }) | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id
+         FROM hnmo_encrypted_backups
+         WHERE instance_id = ? AND id = ?`,
+      )
+      .get(instanceId, id) as Row | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      instanceId: String(row.instance_id),
+      fileName: String(row.file_name),
+      sha256: String(row.sha256),
+      sizeBytes: Number(row.size_bytes),
+      createdUtc: String(row.created_utc),
+      storedPath: String(row.stored_path),
+      keyId: asNullableString(row.key_id),
+    };
+  }
+
+  deleteEncryptedBackupRecord(id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM hnmo_encrypted_backups WHERE id = ?')
+      .run(id);
     return Number(res.changes) > 0;
   }
 }

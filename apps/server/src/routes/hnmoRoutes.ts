@@ -1,15 +1,24 @@
+import { createReadStream } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import net from 'node:net';
+import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type Response } from 'express';
 import {
   canPerform,
   extractHnmoPairingCode,
+  isLoopbackHost,
+  isPrivateMeshHost,
   validatePrivateBridgeUrl,
+  type HnmoConnectionCheckPortResult,
+  type HnmoConnectionCheckResult,
   type StepUpProof,
 } from '@dktx/shared';
 import {
   HnmoBridgeError,
   type HnmoRealmAction,
 } from '../services/hnmoBridge.js';
+import { exportAndStoreEncryptedBackup } from '../services/hnmoEncryptedBackup.js';
 import {
   asyncRoute,
   getParam,
@@ -25,14 +34,42 @@ const DESTRUCTIVE_HNMO_ACTIONS = new Set([
   'realm:stop',
   'stop',
   'host:restart',
+  'host:start',
   'restart-countdown',
   'maintenance',
   'update',
   'emergency-lock',
 ]);
 
+function isPublicIpAddress(rawIp: string | null | undefined): string | null {
+  const trimmed = typeof rawIp === 'string' ? rawIp.trim() : '';
+  if (!trimmed || net.isIP(trimmed) === 0) return null;
+  if (isLoopbackHost(trimmed) || isPrivateMeshHost(trimmed)) return null;
+  return trimmed;
+}
+
+async function probeExternalTcpPort(host: string, port: number, timeoutMs = 2500): Promise<boolean> {
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    return false;
+  }
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
 function isDestructiveHnmoAction(action: string, season: string): boolean {
-  if (action === 'restart' && !season) {
+  if ((action === 'restart' || action === 'start') && !season) {
     return true;
   }
   return DESTRUCTIVE_HNMO_ACTIONS.has(action);
@@ -67,7 +104,11 @@ function handleBridgeError(res: Response, err: unknown): void {
     let code: string = err.code;
     let rePairRequired = false;
     let messageVi = err.messageVi;
-    if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
+    if (err.bridgeErrorCode === 'needs_google') {
+      status = 409;
+      code = 'NEEDS_GOOGLE';
+      messageVi = 'Đăng nhập Google trên máy chủ để dùng điều khiển từ xa';
+    } else if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
       status = 400;
     } else if (
       err.statusCode === 400 ||
@@ -186,6 +227,70 @@ export function createHnmoRouter(services: AppServices): Router {
     listLinksHandler,
   );
 
+  router.get(
+    '/encrypted-backups/orphans',
+    requireAuth(services),
+    requireRole(services, 'fleet:read'),
+    asyncRoute((_req, res) => {
+      const backups = services.repos.hnmoLinks
+        .listOrphanEncryptedBackups()
+        .map(({ storedPath: _stored, ...entry }) => entry);
+      res.json({ backups });
+    }),
+  );
+
+  router.delete(
+    '/encrypted-backups/orphans/:backupId',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const backupId = getParam(req, 'backupId');
+      const record = services.repos.hnmoLinks.getEncryptedBackupById(backupId);
+      if (!record) {
+        res.status(404).json({ error: 'Orphan encrypted backup not found.' });
+        return;
+      }
+
+      const stillExists = services.repos.instances.getInstanceById(record.instanceId);
+      if (stillExists) {
+        res.status(409).json({
+          error: 'Server still exists; cannot delete backup via orphan endpoint.',
+        });
+        return;
+      }
+
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'hnmo_link',
+        targetId: record.instanceId,
+        targetName: record.fileName,
+      });
+      if (!ok) return;
+
+      services.repos.hnmoLinks.deleteEncryptedBackupRecord(backupId);
+      await rm(record.storedPath, { force: true }).catch(() => {});
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo:encrypted_backup_orphan_delete',
+        targetType: 'hnmo_link',
+        targetId: record.instanceId,
+        outcome: 'success',
+        details: {
+          backupId,
+          fileName: record.fileName,
+          sha256: record.sha256,
+        },
+      });
+
+      res.json({ ok: true });
+    }),
+  );
+
   /**
    * Pairs this HVR control plane with a remote HNMO Bridge host using a one-time pairing
    * code or `hnmo-pair://<code>` QR payload (`POST /api/control/pairing/redeem`).
@@ -276,6 +381,13 @@ export function createHnmoRouter(services: AppServices): Router {
         allowedTailnetSuffix: services.config.tailnetSuffix,
       });
 
+      const updatedLink =
+        services.repos.hnmoLinks.updateEncryptedBackupConfig(instance.id, {
+          nightlyEnabled: true,
+          ...(redeemed.backupKeyId ? { keyId: redeemed.backupKeyId } : {}),
+          recoveryKeyConfirmed: Boolean(redeemed.backupKeySaved),
+        }) ?? link;
+
       services.repos.audit.log({
         actorUserId: auth.user.id,
         actorLoginName: auth.user.loginName,
@@ -294,14 +406,35 @@ export function createHnmoRouter(services: AppServices): Router {
       });
 
       res.json({
-        link,
+        link: updatedLink,
         device: {
           deviceId: redeemed.deviceId,
           name: redeemed.name,
           role: redeemed.role,
           createdUtc: redeemed.createdUtc,
         },
+        ...(redeemed.backupKeyId ? { backupKeyId: redeemed.backupKeyId } : {}),
+        ...(typeof redeemed.backupKeySaved === 'boolean'
+          ? { backupKeySaved: redeemed.backupKeySaved }
+          : {}),
       });
+
+      // Trigger the first encrypted backup directly after pairing (non-blocking).
+      const dataDir = services.config.dataDir;
+      if (dataDir && dataDir !== 'memory' && updatedLink.enabled && updatedLink.encryptedBackup?.nightlyEnabled) {
+        void exportAndStoreEncryptedBackup({
+          instanceId: instance.id,
+          instanceLabel: instance.displayName,
+          target: {
+            bridgeBaseUrl: link.bridgeBaseUrl,
+            bearerToken: redeemed.token,
+            mockMode,
+          },
+          hnmoBridge: services.hnmoBridge,
+          hnmoLinks: services.repos.hnmoLinks,
+          backupsRootDir: path.join(dataDir, 'hnmo-backups'),
+        }).catch(() => {});
+      }
     } catch (err) {
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -719,6 +852,26 @@ export function createHnmoRouter(services: AppServices): Router {
         return;
       }
 
+      if (action === 'kick-player' || action === 'broadcast') {
+        if (!canPerform(auth.user.role, 'hnmo:control_destructive')) {
+          services.repos.audit.log({
+            actorUserId: auth.user.id,
+            actorLoginName: auth.user.loginName,
+            actorRole: auth.user.role,
+            sourceIp: auth.sourceIp,
+            operation: 'hnmo:control_destructive',
+            targetType: 'hnmo_link',
+            targetId: instanceId,
+            outcome: 'denied',
+            details: { action, reason: 'insufficient_role' },
+          });
+          res.status(403).json({
+            error: 'Administrator role required for kick and broadcast operations.',
+          });
+          return;
+        }
+      }
+
       const isDestructive = isDestructiveHnmoAction(action, season);
       if (isDestructive) {
         if (!canPerform(auth.user.role, 'hnmo:control_destructive')) {
@@ -755,12 +908,36 @@ export function createHnmoRouter(services: AppServices): Router {
         let result: unknown = {};
         if (
           action === 'host:restart' ||
-          (action === 'restart' && !season)
+          action === 'host:start' ||
+          (action === 'restart' && !season) ||
+          (action === 'start' && !season)
         ) {
-          result = await services.hnmoBridge.restartHost(target, {
-            confirmText,
-            confirm: payload.confirm === false ? false : true,
-          });
+          const isHostStart = action === 'host:start' || (action === 'start' && !season);
+          if (isHostStart) {
+            const liveStatus = await services.hnmoBridge.getStatus(target).catch(() => null);
+            if (liveStatus && liveStatus.healthy && !liveStatus.crashState?.crashed) {
+              res.status(409).json({
+                error: 'HNMO is already running on this host; use host:restart to restart it.',
+              });
+              return;
+            }
+          }
+          try {
+            result = await services.hnmoBridge.restartHost(target, {
+              confirmText,
+              confirm: payload.confirm === false ? false : true,
+            });
+          } catch (startErr) {
+            if (isHostStart) {
+              res.status(502).json({
+                error: "HNMO doesn't answer on that computer and must be started there.",
+                messageVi: 'HNMO không phản hồi trên máy chủ đó — hãy mở HNMO trực tiếp trên máy chủ.',
+                code: 'BRIDGE_UNREACHABLE',
+              });
+              return;
+            }
+            throw startErr;
+          }
         } else if (
           action === 'realm:start' ||
           action === 'realm:stop' ||
@@ -833,6 +1010,48 @@ export function createHnmoRouter(services: AppServices): Router {
           result = await services.hnmoBridge.emergencyLock(target, {
             confirmText,
           });
+        } else if (action === 'kick-player') {
+          const playerName =
+            typeof payload.playerName === 'string' ? payload.playerName.trim() : '';
+          const targetRealm =
+            typeof payload.realm === 'string' && payload.realm.trim()
+              ? payload.realm.trim()
+              : season;
+          result = await services.hnmoBridge.kickPlayer(target, {
+            realm: targetRealm,
+            playerName,
+            reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+          });
+        } else if (action === 'broadcast') {
+          const message =
+            typeof payload.message === 'string' ? payload.message.trim() : '';
+          result = await services.hnmoBridge.broadcastMessage(target, {
+            message,
+            realm: season || undefined,
+          });
+        } else if (action === 'set-season-visibility') {
+          if (!season) {
+            res.status(400).json({ error: 'realm or season is required for set-season-visibility.' });
+            return;
+          }
+          if (typeof payload.visible !== 'boolean') {
+            res.status(400).json({ error: 'payload.visible must be a boolean.' });
+            return;
+          }
+          result = await services.hnmoBridge.setSeasonVisibility(
+            target,
+            season,
+            payload.visible,
+          );
+        } else if (action === 'set-autostart') {
+          if (typeof payload.enabled !== 'boolean') {
+            res.status(400).json({ error: 'payload.enabled must be a boolean.' });
+            return;
+          }
+          result = await services.hnmoBridge.setAutostart(
+            target,
+            payload.enabled,
+          );
         } else {
           res.status(400).json({ error: `Unsupported HNMO action "${action}".` });
           return;
@@ -959,6 +1178,309 @@ export function createHnmoRouter(services: AppServices): Router {
       });
 
       res.json({ ok: true });
+    }),
+  );
+
+  router.post(
+    '/:instanceId/theme',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_safe'),
+    asyncRoute(async (req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+
+      const body = (req.body ?? {}) as { theme?: unknown };
+      const theme = body.theme;
+      if (
+        theme !== 'green' &&
+        theme !== 'blue' &&
+        theme !== 'gold' &&
+        theme !== 'red' &&
+        theme !== 'violet'
+      ) {
+        res.status(400).json({ error: 'Invalid theme preset.' });
+        return;
+      }
+
+      try {
+        const result = await services.hnmoBridge.syncTheme(resolved.target, theme);
+        res.json(result);
+      } catch (err) {
+        handleBridgeError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/:instanceId/connection-check',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_safe'),
+    asyncRoute(async (req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+
+      const body = (req.body ?? {}) as { scope?: unknown };
+      const scope: 'local' | 'external' = body.scope === 'external' ? 'external' : 'local';
+
+      try {
+        const localOrMock: HnmoConnectionCheckResult = await services.hnmoBridge.checkConnection(
+          resolved.target,
+          scope,
+        );
+
+        if (scope === 'external') {
+          const publicHost = isPublicIpAddress(resolved.instance.publicIp);
+          if (!publicHost) {
+            res.json({
+              ...localOrMock,
+              scope: 'external',
+              ok: false,
+              tested: false,
+              testedFrom: null,
+              targetHost: null,
+              notTestedReason: 'Not tested from outside: no public IP address is configured for this instance.',
+              notTestedReasonVi: 'Chưa kiểm tra từ bên ngoài: máy chủ chưa có địa chỉ IP công khai.',
+              checkedAtUtc: new Date().toISOString(),
+            });
+            return;
+          }
+
+          if (resolved.target.mockMode) {
+            res.json({
+              ...localOrMock,
+              scope: 'external',
+              tested: true,
+              testedFrom: 'HVR Control Plane',
+              targetHost: publicHost,
+              notTestedReason: null,
+              notTestedReasonVi: null,
+            });
+            return;
+          }
+
+          const probeOne = async (
+            entry: HnmoConnectionCheckPortResult,
+          ): Promise<HnmoConnectionCheckPortResult> => {
+            if (!entry.ok) return entry;
+            const reachable = await probeExternalTcpPort(publicHost, entry.port);
+            return reachable
+              ? { ...entry, ok: true, blockedAt: 'none', detail: 'Reachable from HVR Control Plane' }
+              : {
+                  ...entry,
+                  ok: false,
+                  blockedAt: 'unknown',
+                  detail: 'Not reachable',
+                };
+          };
+
+          const [website, webGame, clientPorts] = await Promise.all([
+            probeOne(localOrMock.website),
+            probeOne(localOrMock.webGame),
+            Promise.all((localOrMock.clientPorts ?? []).map(probeOne)),
+          ]);
+          const allOk = website.ok && webGame.ok && clientPorts.every((p) => p.ok);
+          res.json({
+            ...localOrMock,
+            scope: 'external',
+            ok: allOk,
+            tested: true,
+            testedFrom: 'HVR Control Plane',
+            targetHost: publicHost,
+            notTestedReason: null,
+            notTestedReasonVi: null,
+            checkedAtUtc: new Date().toISOString(),
+            website,
+            webGame,
+            clientPorts,
+          });
+          return;
+        }
+
+        res.json({
+          ...localOrMock,
+          tested: true,
+          testedFrom: 'HNMO Host (Local)',
+          targetHost: '127.0.0.1',
+          notTestedReason: null,
+          notTestedReasonVi: null,
+        });
+      } catch (err) {
+        handleBridgeError(res, err);
+      }
+    }),
+  );
+
+  router.get(
+    '/:instanceId/encrypted-backups',
+    requireAuth(services),
+    requireRole(services, 'fleet:read'),
+    asyncRoute((req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const link = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+      if (!link) {
+        res.status(404).json({ error: 'No HNMO Bridge link configured for this instance.' });
+        return;
+      }
+      const backups = services.repos.hnmoLinks
+        .listEncryptedBackups(instanceId)
+        .map(({ storedPath: _stored, ...entry }) => entry);
+      res.json({
+        status: link.encryptedBackup ?? null,
+        backups,
+      });
+    }),
+  );
+
+  router.post(
+    '/:instanceId/encrypted-backup',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_safe'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const instanceId = getParam(req, 'instanceId');
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+
+      const dataDir = services.config.dataDir;
+      if (!dataDir || dataDir === 'memory') {
+        res.status(400).json({ error: 'Persistent dataDir is required to store encrypted backups.' });
+        return;
+      }
+
+      try {
+        const result = await exportAndStoreEncryptedBackup({
+          instanceId,
+          instanceLabel: resolved.instance.displayName,
+          target: resolved.target,
+          hnmoBridge: services.hnmoBridge,
+          hnmoLinks: services.repos.hnmoLinks,
+          backupsRootDir: path.join(dataDir, 'hnmo-backups'),
+          source: 'manual',
+        });
+        const updatedLink = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+
+        services.repos.audit.log({
+          actorUserId: auth.user.id,
+          actorLoginName: auth.user.loginName,
+          actorRole: auth.user.role,
+          sourceIp: auth.sourceIp,
+          operation: 'hnmo:encrypted_backup_export',
+          targetType: 'hnmo_link',
+          targetId: instanceId,
+          outcome: 'success',
+          details: {
+            fileName: result.entry.fileName,
+            sha256: result.entry.sha256,
+            prunedCount: result.prunedCount,
+          },
+        });
+
+        res.json({
+          ok: true,
+          entry: result.entry,
+          prunedCount: result.prunedCount,
+          link: updatedLink,
+        });
+      } catch (err) {
+        handleBridgeError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/:instanceId/encrypted-backup-config',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute((req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const instanceId = getParam(req, 'instanceId');
+      const link = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
+      if (!link) {
+        res.status(404).json({ error: 'No HNMO Bridge link configured for this instance.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        nightlyEnabled?: unknown;
+        recoveryKeyConfirmed?: unknown;
+      };
+      if (body.nightlyEnabled !== undefined && typeof body.nightlyEnabled !== 'boolean') {
+        res.status(400).json({ error: 'nightlyEnabled must be a boolean.' });
+        return;
+      }
+      if (
+        body.recoveryKeyConfirmed !== undefined &&
+        typeof body.recoveryKeyConfirmed !== 'boolean'
+      ) {
+        res.status(400).json({ error: 'recoveryKeyConfirmed must be a boolean.' });
+        return;
+      }
+
+      const updated = services.repos.hnmoLinks.updateEncryptedBackupConfig(instanceId, {
+        ...(typeof body.nightlyEnabled === 'boolean'
+          ? { nightlyEnabled: body.nightlyEnabled }
+          : {}),
+        ...(body.recoveryKeyConfirmed === true ? { recoveryKeyConfirmed: true } : {}),
+      });
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo:encrypted_backup_config',
+        targetType: 'hnmo_link',
+        targetId: instanceId,
+        outcome: 'success',
+        details: {
+          nightlyEnabled: updated?.encryptedBackup?.nightlyEnabled,
+          recoveryKeyConfirmed: Boolean(updated?.encryptedBackup?.recoveryKeyConfirmedAt),
+        },
+      });
+
+      res.json({ ok: true, link: updated });
+    }),
+  );
+
+  router.get(
+    '/:instanceId/encrypted-backups/:backupId/download',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_destructive'),
+    asyncRoute(async (req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const instanceId = getParam(req, 'instanceId');
+      const backupId = getParam(req, 'backupId');
+      const record = services.repos.hnmoLinks.getEncryptedBackupRecord(instanceId, backupId);
+      if (!record) {
+        res.status(404).json({ error: 'Encrypted backup not found.' });
+        return;
+      }
+
+      const safeAttachmentName =
+        record.fileName.replace(/["\\\r\n\x00-\x1f\x7f]/g, '') || 'hnmo-backup.enc';
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeAttachmentName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      await pipeline(createReadStream(record.storedPath), res);
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo:encrypted_backup_download',
+        targetType: 'hnmo_link',
+        targetId: instanceId,
+        outcome: 'success',
+        details: {
+          backupId,
+          fileName: safeAttachmentName,
+          sha256: record.sha256,
+          bytes: record.sizeBytes,
+        },
+      });
     }),
   );
 

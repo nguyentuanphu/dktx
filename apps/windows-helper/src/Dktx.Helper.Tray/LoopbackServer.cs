@@ -66,6 +66,7 @@ public sealed class LoopbackServer : IAsyncDisposable
     private readonly Func<CancellationToken, Task<(bool Ok, string Message)>>? _eraseLocalDataAsync;
     private readonly Func<string, string?, CancellationToken, Task<byte[]?>>? _resolveTicketPublicKeyAsync;
     private readonly IReadOnlyDictionary<string, byte[]>? _trustedTicketPublicKeys;
+    private readonly Action<string?, string?, string?>? _onAdminTargetUpdated;
     private readonly HelperSshTicketValidator _ticketValidator = new();
     private readonly bool _allowLoopbackMeshForTests;
     private readonly Action<string>? _log;
@@ -92,7 +93,8 @@ public sealed class LoopbackServer : IAsyncDisposable
         Func<FolderSecurityReport>? fixFolderSecurity = null,
         Func<CancellationToken, Task<(bool Ok, string Message)>>? eraseLocalDataAsync = null,
         Func<string, string?, CancellationToken, Task<byte[]?>>? resolveTicketPublicKeyAsync = null,
-        IReadOnlyDictionary<string, byte[]>? trustedTicketPublicKeys = null)
+        IReadOnlyDictionary<string, byte[]>? trustedTicketPublicKeys = null,
+        Action<string?, string?, string?>? onAdminTargetUpdated = null)
     {
         if (port is < 0 or > 65535)
         {
@@ -116,6 +118,7 @@ public sealed class LoopbackServer : IAsyncDisposable
         _eraseLocalDataAsync = eraseLocalDataAsync;
         _resolveTicketPublicKeyAsync = resolveTicketPublicKeyAsync;
         _trustedTicketPublicKeys = trustedTicketPublicKeys;
+        _onAdminTargetUpdated = onAdminTargetUpdated;
     }
 
     public int ListeningPort { get; private set; }
@@ -349,6 +352,20 @@ public sealed class LoopbackServer : IAsyncDisposable
                 string.Equals(path, "/api/admin-tunnel", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleAdminTunnelAsync(netStream, req, allowedOrigin, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/admin-panel-target", StringComparison.OrdinalIgnoreCase))
+            {
+                var bodyText = req.Body is { Length: > 0 } ? Encoding.UTF8.GetString(req.Body) : "{}";
+                using var doc = JsonDocument.Parse(bodyText);
+                var root = doc.RootElement;
+                var adminUrl = root.TryGetProperty("adminUrl", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
+                var bridgeUrl = root.TryGetProperty("bridgeUrl", out var b) && b.ValueKind == JsonValueKind.String ? b.GetString() : null;
+                var serverName = root.TryGetProperty("serverName", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
+                _onAdminTargetUpdated?.Invoke(adminUrl, bridgeUrl, serverName);
+                await WriteJsonAsync(netStream, 200, new { ok = true }, allowedOrigin, ct).ConfigureAwait(false);
                 return;
             }
 

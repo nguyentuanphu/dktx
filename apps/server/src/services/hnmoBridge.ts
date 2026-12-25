@@ -1,3 +1,4 @@
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
   extractHnmoPairingCode,
@@ -17,6 +18,7 @@ import {
   type ControlV2StatusResponse,
   type ControlV2UpdateResponse,
   type ControlV2UpdateTriggerResponse,
+  type HnmoConnectionCheckResult,
   type HnmoControlStatus,
   type HnmoPairingRedeemResult,
   type HnmoRealmStatus,
@@ -178,6 +180,7 @@ export function normalizeV2ToHnmoControlStatus(
     onlinePlayers: r.onlineCount,
     connectServerPort: r.connectServerPort,
     adminPort: r.adminPort,
+    visible: r.visible ?? true,
   }));
 
   const enabledRealms = realms.filter((r) => r.enabled);
@@ -282,6 +285,11 @@ export function normalizeV2ToHnmoControlStatus(
       (sum, r) => sum + (Number.isFinite(r.onlineCount) ? r.onlineCount : 0),
       0,
     ),
+    theme: v2.theme,
+    brand: v2.brand ?? null,
+    autostartEnabled: v2.autostartEnabled,
+    crashState: v2.crashState ?? null,
+    faults: Array.isArray(v2.faults) ? v2.faults : [],
   };
 }
 
@@ -369,6 +377,11 @@ function createInitialMockState(): MockBridgeState {
           remainingSeconds: null,
         },
       },
+      theme: 'green',
+      brand: null,
+      autostartEnabled: true,
+      crashState: { crashed: false },
+      faults: [],
       realms,
     },
     backups: {
@@ -910,6 +923,126 @@ export class HnmoBridgeClient {
       return res as T;
     }
 
+    if (method === 'POST' && path === '/api/control/v2/restart') {
+      state.v2Status.crashState = { crashed: false };
+      state.v2Status.healthy = true;
+      for (const r of state.v2Status.realms) {
+        if (r.enabled) {
+          r.running = true;
+          r.state = 'ready';
+        }
+      }
+      return { apiVersion: 'v2', ok: true } as T;
+    }
+
+    if (method === 'POST' && path.startsWith('/api/control/v2/realms/')) {
+      const parts = path.split('/').filter(Boolean);
+      // /api/control/v2/realms/:realm/:action
+      const realmKey = parts[4];
+      const realmAction = parts[5];
+      const targetRealm = state.v2Status.realms.find((r) => r.realm === realmKey);
+      if (targetRealm && realmAction === 'visibility') {
+        const b = (body ?? {}) as { visible?: unknown };
+        if (typeof b.visible === 'boolean') {
+          targetRealm.visible = b.visible;
+        }
+        return { apiVersion: 'v2', ok: true, realm: realmKey, visible: targetRealm.visible ?? true } as T;
+      }
+      if (targetRealm && (realmAction === 'start' || realmAction === 'restart')) {
+        targetRealm.running = true;
+        targetRealm.state = 'ready';
+        state.v2Status.crashState = { crashed: false };
+        state.v2Status.healthy = true;
+      } else if (targetRealm && realmAction === 'stop') {
+        targetRealm.running = false;
+        targetRealm.state = 'stopped';
+        targetRealm.onlineCount = 0;
+      }
+      return { apiVersion: 'v2', ok: true, realm: realmKey } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/theme') {
+      const b = (body ?? {}) as { theme?: unknown };
+      if (
+        b.theme === 'green' ||
+        b.theme === 'blue' ||
+        b.theme === 'gold' ||
+        b.theme === 'red' ||
+        b.theme === 'violet'
+      ) {
+        state.v2Status.theme = b.theme;
+      }
+      return { apiVersion: 'v2', ok: true, theme: state.v2Status.theme ?? 'green' } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/autostart') {
+      const b = (body ?? {}) as { enabled?: unknown };
+      if (typeof b.enabled === 'boolean') {
+        state.v2Status.autostartEnabled = b.enabled;
+      }
+      return {
+        apiVersion: 'v2',
+        ok: true,
+        autostartEnabled: Boolean(state.v2Status.autostartEnabled),
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/kick-player') {
+      const b = (body ?? {}) as { playerName?: unknown; realm?: unknown };
+      return {
+        apiVersion: 'v2',
+        ok: true,
+        kicked: true,
+        playerName: typeof b.playerName === 'string' ? b.playerName : '',
+        realm: typeof b.realm === 'string' ? b.realm : '',
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/broadcast') {
+      const b = (body ?? {}) as { message?: unknown };
+      return {
+        apiVersion: 'v2',
+        ok: true,
+        sent: true,
+        message: typeof b.message === 'string' ? b.message : '',
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/connection-check') {
+      const b = (body ?? {}) as { scope?: unknown };
+      const scope = b.scope === 'external' ? 'external' : 'local';
+      const clientPorts = state.v2Status.realms
+        .filter((r) => r.enabled)
+        .map((r) => ({
+          name: `${r.displayName} (ConnectServer)`,
+          port: r.connectServerPort,
+          ok: true,
+          blockedAt: 'none' as const,
+          detail: scope === 'external' ? 'Reachable from outside (mock)' : 'Listening locally (mock)',
+        }));
+      const res: HnmoConnectionCheckResult = {
+        ok: true,
+        checkedAtUtc: new Date().toISOString(),
+        scope,
+        website: {
+          name: 'Website',
+          port: 8080,
+          ok: true,
+          blockedAt: 'none',
+          detail: scope === 'external' ? 'Reachable from outside (mock)' : 'Listening locally (mock)',
+        },
+        webGame: {
+          name: 'Web Game',
+          port: 8080,
+          ok: true,
+          blockedAt: 'none',
+          detail: scope === 'external' ? 'Reachable from outside (mock)' : 'Listening locally (mock)',
+        },
+        clientPorts,
+      };
+      return res as T;
+    }
+
     return { apiVersion: 'v2', ok: true } as T;
   }
 
@@ -942,6 +1075,8 @@ export class HnmoBridgeClient {
         role: 'Administrator',
         token: `mock-bearer-${code.toLowerCase()}`,
         createdUtc: new Date().toISOString(),
+        backupKeyId: 'mock-key-1',
+        backupKeySaved: true,
       };
     }
 
@@ -993,6 +1128,12 @@ export class HnmoBridgeClient {
         typeof rec.createdUtc === 'string' && rec.createdUtc.trim()
           ? rec.createdUtc
           : new Date().toISOString(),
+      ...(typeof rec.backupKeyId === 'string' && rec.backupKeyId.trim()
+        ? { backupKeyId: rec.backupKeyId.trim() }
+        : {}),
+      ...(typeof rec.backupKeySaved === 'boolean'
+        ? { backupKeySaved: rec.backupKeySaved }
+        : {}),
     };
   }
 
@@ -1801,5 +1942,352 @@ export class HnmoBridgeClient {
       '/api/control/v2/emergency-lock',
       { confirmText },
     );
+  }
+
+  /**
+   * Syncs only `{ theme }` to the HNMO Bridge (`POST /api/control/v2/theme`).
+   * Never sends `brand` colors so host brand overrides remain authoritative.
+   */
+  async syncTheme(
+    target: HnmoBridgeTarget,
+    theme: 'green' | 'blue' | 'gold' | 'red' | 'violet',
+  ): Promise<{ ok: boolean; theme: string }> {
+    return this.requestJson<{ ok: boolean; theme: string }>(
+      target,
+      'POST',
+      '/api/control/v2/theme',
+      { theme },
+    );
+  }
+
+  /**
+   * Runs a local or external port check on the HNMO host (`POST /api/control/v2/connection-check`).
+   */
+  async checkConnection(
+    target: HnmoBridgeTarget,
+    scope: 'local' | 'external' = 'local',
+  ): Promise<HnmoConnectionCheckResult> {
+    return this.requestJson<HnmoConnectionCheckResult>(
+      target,
+      'POST',
+      '/api/control/v2/connection-check',
+      { scope },
+    );
+  }
+
+  /**
+   * Kicks an online player from a realm (`POST /api/control/v2/kick-player`).
+   */
+  async kickPlayer(
+    target: HnmoBridgeTarget,
+    payload: { realm: string; playerName: string; reason?: string },
+  ): Promise<{ ok: boolean }> {
+    const playerName = payload.playerName.trim();
+    const realm = payload.realm.trim();
+    if (!realm || !playerName) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'realm and playerName are required to kick a player.',
+        '/api/control/v2/kick-player',
+      );
+    }
+    return this.requestJson<{ ok: boolean }>(
+      target,
+      'POST',
+      '/api/control/v2/kick-player',
+      {
+        realm,
+        playerName,
+        ...(payload.reason ? { reason: payload.reason.trim() } : {}),
+      },
+    );
+  }
+
+  /**
+   * Broadcasts an in-game notice (`POST /api/control/v2/broadcast`).
+   */
+  async broadcastMessage(
+    target: HnmoBridgeTarget,
+    payload: { message: string; realm?: string },
+  ): Promise<{ ok: boolean }> {
+    const message = payload.message.trim();
+    if (!message) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'message is required for in-game broadcast.',
+        '/api/control/v2/broadcast',
+      );
+    }
+    return this.requestJson<{ ok: boolean }>(
+      target,
+      'POST',
+      '/api/control/v2/broadcast',
+      {
+        message,
+        ...(payload.realm ? { realm: payload.realm.trim() } : {}),
+      },
+    );
+  }
+
+  /**
+   * Shows or hides a season/realm in the HNMO launcher (`POST /api/control/v2/realms/:realm/visibility`).
+   */
+  async setSeasonVisibility(
+    target: HnmoBridgeTarget,
+    realm: string,
+    visible: boolean,
+  ): Promise<{ ok: boolean; visible: boolean }> {
+    const key = realm.trim();
+    if (!key) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'realm is required to update season visibility.',
+        '/api/control/v2/realms',
+      );
+    }
+    return this.requestJson<{ ok: boolean; visible: boolean }>(
+      target,
+      'POST',
+      `/api/control/v2/realms/${encodeURIComponent(key)}/visibility`,
+      { visible: Boolean(visible) },
+    );
+  }
+
+  /**
+   * Enables or disables "Start with Windows" for HNMO (`POST /api/control/v2/autostart`).
+   */
+  async setAutostart(
+    target: HnmoBridgeTarget,
+    enabled: boolean,
+  ): Promise<{ ok: boolean; autostartEnabled: boolean }> {
+    return this.requestJson<{ ok: boolean; autostartEnabled: boolean }>(
+      target,
+      'POST',
+      '/api/control/v2/autostart',
+      { enabled: Boolean(enabled) },
+    );
+  }
+
+  /**
+   * Streams an archive already encrypted on HNMO (`POST /api/control/v2/backups/encrypted-export`).
+   * The encryption key never leaves HNMO / the owner's recovery copy, and headers do not name the host.
+   */
+  async openEncryptedBackupStream(
+    target: HnmoBridgeTarget,
+    opts: { keyId?: string; headerTimeoutMs?: number; idleTimeoutMs?: number } = {},
+    abortSignal?: AbortSignal,
+  ): Promise<{
+    stream: Readable;
+    sha256: string;
+    contentLength: number;
+    createdUtc: string;
+    keyId: string | null;
+    abort: () => void;
+  }> {
+    const path = '/api/control/v2/backups/encrypted-export';
+    const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
+    const token = (target.bearerToken ?? target.hostToken ?? '').trim();
+    if (!token) {
+      throw new HnmoBridgeError('INVALID_ARGUMENT', 'HNMO Bridge bearer token is required.', path);
+    }
+    const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
+    const nowIso = new Date().toISOString();
+
+    if (useMock) {
+      const keyMaterial = createHash('sha256')
+        .update(opts.keyId || 'mock-key-1', 'utf8')
+        .digest();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', keyMaterial, iv);
+      const plaintext = Buffer.from(
+        JSON.stringify({ kind: 'hnmo-mock-backup', createdUtc: nowIso }),
+        'utf8',
+      );
+      const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const encryptedBuf = Buffer.concat([
+        Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+        iv,
+        tag,
+        ciphertext,
+      ]);
+      const sha256 = createHash('sha256').update(encryptedBuf).digest('hex');
+      const stream = Readable.from([encryptedBuf]);
+      return {
+        stream,
+        sha256,
+        contentLength: encryptedBuf.byteLength,
+        createdUtc: nowIso,
+        keyId: opts.keyId ?? 'mock-key-1',
+        abort: () => stream.destroy(),
+      };
+    }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        controller.abort();
+      } else {
+        abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const headerTimeoutMs = Math.max(100, opts.headerTimeoutMs ?? 30 * 60_000);
+    const headerTimer = setTimeout(() => controller.abort(), headerTimeoutMs);
+    headerTimer.unref?.();
+
+    try {
+      const fetchImpl = this.customFetch ?? fetch;
+      const response = await fetchImpl(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/octet-stream, application/json',
+        },
+        body: JSON.stringify(opts.keyId ? { keyId: opts.keyId } : {}),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const rawText = await response.text().catch(() => '');
+        let parsed: unknown = null;
+        if (rawText.trim()) {
+          try {
+            parsed = JSON.parse(rawText) as unknown;
+          } catch {
+            parsed = null;
+          }
+        }
+        throw this.buildHttpError(path, response.status, parsed, rawText);
+      }
+
+      if (!response.body) {
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export returned an empty body.',
+          path,
+          response.status,
+        );
+      }
+
+      const sha256Header = response.headers.get('x-backup-sha256')?.trim().toLowerCase() ?? '';
+      if (!/^[0-9a-f]{64}$/.test(sha256Header)) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response is missing a valid x-backup-sha256 header.',
+          path,
+          response.status,
+        );
+      }
+
+      const sizeHeader = response.headers.get('x-backup-size-bytes')?.trim() ?? '';
+      if (!/^\d+$/.test(sizeHeader)) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response is missing a valid x-backup-size-bytes header.',
+          path,
+          response.status,
+        );
+      }
+      const contentLength = Number(sizeHeader);
+      if (!Number.isInteger(contentLength) || contentLength <= 0) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response reported size 0; refusing empty backup.',
+          path,
+          response.status,
+        );
+      }
+
+      const createdHeader = response.headers.get('x-backup-created-utc')?.trim() ?? '';
+      if (!createdHeader || !Number.isFinite(Date.parse(createdHeader))) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response is missing a valid x-backup-created-utc header.',
+          path,
+          response.status,
+        );
+      }
+
+      const idleTimeoutMs = Math.max(50, opts.idleTimeoutMs ?? 60_000);
+      const reader = response.body.getReader();
+      let reading = false;
+      let closed = false;
+
+      const stream = new Readable({
+        read() {
+          if (reading || closed) return;
+          reading = true;
+          let idleTimer: NodeJS.Timeout | null = setTimeout(() => {
+            closed = true;
+            controller.abort();
+            void reader.cancel().catch(() => {});
+            stream.destroy(new Error(`Encrypted backup stream stalled (no data for ${idleTimeoutMs}ms).`));
+          }, idleTimeoutMs);
+          idleTimer.unref?.();
+
+          reader.read().then(
+            ({ value, done }) => {
+              if (idleTimer) {
+                clearTimeout(idleTimer);
+                idleTimer = null;
+              }
+              reading = false;
+              if (closed) return;
+              if (done) {
+                closed = true;
+                stream.push(null);
+              } else {
+                stream.push(Buffer.from(value));
+              }
+            },
+            (err) => {
+              if (idleTimer) {
+                clearTimeout(idleTimer);
+                idleTimer = null;
+              }
+              reading = false;
+              if (!closed) {
+                closed = true;
+                stream.destroy(err instanceof Error ? err : new Error(String(err)));
+              }
+            },
+          );
+        },
+        destroy(err, cb) {
+          closed = true;
+          controller.abort();
+          void reader.cancel().catch(() => {});
+          cb(err);
+        },
+      });
+
+      const responseKeyId = response.headers.get('x-backup-key-id')?.trim() || null;
+
+      return {
+        stream,
+        sha256: sha256Header,
+        contentLength,
+        createdUtc: createdHeader,
+        keyId: responseKeyId,
+        abort: () => {
+          closed = true;
+          controller.abort();
+          stream.destroy();
+        },
+      };
+    } finally {
+      clearTimeout(headerTimer);
+      if (abortSignal) {
+        abortSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   }
 }

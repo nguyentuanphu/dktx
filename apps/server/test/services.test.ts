@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import test from 'node:test';
@@ -30,6 +33,24 @@ import {
   HnmoBridgeClient,
   HnmoBridgeError,
 } from '../src/services/hnmoBridge.js';
+import {
+  exportAndStoreEncryptedBackup,
+  runNightlyEncryptedBackupsIfDue,
+} from '../src/services/hnmoEncryptedBackup.js';
+
+function decryptHnmoEncryptedPayloadForTest(
+  encryptedBuffer: Buffer,
+  recoveryKey: string,
+): Buffer {
+  const magic = Buffer.from('HNMO-ENC-V1\n', 'utf8');
+  const iv = encryptedBuffer.subarray(magic.byteLength, magic.byteLength + 12);
+  const tag = encryptedBuffer.subarray(magic.byteLength + 12, magic.byteLength + 28);
+  const ciphertext = encryptedBuffer.subarray(magic.byteLength + 28);
+  const key = createHash('sha256').update(recoveryKey, 'utf8').digest();
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
 import { SafetyLockManager } from '../src/services/safetyLock.js';
 import { HelperSshTicketService } from '../src/services/helperTicket.js';
 import {
@@ -1806,4 +1827,607 @@ test('resolveTrustedCallbackOrigin preserves loopback/allowlist origins and reje
     }),
     'http://localhost:3410',
   );
+});
+
+test('HnmoBridgeClient PR 2: supports theme sync (without mutating brand), crashState/faults, connection check, launcher actions, and needs_google', async () => {
+  const mockClient = new HnmoBridgeClient({ mockMode: true });
+  const target = {
+    bridgeBaseUrl: 'http://100.64.0.10:8080',
+    bearerToken: 'mock-token',
+    mockMode: true,
+  };
+
+  // Sync theme, autostart, season visibility, kick, broadcast, connection-check in mock mode
+  const themeRes = await mockClient.syncTheme(target, 'violet');
+  assert.equal(themeRes.ok, true);
+  assert.equal(themeRes.theme, 'violet');
+
+  const visRes = await mockClient.setSeasonVisibility(target, 's6', false);
+  assert.equal(visRes.ok, true);
+  assert.equal(visRes.visible, false);
+
+  const autoRes = await mockClient.setAutostart(target, false);
+  assert.equal(autoRes.ok, true);
+  assert.equal(autoRes.autostartEnabled, false);
+
+  const kickRes = await mockClient.kickPlayer(target, { realm: 's6', playerName: 'TestHero' });
+  assert.equal(kickRes.ok, true);
+
+  const bcastRes = await mockClient.broadcastMessage(target, { message: 'Server maintenance in 5m' });
+  assert.equal(bcastRes.ok, true);
+
+  const localCheck = await mockClient.checkConnection(target, 'local');
+  assert.equal(localCheck.ok, true);
+  assert.equal(localCheck.scope, 'local');
+  assert.equal(localCheck.website.port, 8080);
+
+  const extCheck = await mockClient.checkConnection(target, 'external');
+  assert.equal(extCheck.ok, true);
+  assert.equal(extCheck.scope, 'external');
+
+  const statusAfter = await mockClient.getStatus(target);
+  assert.equal(statusAfter.theme, 'violet');
+  assert.equal(statusAfter.autostartEnabled, false);
+  assert.equal(statusAfter.realmStatuses?.[0]?.visible, false);
+
+  // Custom fetch: verify needs_google error forwarding and brand + crashState + faults pass-through
+  const sentThemeBodies: unknown[] = [];
+  const customClient = new HnmoBridgeClient({
+    fetchFn: async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/control/pairing/redeem')) {
+        return new Response(
+          JSON.stringify({
+            error: 'needs_google',
+            message: 'Host Google sign-in required.',
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/control/v2/theme')) {
+        sentThemeBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(JSON.stringify({ ok: true, theme: 'blue' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/control/v2/status')) {
+        const v2: ControlV2StatusResponse = {
+          apiVersion: 'v2',
+          version: '1.0.9',
+          adminUrl: 'http://100.64.0.10:8080/adminpanel/',
+          websiteAdminPath: 'adminpanel',
+          healthy: false,
+          uptimeSeconds: 0,
+          disk: { freeBytes: 10, totalBytes: 100, saveBytes: 5, lowDiskWarning: false },
+          lastBackupUtc: null,
+          crashWatch: { autoRestartOnCrash: true, unacknowledgedCount: 1, totalIncidents: 1 },
+          updateAvailable: false,
+          hostWindow: {
+            maintenance: false,
+            weekendBoost: false,
+            scheduledRestart: { active: false, minutes: null, targetUtc: null, remainingSeconds: null },
+          },
+          theme: 'blue',
+          brand: { accent: '#ff9900', background: '#111111' },
+          crashState: {
+            crashed: true,
+            reasonCode: 'DB_START_FAILED',
+            messageEn: 'Database failed to start.',
+            messageVi: 'Không khởi động được cơ sở dữ liệu.',
+            stoppedAtUtc: '2026-12-25T10:00:00Z',
+          },
+          faults: [
+            {
+              code: 'PORT_BLOCKED',
+              reasonCode: 'PORT_BLOCKED',
+              severity: 'error',
+              target: '44405',
+              messageEn: 'Port 44405 blocked.',
+              messageVi: 'Cổng 44405 bị chặn.',
+              fixEn: 'Open TCP 44405 in firewall.',
+              fixVi: 'Mở cổng TCP 44405 trên tường lửa.',
+            },
+          ],
+          realms: [],
+        };
+        return new Response(JSON.stringify(v2), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/control/v2/backups')) {
+        return new Response(JSON.stringify({ apiVersion: 'v2', totalBytes: 0, backups: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  await assert.rejects(
+    () => customClient.redeemPairing('http://100.64.0.10:8080', { code: 'ABCD-1234', name: 'PC' }, false),
+    (err: unknown) => err instanceof HnmoBridgeError && err.bridgeErrorCode === 'needs_google',
+  );
+
+  await customClient.syncTheme(
+    { bridgeBaseUrl: 'http://100.64.0.10:8080', bearerToken: 'tok', mockMode: false },
+    'blue',
+  );
+  assert.deepEqual(sentThemeBodies, [{ theme: 'blue' }]);
+
+  const st = await customClient.getStatus({
+    bridgeBaseUrl: 'http://100.64.0.10:8080',
+    bearerToken: 'tok',
+    mockMode: false,
+  });
+  assert.equal(st.brand?.accent, '#ff9900');
+  assert.equal(st.crashState?.crashed, true);
+  assert.equal(st.crashState?.reasonCode, 'DB_START_FAILED');
+  assert.equal(st.faults?.length, 1);
+  assert.equal(st.faults?.[0]?.reasonCode, 'PORT_BLOCKED');
+});
+
+test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never stores key, and restores byte-for-byte with recovery key', async () => {
+  const { db, repos } = createTestRepos();
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-pr3-enc-'));
+  try {
+    const acc = repos.oracleAccounts.createAccount({
+      label: 'PR3 Account',
+      providerMode: 'sandbox_mock',
+      homeRegion: 'ap-singapore-1',
+      regions: ['ap-singapore-1'],
+      privilegeMode: 'operator',
+      tenancyOcid: 'ocid1.tenancy.oc1..mockpr3',
+      userOcid: 'ocid1.user.oc1..mockpr3',
+      keyFingerprint: 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99',
+    });
+    const inst = repos.instances.upsertInstance({
+      oracleAccountId: acc.id,
+      ociInstanceId: 'ocid1.instance.oc1.sin.pr3',
+      displayName: 'sg-a1-secret-host',
+      region: 'ap-singapore-1',
+      compartmentId: 'ocid1.compartment.oc1..pr3',
+      lifecycleState: 'RUNNING',
+      shape: 'VM.Standard.A1.Flex',
+      ocpus: 4,
+      memoryGb: 24,
+      publicIp: null,
+      privateIp: '10.0.0.10',
+      tailscaleIp: '100.64.0.10',
+      tailscaleHostname: 'sg-a1-secret-host.tailnet.ts.net',
+      osName: 'Windows',
+    });
+    repos.hnmoLinks.upsertPairedLink({
+      instanceId: inst.id,
+      bridgeBaseUrl: 'http://100.64.0.10:8080',
+      bearerToken: 'tok-pr3',
+      pairedDeviceId: 'dev-pr3',
+      pairedDeviceName: 'HVR',
+      pairedRole: 'Administrator',
+    });
+
+    // Recovery key exists ONLY on HNMO / owner's offline copy — NEVER passed to HVR!
+    const recoveryKey = `HNMO-REC-${randomBytes(16).toString('hex')}`;
+    const originalPlaintext = Buffer.from(
+      JSON.stringify({
+        secretDatabaseDump: 'CREATE TABLE Character (Name TEXT); INSERT INTO Character VALUES ("Hero1");',
+        realm: 's6',
+      }),
+      'utf8',
+    );
+
+    let seq = 0;
+    const bridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        seq += 1;
+        const iv = randomBytes(12);
+        const aesKey = createHash('sha256').update(recoveryKey, 'utf8').digest();
+        const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
+        const ciphertext = Buffer.concat([cipher.update(originalPlaintext), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        const encryptedPayload = Buffer.concat([
+          Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+          iv,
+          tag,
+          ciphertext,
+        ]);
+        const sha256 = createHash('sha256').update(encryptedPayload).digest('hex');
+        const createdUtc = new Date(Date.UTC(2026, 11, 25, 1, seq, 0)).toISOString();
+
+        return new Response(encryptedPayload, {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            // Intentionally include host name in header to verify HVR strips/anonymizes it!
+            'x-backup-filename': `sg-a1-secret-host-backup-${seq}.enc`,
+            'x-backup-sha256': sha256,
+            'x-backup-size-bytes': String(encryptedPayload.byteLength),
+            'x-backup-created-utc': createdUtc,
+          },
+        });
+      },
+    });
+
+    const target = {
+      bridgeBaseUrl: 'http://100.64.0.10:8080',
+      bearerToken: 'tok-pr3',
+      mockMode: false,
+    };
+
+    // Export 9 backups -> retention must prune oldest 2 and keep last 7
+    let lastPruned = 0;
+    for (let i = 0; i < 9; i += 1) {
+      const res = await exportAndStoreEncryptedBackup({
+        instanceId: inst.id,
+        target,
+        hnmoBridge: bridge,
+        hnmoLinks: repos.hnmoLinks,
+        backupsRootDir: tmpDir,
+      });
+      lastPruned = res.prunedCount;
+    }
+    assert.equal(lastPruned, 1);
+
+    const retained = repos.hnmoLinks.listEncryptedBackups(inst.id);
+    assert.equal(retained.length, 7);
+
+    // Filenames on disk must NOT name the host, and only 7 files exist on disk
+    const instanceBackupDir = join(tmpDir, inst.id.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    const diskFiles = readdirSync(instanceBackupDir);
+    assert.equal(diskFiles.length, 7);
+    for (const f of diskFiles) {
+      assert.equal(f.toLowerCase().includes('sg-a1-secret-host'), false);
+    }
+
+    // Stored file is encrypted ciphertext (no plaintext leak, no recoveryKey stored)
+    const newest = retained[0]!;
+    const diskBytes = readFileSync(newest.storedPath);
+    assert.equal(diskBytes.toString('utf8').includes('secretDatabaseDump'), false);
+    assert.equal(diskBytes.toString('utf8').includes(recoveryKey), false);
+
+    // Real restore test: decrypt stored .enc file using ONLY the recovery key
+    const restored = decryptHnmoEncryptedPayloadForTest(diskBytes, recoveryKey);
+    assert.deepEqual(restored, originalPlaintext);
+
+    // Wrong recovery key fails authentication tag check
+    assert.throws(() => decryptHnmoEncryptedPayloadForTest(diskBytes, 'WRONG-RECOVERY-KEY'));
+
+    // Point 5: HNMO sending the same x-backup-filename twice must NOT overwrite older copy
+    const sameNameBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const buf = Buffer.concat([
+          Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+          Buffer.from('opaque-enc-payload', 'utf8'),
+        ]);
+        const sha = createHash('sha256').update(buf).digest('hex');
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'x-backup-filename': 'duplicate-name.enc',
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(buf.byteLength),
+            'x-backup-created-utc': '2026-12-25T02:00:00Z',
+          },
+        });
+      },
+    });
+    const dup1 = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      target,
+      hnmoBridge: sameNameBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+    });
+    const dup2 = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      target,
+      hnmoBridge: sameNameBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+    });
+    assert.notEqual(dup1.entry.fileName, dup2.entry.fileName);
+
+    // Point 2: Missing x-backup-sha256 or wrong size is refused AND does NOT prune existing 7 copies
+    const badHeaderBridge = new HnmoBridgeClient({
+      fetchFn: async () =>
+        new Response(Buffer.from('bad', 'utf8'), {
+          status: 200,
+          headers: {
+            'x-backup-size-bytes': '3',
+            'x-backup-created-utc': '2026-12-25T02:05:00Z',
+          },
+        }),
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: badHeaderBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /x-backup-sha256/i,
+    );
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+
+    // Point 6: Insufficient free disk space is refused cleanly
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: sameNameBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+          getFreeSpaceBytes: async () => 1024,
+        }),
+      /not enough free disk space/i,
+    );
+
+    // Point 3: Stalled stream aborts after idleTimeoutMs instead of hanging forever
+    const stalledBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const stalledStream = new ReadableStream<Uint8Array>({
+          start() {
+            // Intentionally never enqueue or close
+          },
+        });
+        return new Response(stalledStream, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': 'a'.repeat(64),
+            'x-backup-size-bytes': '100',
+            'x-backup-created-utc': '2026-12-25T02:10:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: stalledBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+          idleTimeoutMs: 80,
+        }),
+      /stalled/i,
+    );
+
+    // Point 4: Exponential backoff after failure (>= 1h) skips immediate retry and runs after 61m
+    const linkAfterFail = repos.hnmoLinks.getLinkByInstanceId(inst.id)!;
+    const failAtMs = Date.parse(linkAfterFail.encryptedBackup!.lastAttemptAt!);
+    const backoffSkip = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: failAtMs + 30 * 60 * 1000,
+    });
+    assert.equal(backoffSkip.length, 0);
+
+    // Point 4 (PR 23-2): Size 0 is refused and keeps existing 7 copies
+    const zeroSizeBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const empty = Buffer.alloc(0);
+        const sha = createHash('sha256').update(empty).digest('hex');
+        return new Response(empty, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': '0',
+            'x-backup-created-utc': '2026-12-25T02:15:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: zeroSizeBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /size 0/i,
+    );
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+
+    // Point 2 (PR 23-2): Skewed x-backup-created-utc (+/- 10 years) does NOT break arrival ordering or due checks
+    let skewSeq = 0;
+    const skewedBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        skewSeq += 1;
+        const buf = Buffer.concat([
+          Buffer.from('HNMO-ENC-V1\n', 'utf8'),
+          Buffer.from(`skew-payload-${skewSeq}`, 'utf8'),
+        ]);
+        const sha = createHash('sha256').update(buf).digest('hex');
+        const remoteUtc = skewSeq === 1 ? '2036-01-01T00:00:00Z' : '2016-01-01T00:00:00Z';
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(buf.byteLength),
+            'x-backup-created-utc': remoteUtc,
+          },
+        });
+      },
+    });
+    const baseArrivalMs = new Date(2026, 11, 26, 4, 0, 0).getTime();
+    const firstSkew = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      instanceLabel: inst.displayName,
+      target,
+      hnmoBridge: skewedBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+      nowMs: baseArrivalMs,
+    });
+    for (let k = 1; k <= 7; k += 1) {
+      await exportAndStoreEncryptedBackup({
+        instanceId: inst.id,
+        instanceLabel: inst.displayName,
+        target,
+        hnmoBridge: skewedBridge,
+        hnmoLinks: repos.hnmoLinks,
+        backupsRootDir: tmpDir,
+        nowMs: baseArrivalMs + k * 60_000,
+      });
+    }
+    const afterSkew = repos.hnmoLinks.listEncryptedBackups(inst.id);
+    assert.equal(afterSkew.length, 7);
+    assert.equal(
+      afterSkew.some((b) => b.id === firstSkew.entry.id),
+      false,
+      'Oldest copy by arrival must be pruned even if its remote header said +10 years (2036)',
+    );
+
+    // Point 5 (PR 23-2): Nightly scheduler skips outside 03:00-05:00 when < 24h & same/next day,
+    // runs at most 1 auto copy per day, AND runs at any hour when >= 24h have elapsed!
+    const sameDayAfternoon = new Date(2026, 11, 26, 14, 0, 0).getTime();
+    const skipSameDay = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: sameDayAfternoon,
+    });
+    assert.equal(skipSameDay.length, 0);
+
+    // Next day at 14:00 (> 24h since baseArrivalMs 04:00 Dec 26) -> due at ANY hour!
+    const nextDayAfternoon = new Date(2026, 11, 27, 14, 0, 0).getTime();
+    const dueAfter24h = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: nextDayAfternoon,
+    });
+    assert.equal(dueAfter24h.length, 1);
+    assert.equal(dueAfter24h[0]?.ok, true);
+
+    // Second run same day -> skipped (at most 1 automatic copy per day)
+    const skipSecondSameDay = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: nextDayAfternoon + 2 * 60 * 60 * 1000,
+    });
+    assert.equal(skipSecondSameDay.length, 0);
+
+    // Item 4 (HVR-109): Manual copies are kept apart from the 7 nightly ones
+    await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      instanceLabel: inst.displayName,
+      target,
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+      source: 'manual',
+    });
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id, 'nightly').length, 7);
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id, 'manual').length, 1);
+
+    // Item 5 (HVR-109): Unencrypted stream (e.g. plain ZIP/JSON) is refused on first bytes
+    const plainZipBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const plain = Buffer.from('PK\x03\x04plain-unencrypted-zip-payload', 'utf8');
+        const sha = createHash('sha256').update(plain).digest('hex');
+        return new Response(plain, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(plain.byteLength),
+            'x-backup-created-utc': '2026-12-26T00:00:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: plainZipBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /unencrypted/i,
+    );
+
+    // Item 6 (HVR-109): Stream sending more bytes than announced stops immediately
+    const overSizeBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const chunk = Buffer.concat([Buffer.from('HNMO-ENC-V1\n', 'utf8'), Buffer.alloc(64, 0x41)]);
+        const sha = createHash('sha256').update(chunk).digest('hex');
+        return new Response(chunk, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': '10',
+            'x-backup-created-utc': '2026-12-26T00:00:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: overSizeBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /exceeded announced size/i,
+    );
+
+    // Item 7 (HVR-109): Stores keyId returned by HNMO (x-backup-key-id), not requested keyId
+    const keyHeaderBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const enc = Buffer.concat([Buffer.from('HNMO-ENC-V1\n', 'utf8'), randomBytes(32)]);
+        const sha = createHash('sha256').update(enc).digest('hex');
+        return new Response(enc, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(enc.byteLength),
+            'x-backup-created-utc': '2026-12-26T00:00:00Z',
+            'x-backup-key-id': 'hnmo-rotated-key-2026',
+          },
+        });
+      },
+    });
+    const keyRes = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      target,
+      hnmoBridge: keyHeaderBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+      keyId: 'old-requested-key',
+      source: 'manual',
+    });
+    assert.equal(keyRes.entry.keyId, 'hnmo-rotated-key-2026');
+    assert.equal(repos.hnmoLinks.getLinkByInstanceId(inst.id)?.encryptedBackup?.keyId, 'hnmo-rotated-key-2026');
+
+    // Point 3 (PR 23-2): Removing the server keeps its backup copies as orphans instead of silently cascading away
+    db.prepare('DELETE FROM instances WHERE id = ?').run(inst.id);
+    const orphans = repos.hnmoLinks.listOrphanEncryptedBackups();
+    assert.ok(orphans.length >= 7);
+    assert.equal(orphans[0]?.instanceLabel, 'sg-a1-secret-host');
+  } finally {
+    db.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

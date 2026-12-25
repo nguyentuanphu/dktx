@@ -28,7 +28,10 @@ import {
   type HelperRdpLaunchRequest,
   type HelperSshConnectRequest,
   type HelperSshTicketResponse,
+  type HnmoConnectionCheckResult,
   type HnmoControlStatus,
+  type HnmoEncryptedBackupEntry,
+  type HnmoEncryptedBackupStatus,
   type HnmoLinkSummary,
   type HubLinkedServerSummary,
   type HvrUpdateStatus,
@@ -236,6 +239,11 @@ export interface HelperBridge {
   testConnection(host: string, port: number): Promise<{ reachable: boolean; latencyMs?: number; error?: string }>;
   detectLocalHnmo(): Promise<LocalHnmoDetection>;
   openAdminTunnel(req: HelperAdminTunnelRequest): Promise<HelperAdminTunnelResponse>;
+  setAdminPanelTarget(input: {
+    adminUrl: string | null;
+    bridgeUrl: string | null;
+    serverName: string | null;
+  }): Promise<{ ok: boolean }>;
   checkUpdate(): Promise<HelperUpdateCheckResult>;
   applyUpdate(): Promise<HelperUpdateApplyResult>;
   getFolderSecurity(): Promise<HelperFolderSecurityReport>;
@@ -246,6 +254,8 @@ export interface HelperBridge {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly bridgeErrorCode?: string;
+  readonly messageVi?: string;
   readonly details?: unknown;
   readonly requiresStepUp: boolean;
   readonly requiresTypedConfirmation: boolean;
@@ -255,6 +265,8 @@ export class ApiError extends Error {
     message: string,
     opts?: {
       code?: string;
+      bridgeErrorCode?: string;
+      messageVi?: string;
       details?: unknown;
       requiresStepUp?: boolean;
       requiresTypedConfirmation?: boolean;
@@ -264,6 +276,8 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.code = opts?.code;
+    this.bridgeErrorCode = opts?.bridgeErrorCode;
+    this.messageVi = opts?.messageVi;
     this.details = opts?.details;
     this.requiresStepUp = Boolean(opts?.requiresStepUp);
     this.requiresTypedConfirmation = Boolean(opts?.requiresTypedConfirmation);
@@ -393,6 +407,9 @@ export function createApiClient(options: ApiClientOptions = {}) {
 
       throw new ApiError(response.status, message, {
         code: typeof rec?.code === 'string' ? rec.code : undefined,
+        bridgeErrorCode:
+          typeof rec?.bridgeErrorCode === 'string' ? rec.bridgeErrorCode : undefined,
+        messageVi: typeof rec?.messageVi === 'string' ? rec.messageVi : undefined,
         details: parsed,
         requiresStepUp: Boolean(rec?.requiresStepUp || response.status === 428),
         requiresTypedConfirmation: Boolean(rec?.requiresTypedConfirmation),
@@ -1188,7 +1205,12 @@ export function createApiClient(options: ApiClientOptions = {}) {
       instanceId: string,
       input: { bridgeBaseUrl: string; pairingCode: string; deviceName?: string; enabled?: boolean },
       stepUp: StepUpProof,
-    ): Promise<{ link: HnmoLinkSummary; device?: unknown }> {
+    ): Promise<{
+      link: HnmoLinkSummary;
+      device?: unknown;
+      backupKeyId?: string | null;
+      backupKeySaved?: boolean;
+    }> {
       const { data } = await request<unknown>(`/api/hnmo/${encodeURIComponent(instanceId)}/pair`, {
         method: 'POST',
         body: { ...input, stepUp },
@@ -1197,6 +1219,8 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return {
         link: (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary),
         device: rec?.device,
+        backupKeyId: typeof rec?.backupKeyId === 'string' ? rec.backupKeyId : null,
+        backupKeySaved: typeof rec?.backupKeySaved === 'boolean' ? rec.backupKeySaved : undefined,
       };
     },
 
@@ -1311,6 +1335,77 @@ export function createApiClient(options: ApiClientOptions = {}) {
         {
           method: 'POST',
           body: incidentId ? { incidentId } : {},
+        },
+      );
+      return data;
+    },
+
+    async syncHnmoTheme(
+      instanceId: string,
+      theme: 'green' | 'blue' | 'gold' | 'red' | 'violet',
+    ): Promise<{ ok: boolean; theme: string }> {
+      const { data } = await request<{ ok: boolean; theme: string }>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/theme`,
+        {
+          method: 'POST',
+          body: { theme },
+        },
+      );
+      return data;
+    },
+
+    async checkHnmoConnection(
+      instanceId: string,
+      scope: 'local' | 'external' = 'local',
+    ): Promise<HnmoConnectionCheckResult> {
+      const { data } = await request<HnmoConnectionCheckResult>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/connection-check`,
+        {
+          method: 'POST',
+          body: { scope },
+        },
+      );
+      return data;
+    },
+
+    async listEncryptedHnmoBackups(instanceId: string): Promise<{
+      status: HnmoEncryptedBackupStatus | null;
+      backups: HnmoEncryptedBackupEntry[];
+    }> {
+      const { data } = await request<{
+        status: HnmoEncryptedBackupStatus | null;
+        backups: HnmoEncryptedBackupEntry[];
+      }>(`/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backups`);
+      return data;
+    },
+
+    async triggerEncryptedHnmoBackup(instanceId: string): Promise<{
+      ok: boolean;
+      entry: HnmoEncryptedBackupEntry;
+      prunedCount: number;
+      link?: HnmoLinkSummary | null;
+    }> {
+      const { data } = await request<{
+        ok: boolean;
+        entry: HnmoEncryptedBackupEntry;
+        prunedCount: number;
+        link?: HnmoLinkSummary | null;
+      }>(`/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backup`, {
+        method: 'POST',
+        body: {},
+      });
+      return data;
+    },
+
+    async updateEncryptedHnmoBackupConfig(
+      instanceId: string,
+      input: { nightlyEnabled?: boolean; recoveryKeyConfirmed?: boolean },
+    ): Promise<{ ok: boolean; link?: HnmoLinkSummary | null }> {
+      const { data } = await request<{ ok: boolean; link?: HnmoLinkSummary | null }>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backup-config`,
+        {
+          method: 'POST',
+          body: input,
         },
       );
       return data;
@@ -1626,6 +1721,21 @@ export function createHelperBridge(
           body: JSON.stringify(req),
         },
         25000,
+      );
+    },
+
+    async setAdminPanelTarget(input: {
+      adminUrl: string | null;
+      bridgeUrl: string | null;
+      serverName: string | null;
+    }): Promise<{ ok: boolean }> {
+      return helperFetch<{ ok: boolean }>(
+        '/api/admin-panel-target',
+        {
+          method: 'POST',
+          body: JSON.stringify(input),
+        },
+        3000,
       );
     },
 

@@ -1,4 +1,10 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  applyThemeToDocument,
+  DEFAULT_HVR_THEME,
+  localThemeSyncAdapter,
+  type HvrThemeId,
+} from '../utils/themes';
 
 export type UiLang = 'vi' | 'en';
 
@@ -12,6 +18,9 @@ export interface SimpleModeContextValue {
   simpleMode: boolean;
   setSimpleMode: (next: boolean) => void;
   toggleSimpleMode: () => void;
+  theme: HvrThemeId;
+  setTheme: (next: HvrThemeId) => void;
+  setThemeUserScope: (userId?: string | null) => void;
   bi: (viText: string, enText: string) => string;
 }
 
@@ -22,6 +31,9 @@ const SimpleModeContext = createContext<SimpleModeContextValue>({
   simpleMode: true,
   setSimpleMode: () => undefined,
   toggleSimpleMode: () => undefined,
+  theme: DEFAULT_HVR_THEME,
+  setTheme: () => undefined,
+  setThemeUserScope: () => undefined,
   bi: (viText) => viText,
 });
 
@@ -46,6 +58,26 @@ function readStoredSimpleMode(): boolean {
 export function SimpleModeProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<UiLang>(readStoredLang);
   const [simpleMode, setSimpleModeState] = useState<boolean>(readStoredSimpleMode);
+  const [themeUserId, setThemeUserId] = useState<string | null>(null);
+  const [theme, setThemeState] = useState<HvrThemeId>(() => localThemeSyncAdapter.readTheme(null));
+
+  useEffect(() => {
+    applyThemeToDocument(theme);
+  }, [theme]);
+
+  const setTheme = useCallback(
+    (next: HvrThemeId) => {
+      setThemeState(next);
+      localThemeSyncAdapter.writeTheme(next, themeUserId);
+    },
+    [themeUserId],
+  );
+
+  const setThemeUserScope = useCallback((userId?: string | null) => {
+    const clean = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+    setThemeUserId(clean);
+    setThemeState(localThemeSyncAdapter.readTheme(clean));
+  }, []);
 
   const setLang = useCallback((next: UiLang) => {
     setLangState(next);
@@ -90,9 +122,12 @@ export function SimpleModeProvider({ children }: { children: ReactNode }) {
       simpleMode,
       setSimpleMode,
       toggleSimpleMode,
+      theme,
+      setTheme,
+      setThemeUserScope,
       bi,
     }),
-    [lang, setLang, toggleLang, simpleMode, setSimpleMode, toggleSimpleMode, bi],
+    [lang, setLang, toggleLang, simpleMode, setSimpleMode, toggleSimpleMode, theme, setTheme, setThemeUserScope, bi],
   );
 
   return <SimpleModeContext.Provider value={value}>{children}</SimpleModeContext.Provider>;

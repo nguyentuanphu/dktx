@@ -6,6 +6,7 @@ import {
   type AppTab,
 } from './api/client';
 import { SimpleModeProvider, useSimpleMode } from './context/SimpleModeContext';
+import { HVR_THEME_LIST, type HvrThemeId } from './utils/themes';
 import { SafetyLockBanner } from './components/SafetyLockBanner';
 import { AccountsPage } from './pages/AccountsPage';
 import { AlertsPage } from './pages/AlertsPage';
@@ -85,7 +86,7 @@ export function App() {
 }
 
 function AppShell() {
-  const { lang, toggleLang, simpleMode, toggleSimpleMode, bi } = useSimpleMode();
+  const { lang, toggleLang, simpleMode, toggleSimpleMode, theme, setTheme, setThemeUserScope, bi } = useSimpleMode();
   const [authChecked, setAuthChecked] = useState(false);
   const [bootstrapRequired, setBootstrapRequired] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -142,6 +143,7 @@ function AppShell() {
   }, [refreshAuth]);
 
   useEffect(() => {
+    setThemeUserScope(user?.id ?? null);
     if (!user) {
       setInstances([]);
       setActiveAlertsCount(0);
@@ -367,6 +369,24 @@ function AppShell() {
         </div>
 
         <div className="dktx-sidebar-footer">
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+              {bi('Màu:', 'Theme:')}
+            </span>
+            <select
+              className="dktx-select"
+              style={{ flex: 1, padding: '4px 8px', fontSize: 12.5 }}
+              aria-label={bi('Chọn màu giao diện', 'Select theme')}
+              value={theme}
+              onChange={(e) => setTheme(e.target.value as HvrThemeId)}
+            >
+              {HVR_THEME_LIST.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {lang === 'vi' ? preset.labelVi : preset.labelEn}
+                </option>
+              ))}
+            </select>
+          </div>
           <div style={{ display: 'flex', gap: 6 }}>
             <button
               type="button"
@@ -423,7 +443,7 @@ function AppShell() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <button
               type="button"
               className="sm-chip-btn"

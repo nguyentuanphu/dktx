@@ -52,6 +52,7 @@ export interface DktxAppContext {
   alertEngine: AlertEngine;
   syncWorker: SyncWorker;
   safetyLocks: SafetyLockManager;
+  hnmoBridge: HnmoBridgeClient;
   sshTickets: SshTicketService;
   helperSshTickets: HelperSshTicketService;
   wss: WebSocketServer;
@@ -103,6 +104,12 @@ export function createApp(
     hnmoBridge,
     repos.audit,
     config.syncIntervalMs,
+    {
+      backupsRootDir:
+        config.dataDir && config.dataDir !== 'memory'
+          ? path.join(config.dataDir, 'hnmo-backups')
+          : undefined,
+    },
   );
 
   const safetyLocks = new SafetyLockManager(
@@ -347,6 +354,7 @@ export function createApp(
     alertEngine,
     syncWorker,
     safetyLocks,
+    hnmoBridge,
     sshTickets,
     helperSshTickets,
     wss,

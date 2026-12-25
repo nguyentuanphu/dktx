@@ -290,6 +290,21 @@ export function initSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS hnmo_encrypted_backups (
+      id TEXT PRIMARY KEY,
+      instance_id TEXT NOT NULL,
+      instance_label TEXT,
+      file_name TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      created_utc TEXT NOT NULL,
+      stored_path TEXT NOT NULL,
+      key_id TEXT,
+      source TEXT NOT NULL DEFAULT 'nightly',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_hnmo_enc_backups_inst ON hnmo_encrypted_backups(instance_id, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS audit_log (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,
@@ -410,6 +425,61 @@ export function initSchema(db: DatabaseSync): void {
   }
   if (!hnmoLinkCols.has('auth_mode')) {
     db.exec("ALTER TABLE hnmo_links ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'bearer';");
+  }
+  if (!hnmoLinkCols.has('nightly_backup_enabled')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN nightly_backup_enabled INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!hnmoLinkCols.has('backup_key_id')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN backup_key_id TEXT;');
+  }
+  if (!hnmoLinkCols.has('backup_key_confirmed_at')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN backup_key_confirmed_at TEXT;');
+  }
+  if (!hnmoLinkCols.has('last_encrypted_backup_at')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN last_encrypted_backup_at TEXT;');
+  }
+  if (!hnmoLinkCols.has('last_encrypted_backup_sha256')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN last_encrypted_backup_sha256 TEXT;');
+  }
+  if (!hnmoLinkCols.has('last_encrypted_backup_error')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN last_encrypted_backup_error TEXT;');
+  }
+  if (!hnmoLinkCols.has('last_encrypted_backup_attempt_at')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN last_encrypted_backup_attempt_at TEXT;');
+  }
+  if (!hnmoLinkCols.has('encrypted_backup_failures')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN encrypted_backup_failures INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  // Migrate hnmo_encrypted_backups to drop ON DELETE CASCADE so backups of removed servers are kept intentionally.
+  const encFks = db.prepare('PRAGMA foreign_key_list(hnmo_encrypted_backups)').all() as Array<{ table: string }>;
+  const encCols = new Set(
+    (db.prepare('PRAGMA table_info(hnmo_encrypted_backups)').all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  if (encFks.length > 0 || !encCols.has('instance_label')) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS hnmo_encrypted_backups_new (
+        id TEXT PRIMARY KEY,
+        instance_id TEXT NOT NULL,
+        instance_label TEXT,
+        file_name TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_utc TEXT NOT NULL,
+        stored_path TEXT NOT NULL,
+        key_id TEXT,
+        source TEXT NOT NULL DEFAULT 'nightly',
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO hnmo_encrypted_backups_new (id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, source, created_at)
+      SELECT id, instance_id, NULL, file_name, sha256, size_bytes, created_utc, stored_path, key_id, 'nightly', created_at
+      FROM hnmo_encrypted_backups;
+      DROP TABLE hnmo_encrypted_backups;
+      ALTER TABLE hnmo_encrypted_backups_new RENAME TO hnmo_encrypted_backups;
+      CREATE INDEX IF NOT EXISTS idx_hnmo_enc_backups_inst ON hnmo_encrypted_backups(instance_id, created_at DESC);
+    `);
+  } else if (!encCols.has('source')) {
+    db.exec("ALTER TABLE hnmo_encrypted_backups ADD COLUMN source TEXT NOT NULL DEFAULT 'nightly';");
   }
 
   if ((encCol && encCol.notnull === 1) || !hasExpires) {

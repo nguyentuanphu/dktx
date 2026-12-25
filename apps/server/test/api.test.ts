@@ -5178,4 +5178,306 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('PR 22 fixes: external connection-check without publicIp returns not-tested; kick/broadcast require typed name only; boolean flags reject string "false"', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dktx-pr22-'));
+    const ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: tmpDir,
+      dbPath: join(tmpDir, 'dktx.sqlite'),
+      masterKeyPath: join(tmpDir, 'master.key'),
+      setupTokenPath: join(tmpDir, 'bootstrap.token'),
+      rpId: 'localhost',
+      rpOrigin: 'http://localhost',
+      syncIntervalMs: 600_000,
+    });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', resolve));
+    const addr = ctx.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const setupToken = readFileSync(ctx.config.setupTokenPath, 'utf8').trim();
+      const jar = new CookieJar();
+      const boot = await apiRequest(baseUrl, '/api/auth/bootstrap', {
+        method: 'POST',
+        jar,
+        body: { setupToken, loginName: 'pr22admin', password: 'StrongPr22Pass!2026' },
+      });
+      assert.equal(boot.status, 201, boot.rawText);
+
+      const seedRes = await apiRequest<{ accounts: OracleAccountSummary[] }>(
+        baseUrl,
+        '/api/accounts/seed-sandbox',
+        { method: 'POST', jar, body: { stepUp: { typedConfirmation: 'sandbox' } } },
+      );
+      assert.equal(seedRes.status, 201, seedRes.rawText);
+      const opAcc = seedRes.data.accounts.find((a) => a.privilegeMode === 'operator');
+      assert.ok(opAcc);
+      const inst = ctx.repos.instances
+        .listInstances()
+        .find((i) => i.oracleAccountId === opAcc.id);
+      assert.ok(inst);
+
+      // Force publicIp = null on instance so external check cannot fall back to Tailscale/bridge URL
+      ctx.repos.instances.upsertInstance({
+        ...inst,
+        publicIp: null,
+      });
+
+      const pairRes = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/pair`, {
+        method: 'POST',
+        jar,
+        body: {
+          bridgeBaseUrl: 'http://100.64.0.10:8080',
+          pairingCode: 'PR22-TEST',
+          deviceName: 'PR22 Test',
+          stepUp: { typedConfirmation: inst.displayName },
+        },
+      });
+      assert.equal(pairRes.status, 200, pairRes.rawText);
+
+      // Item 1: external check without publicIp returns tested: false + notTestedReason
+      const extNoIp = await apiRequest<{
+        tested?: boolean;
+        ok: boolean;
+        testedFrom?: string | null;
+        notTestedReason?: string | null;
+      }>(baseUrl, `/api/hnmo/${inst.id}/connection-check`, {
+        method: 'POST',
+        jar,
+        body: { scope: 'external' },
+      });
+      assert.equal(extNoIp.status, 200, extNoIp.rawText);
+      assert.equal(extNoIp.data.tested, false);
+      assert.equal(extNoIp.data.ok, false);
+      assert.equal(extNoIp.data.testedFrom, null);
+      assert.match(extNoIp.data.notTestedReason ?? '', /no public ip/i);
+
+      // Item 6: string "false" for visible / enabled is rejected with 400 (not coerced to true)
+      const badVis = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'set-season-visibility',
+          season: 's6',
+          payload: { visible: 'false' },
+        },
+      });
+      assert.equal(badVis.status, 400, badVis.rawText);
+
+      const badAuto = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'set-autostart',
+          payload: { enabled: 'false' },
+        },
+      });
+      assert.equal(badAuto.status, 400, badAuto.rawText);
+
+      // Item 2 (Main 01:15): kick-player & broadcast do NOT require typing machine name; emergency-lock still does
+      const kickOk = await apiRequest<{ ok: boolean }>(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'kick-player',
+          season: 's6',
+          payload: { realm: 's6', playerName: 'Player1' },
+        },
+      });
+      assert.equal(kickOk.status, 200, kickOk.rawText);
+      assert.equal(kickOk.data.ok, true);
+
+      const bcastOk = await apiRequest<{ ok: boolean }>(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'broadcast',
+          payload: { message: 'Hello players' },
+        },
+      });
+      assert.equal(bcastOk.status, 200, bcastOk.rawText);
+      assert.equal(bcastOk.data.ok, true);
+
+      const lockNoTyped = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'emergency-lock',
+        },
+      });
+      assert.equal(lockNoTyped.status, 428, lockNoTyped.rawText);
+
+      // Items 1 & 2 (HVR-109): Operator gets 403 on host:start, start (no season), kick-player, broadcast;
+      // Admin gets 428 without typed name on host:start and 409 when HNMO is already running.
+      const opUserRes = await apiRequest(baseUrl, '/api/users', {
+        method: 'POST',
+        jar,
+        body: {
+          loginName: 'pr22op',
+          password: 'StrongOperator!2026',
+          role: 'Operator',
+        },
+      });
+      assert.equal(opUserRes.status, 201, opUserRes.rawText);
+      const opJar = new CookieJar();
+      const opLogin = await apiRequest(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        jar: opJar,
+        body: { loginName: 'pr22op', password: 'StrongOperator!2026' },
+      });
+      assert.equal(opLogin.status, 200, opLogin.rawText);
+
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'host:start' },
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'start' },
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'kick-player', season: 's6', payload: { realm: 's6', playerName: 'P1' } },
+        })).status,
+        403,
+      );
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar: opJar,
+          body: { action: 'broadcast', payload: { message: 'Hi' } },
+        })).status,
+        403,
+      );
+
+      // Admin without typed name on host:start -> 428; with typed name while healthy -> 409
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar,
+          body: { action: 'host:start' },
+        })).status,
+        428,
+      );
+
+      // Poll first so lastStatus.healthy is true
+      await apiRequest(baseUrl, `/api/hnmo/${inst.id}/poll`, { method: 'POST', jar });
+      assert.equal(
+        (await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+          method: 'POST',
+          jar,
+          body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+        })).status,
+        409,
+      );
+
+      // Point 1 (09:31): lastStatus.healthy is true, but live HNMO is unreachable -> goes through to restartHost & returns plain 502 (NOT 409)
+      const origGetStatus = ctx.hnmoBridge.getStatus.bind(ctx.hnmoBridge);
+      const origRestartHost = ctx.hnmoBridge.restartHost.bind(ctx.hnmoBridge);
+      try {
+        ctx.hnmoBridge.getStatus = async () => {
+          throw new Error('connect ECONNREFUSED');
+        };
+        ctx.hnmoBridge.restartHost = async () => {
+          throw new Error('connect ECONNREFUSED');
+        };
+        const unreachableStart = await apiRequest<{ error?: string }>(
+          baseUrl,
+          `/api/hnmo/${inst.id}/action`,
+          {
+            method: 'POST',
+            jar,
+            body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+          },
+        );
+        assert.equal(unreachableStart.status, 502, unreachableStart.rawText);
+        assert.match(unreachableStart.data.error ?? '', /doesn't answer on that computer/i);
+
+        // Crashed -> Start goes through (200 OK)
+        ctx.hnmoBridge.getStatus = async (t) => {
+          const st = await origGetStatus(t);
+          return { ...st, healthy: false, crashState: { crashed: true, reasonCode: 'EXIT' } };
+        };
+        ctx.hnmoBridge.restartHost = origRestartHost;
+        const crashedStart = await apiRequest<{ ok: boolean }>(
+          baseUrl,
+          `/api/hnmo/${inst.id}/action`,
+          {
+            method: 'POST',
+            jar,
+            body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+          },
+        );
+        assert.equal(crashedStart.status, 200, crashedStart.rawText);
+        assert.equal(crashedStart.data.ok, true);
+      } finally {
+        ctx.hnmoBridge.getStatus = origGetStatus;
+        ctx.hnmoBridge.restartHost = origRestartHost;
+      }
+
+      // Item 8 & Item 4 (HVR-109): encrypted backup download writes audit log; orphan delete checks server gone + audit log
+      const encExport = await apiRequest<{ entry: { id: string; fileName: string } }>(
+        baseUrl,
+        `/api/hnmo/${inst.id}/encrypted-backup`,
+        { method: 'POST', jar, body: {} },
+      );
+      assert.equal(encExport.status, 200, encExport.rawText);
+
+      const dlRes = await fetch(`${baseUrl}/api/hnmo/${inst.id}/encrypted-backups/${encExport.data.entry.id}/download`, {
+        headers: { Cookie: jar.header() },
+      });
+      assert.equal(dlRes.status, 200);
+      await dlRes.arrayBuffer();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const dlAudit = ctx.repos.db
+        .prepare("SELECT operation FROM audit_log WHERE operation = 'hnmo:encrypted_backup_download'")
+        .all();
+      assert.ok(dlAudit.length >= 1);
+
+      // Orphan delete while server still exists -> 409
+      const orphanWhileAlive = await apiRequest(
+        baseUrl,
+        `/api/hnmo/encrypted-backups/orphans/${encExport.data.entry.id}`,
+        { method: 'DELETE', jar, body: { stepUp: { typedConfirmation: encExport.data.entry.fileName } } },
+      );
+      assert.equal(orphanWhileAlive.status, 409);
+
+      // Remove instance, then orphan delete requires typed confirmation and writes audit log
+      ctx.repos.db.prepare('DELETE FROM instances WHERE id = ?').run(inst.id);
+      const orphanNoConfirm = await apiRequest(
+        baseUrl,
+        `/api/hnmo/encrypted-backups/orphans/${encExport.data.entry.id}`,
+        { method: 'DELETE', jar, body: {} },
+      );
+      assert.equal(orphanNoConfirm.status, 428);
+
+      const orphanOk = await apiRequest(
+        baseUrl,
+        `/api/hnmo/encrypted-backups/orphans/${encExport.data.entry.id}`,
+        { method: 'DELETE', jar, body: { stepUp: { typedConfirmation: encExport.data.entry.fileName } } },
+      );
+      assert.equal(orphanOk.status, 200, orphanOk.rawText);
+      const orphanAudit = ctx.repos.db
+        .prepare("SELECT operation FROM audit_log WHERE operation = 'hnmo:encrypted_backup_orphan_delete'")
+        .all();
+      assert.ok(orphanAudit.length >= 1);
+    } finally {
+      await ctx.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

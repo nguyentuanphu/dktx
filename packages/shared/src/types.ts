@@ -551,6 +551,55 @@ export interface ControlV2RealmStatus {
   onlineCount: number;
   connectServerPort: number;
   adminPort: number;
+  visible?: boolean;
+}
+
+export interface HnmoCrashState {
+  crashed: boolean;
+  reasonCode?: string | null;
+  messageEn?: string | null;
+  messageVi?: string | null;
+  stoppedAtUtc?: string | null;
+}
+
+export interface HnmoFaultEntry {
+  code: string;
+  reasonCode?: string | null;
+  severity: 'error' | 'warn';
+  target?: string | null;
+  messageEn: string;
+  messageVi: string;
+  fixEn?: string | null;
+  fixVi?: string | null;
+}
+
+export interface HnmoBrandColors {
+  accent?: string | null;
+  background?: string | null;
+  surface?: string | null;
+  text?: string | null;
+}
+
+export interface HnmoConnectionCheckPortResult {
+  name: string;
+  port: number;
+  ok: boolean;
+  blockedAt?: 'none' | 'firewall' | 'isp' | 'closed' | 'unknown';
+  detail?: string | null;
+}
+
+export interface HnmoConnectionCheckResult {
+  ok: boolean;
+  checkedAtUtc: string;
+  scope: 'local' | 'external';
+  tested?: boolean;
+  testedFrom?: string | null;
+  targetHost?: string | null;
+  notTestedReason?: string | null;
+  notTestedReasonVi?: string | null;
+  website: HnmoConnectionCheckPortResult;
+  webGame: HnmoConnectionCheckPortResult;
+  clientPorts: HnmoConnectionCheckPortResult[];
 }
 
 export interface ControlV2DiskSummary {
@@ -592,6 +641,11 @@ export interface ControlV2StatusResponse {
   updateAvailable: boolean;
   hostWindow: ControlV2HostWindowState;
   realms: ControlV2RealmStatus[];
+  theme?: 'green' | 'blue' | 'gold' | 'red' | 'violet';
+  brand?: HnmoBrandColors | null;
+  autostartEnabled?: boolean;
+  crashState?: HnmoCrashState | null;
+  faults?: HnmoFaultEntry[];
 }
 
 export interface ControlV2PlayerEntry {
@@ -729,6 +783,9 @@ export interface HnmoPairingRedeemResult {
   role: ControlV2DeviceRole;
   token: string;
   createdUtc: string;
+  /** Optional non-secret key ID & saved status reported by HNMO (the key itself never leaves HNMO). */
+  backupKeyId?: string | null;
+  backupKeySaved?: boolean;
 }
 
 // Normalized HNMO control status summary persisted per link
@@ -744,6 +801,7 @@ export interface HnmoRealmStatus {
   onlinePlayers?: number;
   connectServerPort?: number;
   adminPort?: number;
+  visible?: boolean;
 }
 
 export interface HnmoBackupEntry {
@@ -819,6 +877,35 @@ export interface HnmoControlStatus {
     database: number;
   };
   totalOnlinePlayers?: number;
+  theme?: 'green' | 'blue' | 'gold' | 'red' | 'violet';
+  brand?: HnmoBrandColors | null;
+  autostartEnabled?: boolean;
+  crashState?: HnmoCrashState | null;
+  faults?: HnmoFaultEntry[];
+}
+
+export interface HnmoEncryptedBackupEntry {
+  id: string;
+  instanceId: string;
+  fileName: string;
+  sha256: string;
+  sizeBytes: number;
+  createdUtc: string;
+  keyId?: string | null;
+  source?: 'nightly' | 'manual';
+}
+
+export interface HnmoEncryptedBackupStatus {
+  nightlyEnabled: boolean;
+  keyId?: string | null;
+  recoveryKeyConfirmedAt?: string | null;
+  lastBackupAt?: string | null;
+  lastBackupSha256?: string | null;
+  lastAttemptAt?: string | null;
+  consecutiveFailures?: number;
+  lastError?: string | null;
+  retainedCount: number;
+  maxRetained: number;
 }
 
 export interface HnmoLinkSummary {
@@ -836,6 +923,7 @@ export interface HnmoLinkSummary {
   lastPolledAt: string | null;
   lastStatus: HnmoControlStatus | null;
   lastError: string | null;
+  encryptedBackup?: HnmoEncryptedBackupStatus;
 }
 
 // Windows Helper local loopback & dktx:// URI contract

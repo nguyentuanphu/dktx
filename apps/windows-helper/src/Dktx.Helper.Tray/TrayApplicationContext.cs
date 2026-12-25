@@ -72,7 +72,18 @@ public sealed class TrayApplicationContext : ApplicationContext
             getFolderSecurity: () => _config.AuditDataDirectory(),
             fixFolderSecurity: () => _config.EnforceUserOnlyDirectoryPermissions(),
             eraseLocalDataAsync: ct => RunOnUiThreadAsync(EraseLocalDataInternalAsync, ct),
-            resolveTicketPublicKeyAsync: ResolveServerTicketPublicKeyAsync);
+            resolveTicketPublicKeyAsync: ResolveServerTicketPublicKeyAsync,
+            onAdminTargetUpdated: (adminUrl, bridgeUrl, serverName) =>
+            {
+                _config.SetPairedAdminTarget(adminUrl, bridgeUrl, serverName);
+                _uiContext.Post(_ =>
+                {
+                    if (_mainWindow is not null && !_mainWindow.IsDisposed)
+                    {
+                        _mainWindow.SetPairedAdminPanelUrl(adminUrl, bridgeUrl, serverName);
+                    }
+                }, null);
+            });
         _server.Start();
 
         _trayIcon = CreateTrayIcon();
@@ -330,7 +341,8 @@ public sealed class TrayApplicationContext : ApplicationContext
             () => ShowTrayBalloon(
                 "HNMO VPS Remote (HVR)",
                 "HVR is still running in the system tray. Double-click the tray icon anytime to re-open.",
-                ToolTipIcon.Info));
+                ToolTipIcon.Info),
+            configStore: _config);
         return _mainWindow;
     }
 
