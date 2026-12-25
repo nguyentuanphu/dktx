@@ -6,6 +6,7 @@ import {
   hexColorDistance,
   HVR_THEME_LIST,
   HVR_THEMES,
+  resolveThemeTokens,
 } from '../src/utils/themes.js';
 
 test('default HVR theme is dark green matching HNMO server launcher palette', () => {
@@ -73,4 +74,20 @@ test('all 5 themes keep constant warning/danger colors and pass >= 4.5:1 WCAG AA
       );
     }
   }
+});
+
+test('host brand overlay overrides theme colors and enforces >= 4.5:1 contrast', () => {
+  const resolved = resolveThemeTokens('blue', {
+    background: '#1a1410',
+    surface: '#241c17',
+    accent: '#302620', // intentionally too low contrast on dark bg
+    text: '#2d241e',   // intentionally too low contrast on dark bg
+  });
+
+  assert.equal(resolved['--bg-root'], '#1a1410');
+  assert.equal(resolved['--bg-surface'], '#241c17');
+  assert.ok(contrastRatio(resolved['--text-primary'], resolved['--bg-root']) >= 4.5);
+  assert.ok(contrastRatio(resolved['--text-primary'], resolved['--bg-surface']) >= 4.5);
+  assert.ok(contrastRatio(resolved['--accent'], resolved['--bg-root']) >= 4.5);
+  assert.ok(contrastRatio(resolved['--accent'], resolved['--bg-surface']) >= 4.5);
 });

@@ -28,6 +28,7 @@ import {
   type HelperRdpLaunchRequest,
   type HelperSshConnectRequest,
   type HelperSshTicketResponse,
+  type HnmoConnectionCheckResult,
   type HnmoControlStatus,
   type HnmoLinkSummary,
   type HubLinkedServerSummary,
@@ -246,6 +247,8 @@ export interface HelperBridge {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly bridgeErrorCode?: string;
+  readonly messageVi?: string;
   readonly details?: unknown;
   readonly requiresStepUp: boolean;
   readonly requiresTypedConfirmation: boolean;
@@ -255,6 +258,8 @@ export class ApiError extends Error {
     message: string,
     opts?: {
       code?: string;
+      bridgeErrorCode?: string;
+      messageVi?: string;
       details?: unknown;
       requiresStepUp?: boolean;
       requiresTypedConfirmation?: boolean;
@@ -264,6 +269,8 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.code = opts?.code;
+    this.bridgeErrorCode = opts?.bridgeErrorCode;
+    this.messageVi = opts?.messageVi;
     this.details = opts?.details;
     this.requiresStepUp = Boolean(opts?.requiresStepUp);
     this.requiresTypedConfirmation = Boolean(opts?.requiresTypedConfirmation);
@@ -393,6 +400,9 @@ export function createApiClient(options: ApiClientOptions = {}) {
 
       throw new ApiError(response.status, message, {
         code: typeof rec?.code === 'string' ? rec.code : undefined,
+        bridgeErrorCode:
+          typeof rec?.bridgeErrorCode === 'string' ? rec.bridgeErrorCode : undefined,
+        messageVi: typeof rec?.messageVi === 'string' ? rec.messageVi : undefined,
         details: parsed,
         requiresStepUp: Boolean(rec?.requiresStepUp || response.status === 428),
         requiresTypedConfirmation: Boolean(rec?.requiresTypedConfirmation),
@@ -1311,6 +1321,34 @@ export function createApiClient(options: ApiClientOptions = {}) {
         {
           method: 'POST',
           body: incidentId ? { incidentId } : {},
+        },
+      );
+      return data;
+    },
+
+    async syncHnmoTheme(
+      instanceId: string,
+      theme: 'green' | 'blue' | 'gold' | 'red' | 'violet',
+    ): Promise<{ ok: boolean; theme: string }> {
+      const { data } = await request<{ ok: boolean; theme: string }>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/theme`,
+        {
+          method: 'POST',
+          body: { theme },
+        },
+      );
+      return data;
+    },
+
+    async checkHnmoConnection(
+      instanceId: string,
+      scope: 'local' | 'external' = 'local',
+    ): Promise<HnmoConnectionCheckResult> {
+      const { data } = await request<HnmoConnectionCheckResult>(
+        `/api/hnmo/${encodeURIComponent(instanceId)}/connection-check`,
+        {
+          method: 'POST',
+          body: { scope },
         },
       );
       return data;

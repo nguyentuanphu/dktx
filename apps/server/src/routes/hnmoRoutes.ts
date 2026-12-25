@@ -1,9 +1,12 @@
+import net from 'node:net';
 import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type Response } from 'express';
 import {
   canPerform,
   extractHnmoPairingCode,
   validatePrivateBridgeUrl,
+  type HnmoConnectionCheckPortResult,
+  type HnmoConnectionCheckResult,
   type StepUpProof,
 } from '@dktx/shared';
 import {
@@ -29,7 +32,29 @@ const DESTRUCTIVE_HNMO_ACTIONS = new Set([
   'maintenance',
   'update',
   'emergency-lock',
+  'kick-player',
+  'broadcast',
 ]);
+
+async function probeExternalTcpPort(host: string, port: number, timeoutMs = 2500): Promise<boolean> {
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    return false;
+  }
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
 
 function isDestructiveHnmoAction(action: string, season: string): boolean {
   if (action === 'restart' && !season) {
@@ -67,7 +92,11 @@ function handleBridgeError(res: Response, err: unknown): void {
     let code: string = err.code;
     let rePairRequired = false;
     let messageVi = err.messageVi;
-    if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
+    if (err.bridgeErrorCode === 'needs_google') {
+      status = 409;
+      code = 'NEEDS_GOOGLE';
+      messageVi = 'Đăng nhập Google trên máy chủ để dùng điều khiển từ xa';
+    } else if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
       status = 400;
     } else if (
       err.statusCode === 400 ||
@@ -755,7 +784,9 @@ export function createHnmoRouter(services: AppServices): Router {
         let result: unknown = {};
         if (
           action === 'host:restart' ||
-          (action === 'restart' && !season)
+          action === 'host:start' ||
+          (action === 'restart' && !season) ||
+          (action === 'start' && !season)
         ) {
           result = await services.hnmoBridge.restartHost(target, {
             confirmText,
@@ -833,6 +864,40 @@ export function createHnmoRouter(services: AppServices): Router {
           result = await services.hnmoBridge.emergencyLock(target, {
             confirmText,
           });
+        } else if (action === 'kick-player') {
+          const playerName =
+            typeof payload.playerName === 'string' ? payload.playerName.trim() : '';
+          const targetRealm =
+            typeof payload.realm === 'string' && payload.realm.trim()
+              ? payload.realm.trim()
+              : season;
+          result = await services.hnmoBridge.kickPlayer(target, {
+            realm: targetRealm,
+            playerName,
+            reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+          });
+        } else if (action === 'broadcast') {
+          const message =
+            typeof payload.message === 'string' ? payload.message.trim() : '';
+          result = await services.hnmoBridge.broadcastMessage(target, {
+            message,
+            realm: season || undefined,
+          });
+        } else if (action === 'set-season-visibility') {
+          if (!season) {
+            res.status(400).json({ error: 'realm or season is required for set-season-visibility.' });
+            return;
+          }
+          result = await services.hnmoBridge.setSeasonVisibility(
+            target,
+            season,
+            Boolean(payload.visible),
+          );
+        } else if (action === 'set-autostart') {
+          result = await services.hnmoBridge.setAutostart(
+            target,
+            Boolean(payload.enabled),
+          );
         } else {
           res.status(400).json({ error: `Unsupported HNMO action "${action}".` });
           return;
@@ -959,6 +1024,106 @@ export function createHnmoRouter(services: AppServices): Router {
       });
 
       res.json({ ok: true });
+    }),
+  );
+
+  router.post(
+    '/:instanceId/theme',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_safe'),
+    asyncRoute(async (req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+
+      const body = (req.body ?? {}) as { theme?: unknown };
+      const theme = body.theme;
+      if (
+        theme !== 'green' &&
+        theme !== 'blue' &&
+        theme !== 'gold' &&
+        theme !== 'red' &&
+        theme !== 'violet'
+      ) {
+        res.status(400).json({ error: 'Invalid theme preset.' });
+        return;
+      }
+
+      try {
+        const result = await services.hnmoBridge.syncTheme(resolved.target, theme);
+        res.json(result);
+      } catch (err) {
+        handleBridgeError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/:instanceId/connection-check',
+    requireAuth(services),
+    requireRole(services, 'hnmo:control_safe'),
+    asyncRoute(async (req, res) => {
+      const instanceId = getParam(req, 'instanceId');
+      const resolved = resolveReadyBridgeTarget(services, instanceId, res);
+      if (!resolved) return;
+
+      const body = (req.body ?? {}) as { scope?: unknown };
+      const scope: 'local' | 'external' = body.scope === 'external' ? 'external' : 'local';
+
+      try {
+        const localOrMock: HnmoConnectionCheckResult = await services.hnmoBridge.checkConnection(
+          resolved.target,
+          scope,
+        );
+
+        if (scope === 'external' && !resolved.target.mockMode) {
+          const probeHost =
+            resolved.instance.publicIp ||
+            (() => {
+              try {
+                return new URL(resolved.target.bridgeBaseUrl).hostname;
+              } catch {
+                return '';
+              }
+            })();
+
+          const probeOne = async (
+            entry: HnmoConnectionCheckPortResult,
+          ): Promise<HnmoConnectionCheckPortResult> => {
+            if (!entry.ok) return entry;
+            const reachable = await probeExternalTcpPort(probeHost, entry.port);
+            return reachable
+              ? { ...entry, ok: true, blockedAt: 'none', detail: 'Reachable from HVR' }
+              : {
+                  ...entry,
+                  ok: false,
+                  blockedAt: 'firewall',
+                  detail: 'Port listening locally but unreachable from HVR',
+                };
+          };
+
+          const [website, webGame, clientPorts] = await Promise.all([
+            probeOne(localOrMock.website),
+            probeOne(localOrMock.webGame),
+            Promise.all((localOrMock.clientPorts ?? []).map(probeOne)),
+          ]);
+          const allOk = website.ok && webGame.ok && clientPorts.every((p) => p.ok);
+          res.json({
+            ...localOrMock,
+            scope: 'external',
+            ok: allOk,
+            checkedAtUtc: new Date().toISOString(),
+            website,
+            webGame,
+            clientPorts,
+          });
+          return;
+        }
+
+        res.json(localOrMock);
+      } catch (err) {
+        handleBridgeError(res, err);
+      }
     }),
   );
 

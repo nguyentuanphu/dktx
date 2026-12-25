@@ -17,6 +17,7 @@ import {
   type ControlV2StatusResponse,
   type ControlV2UpdateResponse,
   type ControlV2UpdateTriggerResponse,
+  type HnmoConnectionCheckResult,
   type HnmoControlStatus,
   type HnmoPairingRedeemResult,
   type HnmoRealmStatus,
@@ -178,6 +179,7 @@ export function normalizeV2ToHnmoControlStatus(
     onlinePlayers: r.onlineCount,
     connectServerPort: r.connectServerPort,
     adminPort: r.adminPort,
+    visible: r.visible ?? true,
   }));
 
   const enabledRealms = realms.filter((r) => r.enabled);
@@ -282,6 +284,11 @@ export function normalizeV2ToHnmoControlStatus(
       (sum, r) => sum + (Number.isFinite(r.onlineCount) ? r.onlineCount : 0),
       0,
     ),
+    theme: v2.theme,
+    brand: v2.brand ?? null,
+    autostartEnabled: v2.autostartEnabled,
+    crashState: v2.crashState ?? null,
+    faults: Array.isArray(v2.faults) ? v2.faults : [],
   };
 }
 
@@ -369,6 +376,11 @@ function createInitialMockState(): MockBridgeState {
           remainingSeconds: null,
         },
       },
+      theme: 'green',
+      brand: null,
+      autostartEnabled: true,
+      crashState: { crashed: false },
+      faults: [],
       realms,
     },
     backups: {
@@ -906,6 +918,126 @@ export class HnmoBridgeClient {
         apiVersion: 'v2',
         ok: true,
         message: 'The update started.',
+      };
+      return res as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/restart') {
+      state.v2Status.crashState = { crashed: false };
+      state.v2Status.healthy = true;
+      for (const r of state.v2Status.realms) {
+        if (r.enabled) {
+          r.running = true;
+          r.state = 'ready';
+        }
+      }
+      return { apiVersion: 'v2', ok: true } as T;
+    }
+
+    if (method === 'POST' && path.startsWith('/api/control/v2/realms/')) {
+      const parts = path.split('/').filter(Boolean);
+      // /api/control/v2/realms/:realm/:action
+      const realmKey = parts[4];
+      const realmAction = parts[5];
+      const targetRealm = state.v2Status.realms.find((r) => r.realm === realmKey);
+      if (targetRealm && realmAction === 'visibility') {
+        const b = (body ?? {}) as { visible?: unknown };
+        if (typeof b.visible === 'boolean') {
+          targetRealm.visible = b.visible;
+        }
+        return { apiVersion: 'v2', ok: true, realm: realmKey, visible: targetRealm.visible ?? true } as T;
+      }
+      if (targetRealm && (realmAction === 'start' || realmAction === 'restart')) {
+        targetRealm.running = true;
+        targetRealm.state = 'ready';
+        state.v2Status.crashState = { crashed: false };
+        state.v2Status.healthy = true;
+      } else if (targetRealm && realmAction === 'stop') {
+        targetRealm.running = false;
+        targetRealm.state = 'stopped';
+        targetRealm.onlineCount = 0;
+      }
+      return { apiVersion: 'v2', ok: true, realm: realmKey } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/theme') {
+      const b = (body ?? {}) as { theme?: unknown };
+      if (
+        b.theme === 'green' ||
+        b.theme === 'blue' ||
+        b.theme === 'gold' ||
+        b.theme === 'red' ||
+        b.theme === 'violet'
+      ) {
+        state.v2Status.theme = b.theme;
+      }
+      return { apiVersion: 'v2', ok: true, theme: state.v2Status.theme ?? 'green' } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/autostart') {
+      const b = (body ?? {}) as { enabled?: unknown };
+      if (typeof b.enabled === 'boolean') {
+        state.v2Status.autostartEnabled = b.enabled;
+      }
+      return {
+        apiVersion: 'v2',
+        ok: true,
+        autostartEnabled: Boolean(state.v2Status.autostartEnabled),
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/kick-player') {
+      const b = (body ?? {}) as { playerName?: unknown; realm?: unknown };
+      return {
+        apiVersion: 'v2',
+        ok: true,
+        kicked: true,
+        playerName: typeof b.playerName === 'string' ? b.playerName : '',
+        realm: typeof b.realm === 'string' ? b.realm : '',
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/broadcast') {
+      const b = (body ?? {}) as { message?: unknown };
+      return {
+        apiVersion: 'v2',
+        ok: true,
+        sent: true,
+        message: typeof b.message === 'string' ? b.message : '',
+      } as T;
+    }
+
+    if (method === 'POST' && path === '/api/control/v2/connection-check') {
+      const b = (body ?? {}) as { scope?: unknown };
+      const scope = b.scope === 'external' ? 'external' : 'local';
+      const clientPorts = state.v2Status.realms
+        .filter((r) => r.enabled)
+        .map((r) => ({
+          name: `${r.displayName} (ConnectServer)`,
+          port: r.connectServerPort,
+          ok: true,
+          blockedAt: 'none' as const,
+          detail: scope === 'external' ? 'Reachable from outside (mock)' : 'Listening locally (mock)',
+        }));
+      const res: HnmoConnectionCheckResult = {
+        ok: true,
+        checkedAtUtc: new Date().toISOString(),
+        scope,
+        website: {
+          name: 'Website',
+          port: 8080,
+          ok: true,
+          blockedAt: 'none',
+          detail: scope === 'external' ? 'Reachable from outside (mock)' : 'Listening locally (mock)',
+        },
+        webGame: {
+          name: 'Web Game',
+          port: 8080,
+          ok: true,
+          blockedAt: 'none',
+          detail: scope === 'external' ? 'Reachable from outside (mock)' : 'Listening locally (mock)',
+        },
+        clientPorts,
       };
       return res as T;
     }
@@ -1800,6 +1932,130 @@ export class HnmoBridgeClient {
       'POST',
       '/api/control/v2/emergency-lock',
       { confirmText },
+    );
+  }
+
+  /**
+   * Syncs only `{ theme }` to the HNMO Bridge (`POST /api/control/v2/theme`).
+   * Never sends `brand` colors so host brand overrides remain authoritative.
+   */
+  async syncTheme(
+    target: HnmoBridgeTarget,
+    theme: 'green' | 'blue' | 'gold' | 'red' | 'violet',
+  ): Promise<{ ok: boolean; theme: string }> {
+    return this.requestJson<{ ok: boolean; theme: string }>(
+      target,
+      'POST',
+      '/api/control/v2/theme',
+      { theme },
+    );
+  }
+
+  /**
+   * Runs a local or external port check on the HNMO host (`POST /api/control/v2/connection-check`).
+   */
+  async checkConnection(
+    target: HnmoBridgeTarget,
+    scope: 'local' | 'external' = 'local',
+  ): Promise<HnmoConnectionCheckResult> {
+    return this.requestJson<HnmoConnectionCheckResult>(
+      target,
+      'POST',
+      '/api/control/v2/connection-check',
+      { scope },
+    );
+  }
+
+  /**
+   * Kicks an online player from a realm (`POST /api/control/v2/kick-player`).
+   */
+  async kickPlayer(
+    target: HnmoBridgeTarget,
+    payload: { realm: string; playerName: string; reason?: string },
+  ): Promise<{ ok: boolean }> {
+    const playerName = payload.playerName.trim();
+    const realm = payload.realm.trim();
+    if (!realm || !playerName) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'realm and playerName are required to kick a player.',
+        '/api/control/v2/kick-player',
+      );
+    }
+    return this.requestJson<{ ok: boolean }>(
+      target,
+      'POST',
+      '/api/control/v2/kick-player',
+      {
+        realm,
+        playerName,
+        ...(payload.reason ? { reason: payload.reason.trim() } : {}),
+      },
+    );
+  }
+
+  /**
+   * Broadcasts an in-game notice (`POST /api/control/v2/broadcast`).
+   */
+  async broadcastMessage(
+    target: HnmoBridgeTarget,
+    payload: { message: string; realm?: string },
+  ): Promise<{ ok: boolean }> {
+    const message = payload.message.trim();
+    if (!message) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'message is required for in-game broadcast.',
+        '/api/control/v2/broadcast',
+      );
+    }
+    return this.requestJson<{ ok: boolean }>(
+      target,
+      'POST',
+      '/api/control/v2/broadcast',
+      {
+        message,
+        ...(payload.realm ? { realm: payload.realm.trim() } : {}),
+      },
+    );
+  }
+
+  /**
+   * Shows or hides a season/realm in the HNMO launcher (`POST /api/control/v2/realms/:realm/visibility`).
+   */
+  async setSeasonVisibility(
+    target: HnmoBridgeTarget,
+    realm: string,
+    visible: boolean,
+  ): Promise<{ ok: boolean; visible: boolean }> {
+    const key = realm.trim();
+    if (!key) {
+      throw new HnmoBridgeError(
+        'INVALID_ARGUMENT',
+        'realm is required to update season visibility.',
+        '/api/control/v2/realms',
+      );
+    }
+    return this.requestJson<{ ok: boolean; visible: boolean }>(
+      target,
+      'POST',
+      `/api/control/v2/realms/${encodeURIComponent(key)}/visibility`,
+      { visible: Boolean(visible) },
+    );
+  }
+
+  /**
+   * Enables or disables "Start with Windows" for HNMO (`POST /api/control/v2/autostart`).
+   */
+  async setAutostart(
+    target: HnmoBridgeTarget,
+    enabled: boolean,
+  ): Promise<{ ok: boolean; autostartEnabled: boolean }> {
+    return this.requestJson<{ ok: boolean; autostartEnabled: boolean }>(
+      target,
+      'POST',
+      '/api/control/v2/autostart',
+      { enabled: Boolean(enabled) },
     );
   }
 }

@@ -1807,3 +1807,143 @@ test('resolveTrustedCallbackOrigin preserves loopback/allowlist origins and reje
     'http://localhost:3410',
   );
 });
+
+test('HnmoBridgeClient PR 2: supports theme sync (without mutating brand), crashState/faults, connection check, launcher actions, and needs_google', async () => {
+  const mockClient = new HnmoBridgeClient({ mockMode: true });
+  const target = {
+    bridgeBaseUrl: 'http://100.64.0.10:8080',
+    bearerToken: 'mock-token',
+    mockMode: true,
+  };
+
+  // Sync theme, autostart, season visibility, kick, broadcast, connection-check in mock mode
+  const themeRes = await mockClient.syncTheme(target, 'violet');
+  assert.equal(themeRes.ok, true);
+  assert.equal(themeRes.theme, 'violet');
+
+  const visRes = await mockClient.setSeasonVisibility(target, 's6', false);
+  assert.equal(visRes.ok, true);
+  assert.equal(visRes.visible, false);
+
+  const autoRes = await mockClient.setAutostart(target, false);
+  assert.equal(autoRes.ok, true);
+  assert.equal(autoRes.autostartEnabled, false);
+
+  const kickRes = await mockClient.kickPlayer(target, { realm: 's6', playerName: 'TestHero' });
+  assert.equal(kickRes.ok, true);
+
+  const bcastRes = await mockClient.broadcastMessage(target, { message: 'Server maintenance in 5m' });
+  assert.equal(bcastRes.ok, true);
+
+  const localCheck = await mockClient.checkConnection(target, 'local');
+  assert.equal(localCheck.ok, true);
+  assert.equal(localCheck.scope, 'local');
+  assert.equal(localCheck.website.port, 8080);
+
+  const extCheck = await mockClient.checkConnection(target, 'external');
+  assert.equal(extCheck.ok, true);
+  assert.equal(extCheck.scope, 'external');
+
+  const statusAfter = await mockClient.getStatus(target);
+  assert.equal(statusAfter.theme, 'violet');
+  assert.equal(statusAfter.autostartEnabled, false);
+  assert.equal(statusAfter.realmStatuses?.[0]?.visible, false);
+
+  // Custom fetch: verify needs_google error forwarding and brand + crashState + faults pass-through
+  const sentThemeBodies: unknown[] = [];
+  const customClient = new HnmoBridgeClient({
+    fetchFn: async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/control/pairing/redeem')) {
+        return new Response(
+          JSON.stringify({
+            error: 'needs_google',
+            message: 'Host Google sign-in required.',
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/control/v2/theme')) {
+        sentThemeBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(JSON.stringify({ ok: true, theme: 'blue' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/control/v2/status')) {
+        const v2: ControlV2StatusResponse = {
+          apiVersion: 'v2',
+          version: '1.0.9',
+          adminUrl: 'http://100.64.0.10:8080/adminpanel/',
+          websiteAdminPath: 'adminpanel',
+          healthy: false,
+          uptimeSeconds: 0,
+          disk: { freeBytes: 10, totalBytes: 100, saveBytes: 5, lowDiskWarning: false },
+          lastBackupUtc: null,
+          crashWatch: { autoRestartOnCrash: true, unacknowledgedCount: 1, totalIncidents: 1 },
+          updateAvailable: false,
+          hostWindow: {
+            maintenance: false,
+            weekendBoost: false,
+            scheduledRestart: { active: false, minutes: null, targetUtc: null, remainingSeconds: null },
+          },
+          theme: 'blue',
+          brand: { accent: '#ff9900', background: '#111111' },
+          crashState: {
+            crashed: true,
+            reasonCode: 'DB_START_FAILED',
+            messageEn: 'Database failed to start.',
+            messageVi: 'Không khởi động được cơ sở dữ liệu.',
+            stoppedAtUtc: '2026-12-25T10:00:00Z',
+          },
+          faults: [
+            {
+              code: 'PORT_BLOCKED',
+              reasonCode: 'PORT_BLOCKED',
+              severity: 'error',
+              target: '44405',
+              messageEn: 'Port 44405 blocked.',
+              messageVi: 'Cổng 44405 bị chặn.',
+              fixEn: 'Open TCP 44405 in firewall.',
+              fixVi: 'Mở cổng TCP 44405 trên tường lửa.',
+            },
+          ],
+          realms: [],
+        };
+        return new Response(JSON.stringify(v2), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/control/v2/backups')) {
+        return new Response(JSON.stringify({ apiVersion: 'v2', totalBytes: 0, backups: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  await assert.rejects(
+    () => customClient.redeemPairing('http://100.64.0.10:8080', { code: 'ABCD-1234', name: 'PC' }, false),
+    (err: unknown) => err instanceof HnmoBridgeError && err.bridgeErrorCode === 'needs_google',
+  );
+
+  await customClient.syncTheme(
+    { bridgeBaseUrl: 'http://100.64.0.10:8080', bearerToken: 'tok', mockMode: false },
+    'blue',
+  );
+  assert.deepEqual(sentThemeBodies, [{ theme: 'blue' }]);
+
+  const st = await customClient.getStatus({
+    bridgeBaseUrl: 'http://100.64.0.10:8080',
+    bearerToken: 'tok',
+    mockMode: false,
+  });
+  assert.equal(st.brand?.accent, '#ff9900');
+  assert.equal(st.crashState?.crashed, true);
+  assert.equal(st.crashState?.reasonCode, 'DB_START_FAILED');
+  assert.equal(st.faults?.length, 1);
+  assert.equal(st.faults?.[0]?.reasonCode, 'PORT_BLOCKED');
+});

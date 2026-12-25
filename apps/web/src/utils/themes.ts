@@ -234,18 +234,71 @@ export const localThemeSyncAdapter: HvrThemeSyncAdapter = {
   },
 };
 
+function isHexColor(val: unknown): val is string {
+  return typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim());
+}
+
+function adjustContrastHex(fgHex: string, bgHex: string, minRatio = 4.5): string {
+  if (contrastRatio(fgHex, bgHex) >= minRatio) return fgHex;
+  const bgLum = relativeLuminance(bgHex);
+  const target: [number, number, number] = bgLum < 0.5 ? [255, 255, 255] : [17, 22, 19];
+  const [r, g, b] = parseHexRgb(fgHex);
+  for (let step = 1; step <= 20; step += 1) {
+    const t = step / 20;
+    const nr = Math.round(r + (target[0] - r) * t);
+    const ng = Math.round(g + (target[1] - g) * t);
+    const nb = Math.round(b + (target[2] - b) * t);
+    const candidate = `#${nr.toString(16).padStart(2, '0')}${ng.toString(16).padStart(2, '0')}${nb.toString(16).padStart(2, '0')}`;
+    if (contrastRatio(candidate, bgHex) >= minRatio) {
+      return candidate;
+    }
+  }
+  return bgLum < 0.5 ? '#ffffff' : '#111613';
+}
+
+/**
+ * Resolves final theme tokens with an optional host `brandOverlay`.
+ * Brand colors win over the selected theme preset, while enforcing >= 4.5:1 WCAG contrast.
+ */
+export function resolveThemeTokens(
+  themeId: HvrThemeId,
+  brandOverlay?: HvrBrandOverlay | null,
+): HvrThemeTokens {
+  const preset = HVR_THEMES[themeId] ?? HVR_THEMES[DEFAULT_HVR_THEME];
+  const tokens: HvrThemeTokens = { ...preset.tokens };
+  if (!brandOverlay) return tokens;
+
+  if (isHexColor(brandOverlay.background)) {
+    tokens['--bg-root'] = brandOverlay.background.trim();
+  }
+  if (isHexColor(brandOverlay.surface)) {
+    tokens['--bg-surface'] = brandOverlay.surface.trim();
+    tokens['--bg-surface-elevated'] = brandOverlay.surface.trim();
+  }
+  if (isHexColor(brandOverlay.text)) {
+    tokens['--text-primary'] = brandOverlay.text.trim();
+  }
+  if (isHexColor(brandOverlay.accent)) {
+    tokens['--accent'] = brandOverlay.accent.trim();
+  }
+
+  // Enforce >= 4.5:1 contrast for primary text and accent against both root and surface.
+  tokens['--text-primary'] = adjustContrastHex(tokens['--text-primary'], tokens['--bg-root'], 4.5);
+  tokens['--text-primary'] = adjustContrastHex(tokens['--text-primary'], tokens['--bg-surface'], 4.5);
+  tokens['--accent'] = adjustContrastHex(tokens['--accent'], tokens['--bg-root'], 4.5);
+  tokens['--accent'] = adjustContrastHex(tokens['--accent'], tokens['--bg-surface'], 4.5);
+  return tokens;
+}
+
 export function applyThemeToDocument(themeId: HvrThemeId, brandOverlay?: HvrBrandOverlay | null): void {
   if (typeof document === 'undefined') return;
   const preset = HVR_THEMES[themeId] ?? HVR_THEMES[DEFAULT_HVR_THEME];
+  const tokens = resolveThemeTokens(themeId, brandOverlay);
   const root = document.documentElement;
   root.dataset.theme = preset.id;
-  for (const [varName, value] of Object.entries(preset.tokens)) {
+  for (const [varName, value] of Object.entries(tokens)) {
     root.style.setProperty(varName, value);
   }
-  if (brandOverlay?.background) root.style.setProperty('--bg-root', brandOverlay.background);
-  if (brandOverlay?.surface) root.style.setProperty('--bg-surface', brandOverlay.surface);
-  if (brandOverlay?.text) root.style.setProperty('--text-primary', brandOverlay.text);
-  if (brandOverlay?.accent) root.style.setProperty('--accent', brandOverlay.accent);
 }
 
 export function hexColorDistance(hexA: string, hexB: string): number {

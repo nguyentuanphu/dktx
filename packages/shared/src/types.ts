@@ -551,6 +551,50 @@ export interface ControlV2RealmStatus {
   onlineCount: number;
   connectServerPort: number;
   adminPort: number;
+  visible?: boolean;
+}
+
+export interface HnmoCrashState {
+  crashed: boolean;
+  reasonCode?: string | null;
+  messageEn?: string | null;
+  messageVi?: string | null;
+  stoppedAtUtc?: string | null;
+}
+
+export interface HnmoFaultEntry {
+  code: string;
+  reasonCode?: string | null;
+  severity: 'error' | 'warn';
+  target?: string | null;
+  messageEn: string;
+  messageVi: string;
+  fixEn?: string | null;
+  fixVi?: string | null;
+}
+
+export interface HnmoBrandColors {
+  accent?: string | null;
+  background?: string | null;
+  surface?: string | null;
+  text?: string | null;
+}
+
+export interface HnmoConnectionCheckPortResult {
+  name: string;
+  port: number;
+  ok: boolean;
+  blockedAt?: 'none' | 'firewall' | 'isp' | 'closed' | 'unknown';
+  detail?: string | null;
+}
+
+export interface HnmoConnectionCheckResult {
+  ok: boolean;
+  checkedAtUtc: string;
+  scope: 'local' | 'external';
+  website: HnmoConnectionCheckPortResult;
+  webGame: HnmoConnectionCheckPortResult;
+  clientPorts: HnmoConnectionCheckPortResult[];
 }
 
 export interface ControlV2DiskSummary {
@@ -592,6 +636,11 @@ export interface ControlV2StatusResponse {
   updateAvailable: boolean;
   hostWindow: ControlV2HostWindowState;
   realms: ControlV2RealmStatus[];
+  theme?: 'green' | 'blue' | 'gold' | 'red' | 'violet';
+  brand?: HnmoBrandColors | null;
+  autostartEnabled?: boolean;
+  crashState?: HnmoCrashState | null;
+  faults?: HnmoFaultEntry[];
 }
 
 export interface ControlV2PlayerEntry {
@@ -744,6 +793,7 @@ export interface HnmoRealmStatus {
   onlinePlayers?: number;
   connectServerPort?: number;
   adminPort?: number;
+  visible?: boolean;
 }
 
 export interface HnmoBackupEntry {
@@ -819,6 +869,11 @@ export interface HnmoControlStatus {
     database: number;
   };
   totalOnlinePlayers?: number;
+  theme?: 'green' | 'blue' | 'gold' | 'red' | 'violet';
+  brand?: HnmoBrandColors | null;
+  autostartEnabled?: boolean;
+  crashState?: HnmoCrashState | null;
+  faults?: HnmoFaultEntry[];
 }
 
 export interface HnmoLinkSummary {

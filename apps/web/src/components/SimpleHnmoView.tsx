@@ -6,14 +6,25 @@ import {
   type AutoDiscoveryReport,
   type ControlV2BackupEntry,
   type ControlV2PlayerEntry,
+  type HnmoConnectionCheckResult,
   type HnmoLinkSummary,
   type StepUpProof,
   type UserProfile,
   type VpsInstance,
 } from '@dktx/shared';
-import { api, type AppTab, type LocalHnmoDetection } from '../api/client';
+import {
+  api,
+  ApiError,
+  type AppTab,
+  type LocalHnmoDetection,
+} from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
+import {
+  applyThemeToDocument,
+  HVR_THEMES,
+  type HvrThemeId,
+} from '../utils/themes';
 import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
@@ -95,7 +106,7 @@ export function SimpleHnmoView({
   onRefreshLinks,
   onNavigate,
 }: SimpleHnmoViewProps) {
-  const { bi } = useSimpleMode();
+  const { bi, lang, theme, setTheme } = useSimpleMode();
   const [helpOpen, setHelpOpen] = useState(false);
 
   const selectedInstance = useMemo(
@@ -125,6 +136,14 @@ export function SimpleHnmoView({
 
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const [needsGoogleHost, setNeedsGoogleHost] = useState(false);
+
+  // Connection check + launcher controls
+  const [connCheck, setConnCheck] = useState<HnmoConnectionCheckResult | null>(null);
+  const [connCheckBusy, setConnCheckBusy] = useState(false);
+  const [kickRealm, setKickRealm] = useState('s6');
+  const [kickPlayerName, setKickPlayerName] = useState('');
+  const [broadcastText, setBroadcastText] = useState('');
 
   const [pendingAction, setPendingAction] = useState<PendingHnmoAction | null>(null);
   const [stepUpBusy, setStepUpBusy] = useState(false);
@@ -261,6 +280,7 @@ export function SimpleHnmoView({
 
     try {
       if (pendingAction.kind === 'pair') {
+        setNeedsGoogleHost(false);
         await api.pairHnmo(
           selectedInstance.id,
           {
@@ -318,7 +338,21 @@ export function SimpleHnmoView({
       }
       setPendingAction(null);
     } catch (err) {
-      setStepUpErr(err instanceof Error ? err.message : 'Action failed.');
+      const detailsRec =
+        err instanceof ApiError && err.details && typeof err.details === 'object'
+          ? (err.details as { bridgeErrorCode?: unknown })
+          : null;
+      const isNeedsGoogle =
+        err instanceof ApiError &&
+        (err.bridgeErrorCode === 'needs_google' || detailsRec?.bridgeErrorCode === 'needs_google');
+      if (isNeedsGoogle) {
+        setNeedsGoogleHost(true);
+        setError(null);
+        setPendingAction(null);
+        setStepUpErr(null);
+      } else {
+        setStepUpErr(err instanceof Error ? err.message : 'Action failed.');
+      }
     } finally {
       setStepUpBusy(false);
     }
@@ -329,6 +363,35 @@ export function SimpleHnmoView({
   const realmsByKey = new Map(
     (status?.realmStatuses ?? []).map((r) => [String(r.season).toLowerCase(), r]),
   );
+
+  useEffect(() => {
+    applyThemeToDocument(theme, status?.brand ?? null);
+  }, [theme, status?.brand]);
+
+  const handleRunConnectionCheck = async (scope: 'local' | 'external') => {
+    if (!selectedInstance) return;
+    setConnCheckBusy(true);
+    setError(null);
+    try {
+      const res = await api.checkHnmoConnection(selectedInstance.id, scope);
+      setConnCheck(res);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setConnCheckBusy(false);
+    }
+  };
+
+  const handleThemeSync = async (nextTheme: HvrThemeId) => {
+    setTheme(nextTheme);
+    if (selectedInstance && selectedLink && canSafe) {
+      try {
+        await api.syncHnmoTheme(selectedInstance.id, nextTheme);
+      } catch {
+        // Local theme still applies even if remote sync fails.
+      }
+    }
+  };
 
   return (
     <div className="sm-page">
@@ -352,7 +415,29 @@ export function SimpleHnmoView({
       />
 
       {banner && <div className="sm-safe-note">✓ {banner}</div>}
-      {error ? <PlainErrorAlert error={error} onRetry={() => void onRefreshLinks()} /> : null}
+      {needsGoogleHost ? (
+        <section className="sm-card" role="alert">
+          <div style={{ fontWeight: 700, fontSize: 15 }}>
+            Đăng nhập Google trên máy chủ để dùng điều khiển từ xa
+          </div>
+          <div>
+            <a
+              href={
+                status?.adminUrl ||
+                localHnmo?.adminUrl ||
+                (bridgeUrl ? `${bridgeUrl.replace(/\/+$/, '')}/adminpanel/` : 'https://hnmo.au')
+              }
+              target="_blank"
+              rel="noopener noreferrer"
+              className="sm-btn sm-btn-primary"
+            >
+              🔑 {bi('Mở trang đăng nhập Google trên máy chủ', 'Open Google Sign-In on Host')}
+            </a>
+          </div>
+        </section>
+      ) : error ? (
+        <PlainErrorAlert error={error} onRetry={() => void onRefreshLinks()} />
+      ) : null}
 
       {/* Auto-detected HNMO on This PC or Tailscale Mesh */}
       {(localHnmo?.found || (discovery?.hnmoEndpoints?.length ?? 0) > 0) && (
@@ -484,6 +569,75 @@ export function SimpleHnmoView({
                   </div>
                 )}
 
+                {status?.crashState?.crashed && (
+                  <div className="dktx-alert-banner dktx-alert-danger" role="alert" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                    <div>
+                      <strong>💥 {bi('HNMO vừa bị dừng đột ngột', 'HNMO Stopped Unexpectedly')}</strong>
+                      {status.crashState.reasonCode && (
+                        <span className="dktx-mono" style={{ marginLeft: 8, fontSize: 12 }}>
+                          [{status.crashState.reasonCode}]
+                        </span>
+                      )}
+                      <div style={{ marginTop: 4 }}>
+                        {lang === 'vi'
+                          ? status.crashState.messageVi || status.crashState.messageEn || bi('Dịch vụ HNMO đã dừng.', 'HNMO process stopped.')
+                          : status.crashState.messageEn || status.crashState.messageVi || 'HNMO process stopped.'}
+                      </div>
+                      {status.crashState.stoppedAtUtc && (
+                        <div className="dktx-hint">{formatShortTimestamp(status.crashState.stoppedAtUtc)}</div>
+                      )}
+                    </div>
+                    {canSafe && (
+                      <button
+                        type="button"
+                        className="sm-btn sm-btn-primary"
+                        onClick={() => {
+                          setStepUpErr(null);
+                          setPendingAction({
+                            kind: 'command',
+                            action: 'host:start',
+                            payload: { confirm: true },
+                            title: bi('Khởi động lại HNMO ngay', 'Start HNMO Now'),
+                            description: bi(
+                              'Bật lại các tiến trình HNMO sau sự cố.',
+                              'Start HNMO processes back up after the crash.',
+                            ),
+                            confirmLabel: bi('Bật HNMO', 'Start HNMO'),
+                          });
+                        }}
+                      >
+                        ▶ {bi('Bật lại HNMO ngay', 'Start HNMO')}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {status?.faults && status.faults.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <strong style={{ fontSize: 13.5 }}>
+                      ⚠ {bi('Chẩn đoán lỗi trên máy chủ HNMO:', 'HNMO Host Diagnostics:')}
+                    </strong>
+                    {status.faults.map((fault, idx) => (
+                      <div
+                        key={`${fault.code}-${idx}`}
+                        className={`dktx-alert-banner ${fault.severity === 'error' ? 'dktx-alert-danger' : 'dktx-alert-warning'}`}
+                        style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}
+                      >
+                        <div>
+                          <strong>{fault.reasonCode || fault.code}</strong>
+                          {fault.target ? <span className="dktx-mono" style={{ marginLeft: 6, fontSize: 12 }}>({fault.target})</span> : null}
+                        </div>
+                        <div>{lang === 'vi' ? fault.messageVi : fault.messageEn}</div>
+                        {(fault.fixVi || fault.fixEn) && (
+                          <div className="dktx-hint">
+                            💡 {lang === 'vi' ? (fault.fixVi ?? fault.fixEn) : (fault.fixEn ?? fault.fixVi)}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Host Window Pills */}
                 {(status?.maintenance || status?.weekendBoost || scheduled?.active) && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -548,30 +702,58 @@ export function SimpleHnmoView({
                               : bi('Đang tắt cấu hình', 'Disabled')}
                           </div>
                         </div>
-                        {canSafe && enabled && (
-                          <button
-                            type="button"
-                            className="sm-chip-btn"
-                            onClick={() => {
-                              setStepUpErr(null);
-                              setPendingAction({
-                                kind: 'command',
-                                action: running ? 'restart' : 'start',
-                                season: realm.key,
-                                title: `${running ? bi('Khởi động lại cụm', 'Restart realm') : bi('Mở cụm', 'Start realm')} ${realm.label}`,
-                                description: bi(
-                                  'Xác nhận 2FA để điều khiển riêng cụm game này.',
-                                  'Verify 2FA to control this game realm.',
-                                ),
-                                impactWarning: running
-                                  ? bi(`Người chơi đang trong ${realm.label} sẽ bị ngắt kết nối tạm thời.`, `Players in ${realm.label} will reconnect briefly.`)
-                                  : null,
-                                confirmLabel: running ? bi('Khởi động lại cụm', 'Restart') : bi('Mở cụm', 'Start'),
-                              });
-                            }}
-                          >
-                            {running ? bi('🔄 Khởi động lại', '🔄 Restart') : bi('▶ Mở cụm', '▶ Start')}
-                          </button>
+                        {canSafe && (
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              className="sm-chip-btn"
+                              onClick={() => {
+                                const nextVisible = !(info?.visible ?? true);
+                                setStepUpErr(null);
+                                setPendingAction({
+                                  kind: 'command',
+                                  action: 'set-season-visibility',
+                                  season: realm.key,
+                                  payload: { visible: nextVisible },
+                                  title: nextVisible
+                                    ? `${bi('Hiện cụm', 'Show season')} ${realm.label}`
+                                    : `${bi('Ẩn cụm', 'Hide season')} ${realm.label}`,
+                                  description: bi(
+                                    'Thay đổi hiển thị cụm game này trên launcher HNMO.',
+                                    'Toggle whether this season appears in the HNMO launcher.',
+                                  ),
+                                  confirmLabel: nextVisible ? bi('Hiện cụm', 'Show') : bi('Ẩn cụm', 'Hide'),
+                                });
+                              }}
+                            >
+                              {(info?.visible ?? true) ? bi('👁 Đang hiện', '👁 Shown') : bi('🙈 Đang ẩn', '🙈 Hidden')}
+                            </button>
+                            {enabled && (
+                              <button
+                                type="button"
+                                className="sm-chip-btn"
+                                onClick={() => {
+                                  setStepUpErr(null);
+                                  setPendingAction({
+                                    kind: 'command',
+                                    action: running ? 'restart' : 'start',
+                                    season: realm.key,
+                                    title: `${running ? bi('Khởi động lại cụm', 'Restart realm') : bi('Mở cụm', 'Start realm')} ${realm.label}`,
+                                    description: bi(
+                                      'Xác nhận 2FA để điều khiển riêng cụm game này.',
+                                      'Verify 2FA to control this game realm.',
+                                    ),
+                                    impactWarning: running
+                                      ? bi(`Người chơi đang trong ${realm.label} sẽ bị ngắt kết nối tạm thời.`, `Players in ${realm.label} will reconnect briefly.`)
+                                      : null,
+                                    confirmLabel: running ? bi('Khởi động lại cụm', 'Restart') : bi('Mở cụm', 'Start'),
+                                  });
+                                }}
+                              >
+                                {running ? bi('🔄 Khởi động lại', '🔄 Restart') : bi('▶ Mở cụm', '▶ Start')}
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -764,6 +946,170 @@ export function SimpleHnmoView({
                     🔒 {bi('Khóa khẩn cấp (Dừng toàn bộ cụm game)', 'Emergency Lock')}
                   </button>
                 )}
+
+                {/* Connection Check & Test from Outside */}
+                <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    🌐 {bi('Kiểm tra cổng kết nối HNMO', 'Connection & Port Check')}
+                  </strong>
+                  <div className="sm-btn-grid-2">
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      disabled={connCheckBusy}
+                      onClick={() => void handleRunConnectionCheck('local')}
+                    >
+                      🔍 {connCheckBusy ? '…' : bi('Kiểm tra trên máy chủ', 'Check local ports')}
+                    </button>
+                    <button
+                      type="button"
+                      className="sm-btn"
+                      disabled={connCheckBusy}
+                      onClick={() => void handleRunConnectionCheck('external')}
+                    >
+                      🌍 {connCheckBusy ? '…' : bi('Kiểm tra từ bên ngoài', 'Test from outside')}
+                    </button>
+                  </div>
+                  {connCheck && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
+                      {[connCheck.website, connCheck.webGame, ...(connCheck.clientPorts ?? [])].map((p, idx) => (
+                        <div key={`${p.name}-${p.port}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                          <span>{p.name} (:{p.port})</span>
+                          <span className={p.ok ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
+                            {p.ok ? 'OK' : p.blockedAt ?? 'blocked'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Launcher Controls: Autostart, Theme Sync, Kick & Broadcast */}
+                <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      🚀 {bi('Tự bật HNMO cùng Windows', 'Start HNMO with Windows')}
+                    </span>
+                    {canSafe && (
+                      <button
+                        type="button"
+                        className={`sm-chip-btn${status?.autostartEnabled ? ' active' : ''}`}
+                        onClick={() => {
+                          const nextEnabled = !(status?.autostartEnabled ?? true);
+                          setStepUpErr(null);
+                          setPendingAction({
+                            kind: 'command',
+                            action: 'set-autostart',
+                            payload: { enabled: nextEnabled },
+                            title: bi('Tự động khởi động cùng Windows', 'Start with Windows'),
+                            description: nextEnabled
+                              ? bi('Bật tự động chạy HNMO khi Windows khởi động.', 'Enable starting HNMO when Windows boots.')
+                              : bi('Tắt tự động chạy HNMO khi Windows khởi động.', 'Disable starting HNMO when Windows boots.'),
+                            confirmLabel: nextEnabled ? bi('Bật tự động', 'Enable') : bi('Tắt tự động', 'Disable'),
+                          });
+                        }}
+                      >
+                        {status?.autostartEnabled ? bi('✓ Đang bật', '✓ Enabled') : bi('Đang tắt', 'Disabled')}
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: 13, fontWeight: 600 }}>🎨 {bi('Màu giao diện', 'Theme Preset')}</span>
+                      {status?.brand && (status.brand.accent || status.brand.background || status.brand.surface || status.brand.text) && (
+                        <span className="dktx-hint">{bi('Đang ưu tiên màu thương hiệu HNMO', 'Host brand colors active')}</span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {(Object.keys(HVR_THEMES) as HvrThemeId[]).map((tid) => (
+                        <button
+                          key={tid}
+                          type="button"
+                          className={`sm-chip-btn${theme === tid ? ' active' : ''}`}
+                          onClick={() => void handleThemeSync(tid)}
+                        >
+                          <span style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 99, background: HVR_THEMES[tid].swatchHex, marginRight: 6 }} />
+                          {lang === 'vi' ? HVR_THEMES[tid].labelVi : HVR_THEMES[tid].labelEn}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {isAdmin && (
+                    <>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <select
+                          aria-label={bi('Chọn cụm để kick', 'Realm for kick')}
+                          className="dktx-input"
+                          style={{ width: 130 }}
+                          value={kickRealm}
+                          onChange={(e) => setKickRealm(e.target.value)}
+                        >
+                          {CANONICAL_REALMS.map((r) => (
+                            <option key={r.key} value={r.key}>{r.label}</option>
+                          ))}
+                        </select>
+                        <input
+                          className="dktx-input"
+                          style={{ flex: 1, minWidth: 140 }}
+                          value={kickPlayerName}
+                          onChange={(e) => setKickPlayerName(e.target.value)}
+                          placeholder={bi('Tên nhân vật cần kick…', 'Character name to kick…')}
+                        />
+                        <button
+                          type="button"
+                          className="sm-btn sm-btn-danger"
+                          disabled={!kickPlayerName.trim()}
+                          onClick={() => {
+                            setStepUpErr(null);
+                            setPendingAction({
+                              kind: 'command',
+                              action: 'kick-player',
+                              season: kickRealm,
+                              payload: { realm: kickRealm, playerName: kickPlayerName.trim() },
+                              title: bi('Kick người chơi khỏi game', 'Kick Online Player'),
+                              description: `${bi('Ngắt kết nối nhân vật:', 'Disconnect character:')} ${kickPlayerName.trim()} (${kickRealm})`,
+                              requiredTargetName: selectedInstance.displayName,
+                              confirmLabel: bi('Xác nhận Kick', 'Confirm Kick'),
+                            });
+                          }}
+                        >
+                          👢 {bi('Kick', 'Kick')}
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <input
+                          className="dktx-input"
+                          style={{ flex: 1, minWidth: 180 }}
+                          value={broadcastText}
+                          onChange={(e) => setBroadcastText(e.target.value)}
+                          placeholder={bi('Thông báo toàn server trong game…', 'In-game broadcast notice…')}
+                        />
+                        <button
+                          type="button"
+                          className="sm-btn"
+                          disabled={!broadcastText.trim()}
+                          onClick={() => {
+                            setStepUpErr(null);
+                            setPendingAction({
+                              kind: 'command',
+                              action: 'broadcast',
+                              payload: { message: broadcastText.trim() },
+                              title: bi('Gửi thông báo trong game', 'Send In-Game Broadcast'),
+                              description: broadcastText.trim(),
+                              requiredTargetName: selectedInstance.displayName,
+                              confirmLabel: bi('Gửi thông báo', 'Send Broadcast'),
+                            });
+                          }}
+                        >
+                          📢 {bi('Gửi thông báo', 'Broadcast')}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
               </section>
             </>
           )}
