@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   contrastRatio,
   DEFAULT_HVR_THEME,
+  hexColorDistance,
   HVR_THEME_LIST,
   HVR_THEMES,
 } from '../src/utils/themes.js';
@@ -35,6 +36,17 @@ test('all 5 themes keep constant warning/danger colors and pass >= 4.5:1 WCAG AA
     assert.equal(t['--warning-soft'], '#3a2f21', `${preset.id} warning bg must stay constant`);
     assert.equal(t['--danger'], '#f5a68f', `${preset.id} danger color must stay constant`);
     assert.equal(t['--danger-soft'], '#3c2923', `${preset.id} danger bg must stay constant`);
+
+    assert.notEqual(t['--accent'].toLowerCase(), t['--warning'].toLowerCase());
+    assert.notEqual(t['--accent'].toLowerCase(), t['--danger'].toLowerCase());
+    assert.ok(
+      hexColorDistance(t['--accent'], t['--warning']) >= 35,
+      `${preset.id} accent ${t['--accent']} is too close to warning ${t['--warning']}`,
+    );
+    assert.ok(
+      hexColorDistance(t['--accent'], t['--danger']) >= 35,
+      `${preset.id} accent ${t['--accent']} is too close to danger ${t['--danger']}`,
+    );
 
     const checks: Array<[string, string, string]> = [
       ['--text-primary on --bg-root', t['--text-primary'], t['--bg-root']],

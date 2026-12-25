@@ -99,7 +99,7 @@ export const HVR_THEMES: Record<HvrThemeId, HvrThemePreset> = {
     id: 'gold',
     labelVi: 'Vàng đồng',
     labelEn: 'Gold',
-    swatchHex: '#f1c67e',
+    swatchHex: '#fef08a',
     tokens: {
       '--bg-root': '#15130f',
       '--bg-surface': '#1e1b15',
@@ -111,8 +111,8 @@ export const HVR_THEMES: Record<HvrThemeId, HvrThemePreset> = {
       '--text-primary': '#f4efe6',
       '--text-secondary': '#bdb29f',
       '--text-muted': '#a79b87',
-      '--accent': '#f1c67e',
-      '--accent-hover': '#f7d8a3',
+      '--accent': '#fef08a',
+      '--accent-hover': '#fef9c3',
       '--accent-soft': '#332919',
       '--btn-bg': '#433826',
       '--btn-border': '#8b7752',
@@ -121,9 +121,9 @@ export const HVR_THEMES: Record<HvrThemeId, HvrThemePreset> = {
   },
   red: {
     id: 'red',
-    labelVi: 'Đỏ trầm',
+    labelVi: 'Đỏ hoa hồng',
     labelEn: 'Red',
-    swatchHex: '#f5a68f',
+    swatchHex: '#f49bb4',
     tokens: {
       '--bg-root': '#161111',
       '--bg-surface': '#201818',
@@ -135,8 +135,8 @@ export const HVR_THEMES: Record<HvrThemeId, HvrThemePreset> = {
       '--text-primary': '#f4eceb',
       '--text-secondary': '#c0aaaa',
       '--text-muted': '#aa9494',
-      '--accent': '#f5a68f',
-      '--accent-hover': '#f9c2b2',
+      '--accent': '#f49bb4',
+      '--accent-hover': '#f9bccd',
       '--accent-soft': '#36211d',
       '--btn-bg': '#472d2a',
       '--btn-border': '#8f6666',
@@ -182,11 +182,23 @@ export function isHvrThemeId(value: unknown): value is HvrThemeId {
 }
 
 /**
- * Interface for syncing theme preference per user (and later with paired HNMO launcher).
+ * Optional brand color overlay applied over the active theme (contrast-adjusted in follow-up PR).
+ */
+export interface HvrBrandOverlay {
+  accent?: string | null;
+  background?: string | null;
+  surface?: string | null;
+  text?: string | null;
+}
+
+/**
+ * Interface for syncing theme preference and optional brand overlay per user
+ * (and with paired HNMO launcher when connected).
  */
 export interface HvrThemeSyncAdapter {
   readTheme: (userId?: string | null) => HvrThemeId;
   writeTheme: (theme: HvrThemeId, userId?: string | null) => void;
+  readBrandOverlay?: (userId?: string | null) => HvrBrandOverlay | null;
 }
 
 const THEME_STORAGE_PREFIX = 'dktx.ui.theme';
@@ -222,7 +234,7 @@ export const localThemeSyncAdapter: HvrThemeSyncAdapter = {
   },
 };
 
-export function applyThemeToDocument(themeId: HvrThemeId): void {
+export function applyThemeToDocument(themeId: HvrThemeId, brandOverlay?: HvrBrandOverlay | null): void {
   if (typeof document === 'undefined') return;
   const preset = HVR_THEMES[themeId] ?? HVR_THEMES[DEFAULT_HVR_THEME];
   const root = document.documentElement;
@@ -230,6 +242,16 @@ export function applyThemeToDocument(themeId: HvrThemeId): void {
   for (const [varName, value] of Object.entries(preset.tokens)) {
     root.style.setProperty(varName, value);
   }
+  if (brandOverlay?.background) root.style.setProperty('--bg-root', brandOverlay.background);
+  if (brandOverlay?.surface) root.style.setProperty('--bg-surface', brandOverlay.surface);
+  if (brandOverlay?.text) root.style.setProperty('--text-primary', brandOverlay.text);
+  if (brandOverlay?.accent) root.style.setProperty('--accent', brandOverlay.accent);
+}
+
+export function hexColorDistance(hexA: string, hexB: string): number {
+  const [r1, g1, b1] = parseHexRgb(hexA);
+  const [r2, g2, b2] = parseHexRgb(hexB);
+  return Math.hypot(r1 - r2, g1 - g2, b1 - b2);
 }
 
 function parseHexRgb(hex: string): [number, number, number] {
