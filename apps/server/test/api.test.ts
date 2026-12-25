@@ -5384,6 +5384,50 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
         409,
       );
 
+      // Point 1 (09:31): lastStatus.healthy is true, but live HNMO is unreachable -> goes through to restartHost & returns plain 502 (NOT 409)
+      const origGetStatus = ctx.hnmoBridge.getStatus.bind(ctx.hnmoBridge);
+      const origRestartHost = ctx.hnmoBridge.restartHost.bind(ctx.hnmoBridge);
+      try {
+        ctx.hnmoBridge.getStatus = async () => {
+          throw new Error('connect ECONNREFUSED');
+        };
+        ctx.hnmoBridge.restartHost = async () => {
+          throw new Error('connect ECONNREFUSED');
+        };
+        const unreachableStart = await apiRequest<{ error?: string }>(
+          baseUrl,
+          `/api/hnmo/${inst.id}/action`,
+          {
+            method: 'POST',
+            jar,
+            body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+          },
+        );
+        assert.equal(unreachableStart.status, 502, unreachableStart.rawText);
+        assert.match(unreachableStart.data.error ?? '', /doesn't answer on that computer/i);
+
+        // Crashed -> Start goes through (200 OK)
+        ctx.hnmoBridge.getStatus = async (t) => {
+          const st = await origGetStatus(t);
+          return { ...st, healthy: false, crashState: { crashed: true, reasonCode: 'EXIT' } };
+        };
+        ctx.hnmoBridge.restartHost = origRestartHost;
+        const crashedStart = await apiRequest<{ ok: boolean }>(
+          baseUrl,
+          `/api/hnmo/${inst.id}/action`,
+          {
+            method: 'POST',
+            jar,
+            body: { action: 'host:start', stepUp: { typedConfirmation: inst.displayName } },
+          },
+        );
+        assert.equal(crashedStart.status, 200, crashedStart.rawText);
+        assert.equal(crashedStart.data.ok, true);
+      } finally {
+        ctx.hnmoBridge.getStatus = origGetStatus;
+        ctx.hnmoBridge.restartHost = origRestartHost;
+      }
+
       // Item 8 & Item 4 (HVR-109): encrypted backup download writes audit log; orphan delete checks server gone + audit log
       const encExport = await apiRequest<{ entry: { id: string; fileName: string } }>(
         baseUrl,

@@ -912,20 +912,32 @@ export function createHnmoRouter(services: AppServices): Router {
           (action === 'restart' && !season) ||
           (action === 'start' && !season)
         ) {
-          if (
-            (action === 'host:start' || (action === 'start' && !season)) &&
-            resolved.link.lastStatus?.healthy &&
-            !resolved.link.lastStatus?.crashState?.crashed
-          ) {
-            res.status(409).json({
-              error: 'HNMO is already running on this host; use host:restart to restart it.',
-            });
-            return;
+          const isHostStart = action === 'host:start' || (action === 'start' && !season);
+          if (isHostStart) {
+            const liveStatus = await services.hnmoBridge.getStatus(target).catch(() => null);
+            if (liveStatus && liveStatus.healthy && !liveStatus.crashState?.crashed) {
+              res.status(409).json({
+                error: 'HNMO is already running on this host; use host:restart to restart it.',
+              });
+              return;
+            }
           }
-          result = await services.hnmoBridge.restartHost(target, {
-            confirmText,
-            confirm: payload.confirm === false ? false : true,
-          });
+          try {
+            result = await services.hnmoBridge.restartHost(target, {
+              confirmText,
+              confirm: payload.confirm === false ? false : true,
+            });
+          } catch (startErr) {
+            if (isHostStart) {
+              res.status(502).json({
+                error: "HNMO doesn't answer on that computer and must be started there.",
+                messageVi: 'HNMO không phản hồi trên máy chủ đó — hãy mở HNMO trực tiếp trên máy chủ.',
+                code: 'BRIDGE_UNREACHABLE',
+              });
+              return;
+            }
+            throw startErr;
+          }
         } else if (
           action === 'realm:start' ||
           action === 'realm:stop' ||

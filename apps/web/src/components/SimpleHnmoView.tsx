@@ -646,14 +646,26 @@ export function SimpleHnmoView({
                       {selectedLink.pairedRole ?? 'Operator'})
                     </div>
                   </div>
-                  <span className={`dktx-badge ${selectedLink.rePairRequired ? 'dktx-badge-warn' : status?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
+                  <span className={`dktx-badge ${selectedLink.rePairRequired || selectedLink.lastError ? 'dktx-badge-warn' : status?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
                     {selectedLink.rePairRequired
                       ? bi('⚠ Cần ghép lại', '⚠ Re-pair')
-                      : status?.healthy
-                        ? bi('🟢 Bình thường', '🟢 Online')
-                        : bi('Cần xem', 'Check')}
+                      : selectedLink.lastError
+                        ? bi('⚠ Không phản hồi', '⚠ No answer')
+                        : status?.healthy
+                          ? bi('🟢 Bình thường', '🟢 Online')
+                          : bi('Cần xem', 'Check')}
                   </span>
                 </div>
+                {selectedLink.lastError && !selectedLink.rePairRequired && (
+                  <div className="dktx-hint">
+                    {selectedLink.lastPolledAt
+                      ? bi(
+                          `Không có phản hồi từ ${formatShortTimestamp(selectedLink.lastPolledAt)}.`,
+                          `No answer since ${formatShortTimestamp(selectedLink.lastPolledAt)}.`,
+                        )
+                      : bi('Chưa nhận được phản hồi từ máy chủ HNMO.', 'No answer from HNMO host.')}
+                  </div>
+                )}
 
                 {selectedLink.rePairRequired && (
                   <div className="dktx-alert-banner dktx-alert-warning" role="alert">
@@ -804,7 +816,8 @@ export function SimpleHnmoView({
                   </strong>
                   {CANONICAL_REALMS.map((realm) => {
                     const info = realmsByKey.get(realm.key);
-                    const running = Boolean(info?.running);
+                    const bridgeOffline = Boolean(selectedLink.lastError);
+                    const running = !bridgeOffline && Boolean(info?.running);
                     const enabled = info ? info.enabled : true;
                     return (
                       <div
@@ -823,14 +836,16 @@ export function SimpleHnmoView({
                         <div>
                           <div style={{ fontWeight: 700, fontSize: 14 }}>{info?.name ?? realm.label}</div>
                           <div className="dktx-hint">
-                            {enabled
-                              ? running
-                                ? bi(`🟢 Đang chạy · ${info?.onlinePlayers ?? 0} người chơi`, `🟢 Running · ${info?.onlinePlayers ?? 0} online`)
-                                : bi('⏸ Đang tắt', '⏸ Stopped')
-                              : bi('Đang tắt cấu hình', 'Disabled')}
+                            {bridgeOffline
+                              ? bi('⚠ Không có phản hồi', '⚠ No answer')
+                              : enabled
+                                ? running
+                                  ? bi(`🟢 Đang chạy · ${info?.onlinePlayers ?? 0} người chơi`, `🟢 Running · ${info?.onlinePlayers ?? 0} online`)
+                                  : bi('⏸ Đang tắt', '⏸ Stopped')
+                                : bi('Đang tắt cấu hình', 'Disabled')}
                           </div>
                         </div>
-                        {canSafe && (
+                        {canSafe && !bridgeOffline && (
                           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                             <button
                               type="button"
