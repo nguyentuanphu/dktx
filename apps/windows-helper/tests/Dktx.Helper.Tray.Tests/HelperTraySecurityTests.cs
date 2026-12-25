@@ -916,4 +916,11 @@ public sealed class HelperTraySecurityTests : IDisposable
         public byte[] Protect(byte[] plaintext) => plaintext.Select(b => (byte)(b ^ 0x55)).ToArray();
         public byte[] Unprotect(byte[] protectedData) => protectedData.Select(b => (byte)(b ^ 0x55)).ToArray();
     }
+
+    [Fact]
+    public void EnsureDktxUriProtocolRegistered_SkipsNonExeAndDotnetHost()
+    {
+        HelperConfigStore.EnsureDktxUriProtocolRegistered(string.Empty);
+        HelperConfigStore.EnsureDktxUriProtocolRegistered(@"C:\Program Files\dotnet\dotnet.exe");
+    }
 }

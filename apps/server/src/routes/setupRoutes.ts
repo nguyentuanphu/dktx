@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { Router } from 'express';
 import {
   extractTailnetSuffix,
+  isLoopbackHost,
   isPrivateMeshHost,
   normalizeTailnetSuffix,
   type AutoDiscoveryReport,
@@ -871,6 +872,28 @@ export function createSetupRouter(
       });
 
       res.json({ updatedCount: updated.length, instances: updated });
+    }),
+  );
+
+  router.get(
+    '/local-helper-bridge',
+    requireAuth(services),
+    asyncRoute((req, res) => {
+      const auth = (req as RequestWithAuth).auth!;
+      res.setHeader('Cache-Control', 'no-store');
+      const token = services.config.localHelperToken?.trim() ?? '';
+      const port = services.config.localHelperPort ?? 47390;
+      const serverIsLoopback = isLoopbackHost(services.config.host);
+      const clientIsLoopback = isLoopbackHost(auth.sourceIp);
+      if (!serverIsLoopback || !clientIsLoopback || token.length < 16) {
+        res.json({ available: false });
+        return;
+      }
+      res.json({
+        available: true,
+        port,
+        pairingToken: token,
+      });
     }),
   );
 

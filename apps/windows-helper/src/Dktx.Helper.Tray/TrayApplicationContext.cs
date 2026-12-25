@@ -53,6 +53,8 @@ public sealed class TrayApplicationContext : ApplicationContext
             _config.SetWorkspacePath(discoveredWorkspace);
         }
 
+        HelperConfigStore.EnsureDktxUriProtocolRegistered();
+
         var port = _config.GetEffectivePort(cliPortOverride);
         _server = new LoopbackServer(
             port,
@@ -400,7 +402,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                         _mainWindow.SetLoadingMessage(progress);
                     }
                 }, null);
-            }).ConfigureAwait(false);
+            },
+            _server.ListeningPort,
+            _config.GetPairingToken()).ConfigureAwait(false);
 
         SetTrayTooltip(DefaultTrayTooltip());
 
@@ -481,7 +485,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                             _mainWindow.SetLoadingMessage(progress);
                         }
                     }, null);
-                }).ConfigureAwait(false);
+                },
+                _server.ListeningPort,
+                _config.GetPairingToken()).ConfigureAwait(false);
             SetTrayTooltip(DefaultTrayTooltip());
 
             if (!ok)
@@ -537,7 +543,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                 localPort,
                 _config.GetWorkspacePath(),
                 _config.ManagedServerDataDirectory,
-                progress => SetTrayTooltip($"HVR — {progress}")).ConfigureAwait(false);
+                progress => SetTrayTooltip($"HVR — {progress}"),
+                _server.ListeningPort,
+                _config.GetPairingToken()).ConfigureAwait(false);
             SetTrayTooltip(DefaultTrayTooltip());
 
             if (!ok)

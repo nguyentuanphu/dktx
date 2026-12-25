@@ -347,6 +347,42 @@ public sealed class HelperConfigStore
         }
     }
 
+    /// <summary>
+    /// Registers the <c>dktx://</c> custom URI protocol under <c>HKCU\Software\Classes\dktx</c>
+    /// (current user only, no admin required) when running from a persistent <c>.exe</c> path
+    /// so browser fallback links can launch <c>HVR.exe</c> directly.
+    /// </summary>
+    public static void EnsureDktxUriProtocolRegistered(string? exePathOverride = null)
+    {
+        try
+        {
+            var exePath = string.IsNullOrWhiteSpace(exePathOverride)
+                ? Environment.ProcessPath
+                : exePathOverride;
+            if (string.IsNullOrWhiteSpace(exePath) ||
+                !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetFileName(exePath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            using var root = Registry.CurrentUser.CreateSubKey(@"Software\Classes\dktx", writable: true);
+            if (root is null) return;
+            root.SetValue(null, "URL:HNMO VPS Remote (HVR) Protocol");
+            root.SetValue("URL Protocol", string.Empty);
+
+            using var iconKey = root.CreateSubKey("DefaultIcon", writable: true);
+            iconKey?.SetValue(null, $"\"{exePath}\",0");
+
+            using var cmdKey = root.CreateSubKey(@"shell\open\command", writable: true);
+            cmdKey?.SetValue(null, $"\"{exePath}\" \"%1\"");
+        }
+        catch
+        {
+            // Ignore registry errors under restricted profiles.
+        }
+    }
+
     public string GetPairingToken()
     {
         lock (_sync)

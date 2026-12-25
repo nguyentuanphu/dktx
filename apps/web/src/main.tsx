@@ -18,6 +18,13 @@ function registerServiceWorker(): void {
   });
 }
 
+// WebAuthn/Passkeys on Windows Password Manager / Windows Hello reject 127.0.0.1 when RP ID is localhost.
+if (typeof window !== 'undefined' && window.location.hostname === '127.0.0.1') {
+  const canonicalUrl = new URL(window.location.href);
+  canonicalUrl.hostname = 'localhost';
+  window.location.replace(canonicalUrl.toString());
+}
+
 registerServiceWorker();
 
 const rootElement = document.getElementById('root');

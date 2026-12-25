@@ -132,14 +132,40 @@ public sealed class LocalServerManager : IDisposable
         string? preferredWorkspacePath,
         Action<string>? onProgress = null,
         CancellationToken ct = default) =>
-        EnsureRunningAsync(localPort, preferredWorkspacePath, serverDataDirectory: null, onProgress, ct);
+        EnsureRunningAsync(
+            localPort,
+            preferredWorkspacePath,
+            serverDataDirectory: null,
+            onProgress,
+            helperBridgePort: null,
+            helperPairingToken: null,
+            ct);
 
-    public async Task<(bool Ok, string Message)> EnsureRunningAsync(
+    public Task<(bool Ok, string Message)> EnsureRunningAsync(
         int localPort,
         string? preferredWorkspacePath,
         string? serverDataDirectory,
         Action<string>? onProgress = null,
-        CancellationToken ct = default)
+        int? helperBridgePort = null,
+        string? helperPairingToken = null,
+        CancellationToken ct = default) =>
+        EnsureRunningInternalAsync(
+            localPort,
+            preferredWorkspacePath,
+            serverDataDirectory,
+            onProgress,
+            helperBridgePort,
+            helperPairingToken,
+            ct);
+
+    private async Task<(bool Ok, string Message)> EnsureRunningInternalAsync(
+        int localPort,
+        string? preferredWorkspacePath,
+        string? serverDataDirectory,
+        Action<string>? onProgress,
+        int? helperBridgePort,
+        string? helperPairingToken,
+        CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
@@ -245,6 +271,11 @@ public sealed class LocalServerManager : IDisposable
             psi.Environment["DKTX_RP_ID"] = "localhost";
             psi.Environment["DKTX_RP_ORIGIN"] = $"http://localhost:{localPort}";
             psi.Environment["DKTX_COOKIE_SECURE"] = "false";
+            if (helperBridgePort is >= 1 and <= 65535 && !string.IsNullOrWhiteSpace(helperPairingToken))
+            {
+                psi.Environment["DKTX_LOCAL_HELPER_PORT"] = helperBridgePort.Value.ToString();
+                psi.Environment["DKTX_LOCAL_HELPER_TOKEN"] = helperPairingToken.Trim();
+            }
 
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             proc.OutputDataReceived += (_, e) => RecordLogLine(e.Data);
