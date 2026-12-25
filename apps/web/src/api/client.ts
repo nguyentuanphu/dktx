@@ -557,6 +557,16 @@ export function createApiClient(options: ApiClientOptions = {}) {
       };
     },
 
+    async cancelDesktopGoogleSignIn(input: {
+      state: string;
+      pollToken: string;
+    }): Promise<void> {
+      await request<unknown>('/api/auth/google/desktop-cancel', {
+        method: 'POST',
+        body: input,
+      });
+    },
+
     async unlinkOwnGoogle(stepUp: StepUpProof): Promise<UserProfile> {
       const { data } = await request<unknown>('/api/auth/google/link', {
         method: 'DELETE',
@@ -1395,6 +1405,13 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    async getLocalHelperBridge(): Promise<{ available: boolean; port?: number; pairingToken?: string }> {
+      const { data } = await request<{ available: boolean; port?: number; pairingToken?: string }>(
+        '/api/setup/local-helper-bridge',
+      );
+      return data;
+    },
+
     async getLocalSecurityStatus(): Promise<LocalStorageSecurityStatus> {
       const { data } = await request<LocalStorageSecurityStatus>('/api/security/folder-status');
       return data;
@@ -1436,12 +1453,14 @@ export const api: ApiClient = createApiClient();
 export function createHelperBridge(
   baseUrl = 'http://127.0.0.1:47390',
   fetchImpl: FetchLike = getDefaultFetch(),
+  pairingToken?: string,
 ): HelperBridge {
   const normalizedBase = baseUrl.replace(/\/+$/, '');
   const parsed = new URL(normalizedBase);
   if (!isLoopbackHost(parsed.hostname)) {
     throw new Error('Windows Helper bridge URL must target loopback (127.0.0.1 or localhost).');
   }
+  let activePairingToken = (pairingToken ?? '').trim();
 
   function assertPrivateTarget(host: string): void {
     if (!isPrivateMeshHost(host, true)) {
@@ -1473,6 +1492,7 @@ export function createHelperBridge(
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
+          ...(activePairingToken ? { 'X-Dktx-Pairing-Token': activePairingToken } : {}),
           ...(init?.headers ?? {}),
         },
       });

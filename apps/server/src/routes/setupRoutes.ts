@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { Router } from 'express';
 import {
   extractTailnetSuffix,
+  isLoopbackHost,
   isPrivateMeshHost,
   normalizeTailnetSuffix,
   type AutoDiscoveryReport,

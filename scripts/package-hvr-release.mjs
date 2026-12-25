@@ -263,8 +263,56 @@ export function packageHvrRelease({
   const lockfileMeta = sha256File(path.join(repoRoot, 'package-lock.json'));
   const prodDepEntries = suppliedProdDepEntries ?? getProdDependencyEntries(repoRoot);
 
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  const stageLinux = path.join(outDir, '_stage_linux');
+  let preservedWinAssets = {};
+  const metaPath = path.join(outDir, 'release-meta.json');
+  if (linuxOnly) {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.rmSync(stageLinux, { recursive: true, force: true });
+    for (const staleSigned of ['hvr-manifest.json', 'hvr-manifest.json.sig']) {
+      fs.rmSync(path.join(outDir, staleSigned), { force: true });
+    }
+    if (fs.existsSync(metaPath)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        const sameReleaseContext =
+          prev?.version === tag &&
+          prev?.commit === commit &&
+          prev?.lockfileSha256 === lockfileMeta.sha256;
+        if (sameReleaseContext && prev?.assets && typeof prev.assets === 'object') {
+          for (const key of ['windowsExe', 'windowsZip', 'windowsArm64Zip']) {
+            const desc = prev.assets[key];
+            if (
+              desc &&
+              typeof desc.file === 'string' &&
+              desc.file.length > 0 &&
+              path.basename(desc.file) === desc.file &&
+              desc.file !== '.' &&
+              desc.file !== '..' &&
+              typeof desc.sha256 === 'string' &&
+              /^[0-9a-f]{64}$/i.test(desc.sha256) &&
+              Number.isSafeInteger(desc.size) &&
+              desc.size > 0
+            ) {
+              const candidatePath = path.join(outDir, desc.file);
+              if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+                const actual = sha256File(candidatePath);
+                if (actual.sha256 === desc.sha256.toLowerCase() && actual.size === desc.size) {
+                  preservedWinAssets[key] = { ...desc, sha256: actual.sha256 };
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        preservedWinAssets = {};
+      }
+    }
+  } else {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+  fs.mkdirSync(stageLinux, { recursive: true });
 
   const versionJson = JSON.stringify(
     {
@@ -278,13 +326,14 @@ export function packageHvrRelease({
     2,
   );
 
-  const stageLinux = path.join(outDir, '_stage_linux');
   populateCommonStage({ stageDir: stageLinux, repoRoot, tag, versionJson, prodDepEntries });
   const linuxTar = path.join(outDir, 'HVR-linux-control-plane.tar.gz');
   createTarGzArchive(stageLinux, linuxTar);
   fs.rmSync(stageLinux, { recursive: true, force: true });
 
-  const assets = {};
+  const assets = {
+    ...(linuxOnly ? preservedWinAssets : {}),
+  };
   if (!linuxOnly) {
     const standaloneExe = path.join(outDir, 'HVR.exe');
     fs.copyFileSync(exePath, standaloneExe);
