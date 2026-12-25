@@ -30,6 +30,8 @@ export interface ServerConfig {
   hnmoBackupMaxBytes?: number;
   hnmoBackupBodyTimeoutMs?: number;
   hnmoBackupTotalTimeoutMs?: number;
+  localHelperPort?: number;
+  localHelperToken?: string;
 }
 
 function parseIntegerEnv(
@@ -209,6 +211,22 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       86_400_000,
     );
 
+  const localHelperPort =
+    overrides.localHelperPort ??
+    (readOptionalEnv(process.env.DKTX_LOCAL_HELPER_PORT)
+      ? parseIntegerEnv(
+          process.env.DKTX_LOCAL_HELPER_PORT,
+          47390,
+          'DKTX_LOCAL_HELPER_PORT',
+          1,
+          65535,
+        )
+      : undefined);
+
+  const localHelperToken =
+    overrides.localHelperToken ??
+    readOptionalEnv(process.env.DKTX_LOCAL_HELPER_TOKEN);
+
   return {
     host,
     port,
@@ -234,5 +252,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     hnmoBackupMaxBytes,
     hnmoBackupBodyTimeoutMs,
     hnmoBackupTotalTimeoutMs,
+    localHelperPort,
+    localHelperToken,
   };
 }

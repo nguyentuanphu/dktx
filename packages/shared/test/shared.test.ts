@@ -248,17 +248,7 @@ describe('RBAC and confirmation helpers', () => {
   });
 
   it('identifies step-up 2FA requirements accurately', () => {
-    const expectedTrue = new Set<PermissionAction>([
-      'oci:account_write',
-      'instance:power',
-      'instance:snapshot',
-      'instance:ssh',
-      'instance:rdp',
-      'safety_lock:manage',
-      'hnmo:control_destructive',
-      'users:manage',
-      'devices:manage',
-    ]);
+    const expectedTrue = new Set<PermissionAction>();
     const allActions: PermissionAction[] = [
       'fleet:read',
       'alerts:ack',
@@ -287,6 +277,7 @@ describe('RBAC and confirmation helpers', () => {
       'safety_lock:manage',
       'hnmo:control_destructive',
       'oci:account_write',
+      'users:manage',
     ]);
     const allActions: PermissionAction[] = [
       'fleet:read',

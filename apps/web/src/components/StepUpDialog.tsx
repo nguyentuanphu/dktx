@@ -78,22 +78,19 @@ export function StepUpDialog({
   const trimmedRequiredTarget = requiredTargetName?.trim() ?? '';
   const needsTargetConfirm = trimmedRequiredTarget.length > 0;
   const targetMatches = !needsTargetConfirm || normalizeTargetMatch(typedTarget, trimmedRequiredTarget);
-  const sanitizedTotp = totpCode.replace(/\D/g, '').slice(0, 6);
-  const totpReady = sanitizedTotp.length === 6;
-  const webauthnAvailable =
-    browserSupportsWebAuthn() && (passkeyCount === undefined || passkeyCount > 0);
-  const noMethodsEnrolled = totpEnabled === false && passkeyCount === 0;
-  const canSubmitTotp = !isBusy && !noMethodsEnrolled && targetMatches && totpReady;
-  const canUsePasskey = !isBusy && !noMethodsEnrolled && targetMatches && webauthnAvailable;
+  const canSubmitConfirm = !isBusy && targetMatches;
   const visibleError = error || localError;
 
-  const submitProof = async (proof: StepUpProof) => {
+  const submitConfirmOnly = async () => {
+    if (!canSubmitConfirm) return;
     setLocalError(null);
     setSubmitting(true);
     try {
-      await onConfirm(proof);
+      await onConfirm({
+        ...(needsTargetConfirm ? { typedConfirmation: typedTarget.trim() } : {}),
+      });
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Step-up verification failed.');
+      setLocalError(err instanceof Error ? err.message : 'Confirmation failed.');
     } finally {
       setSubmitting(false);
     }
@@ -101,30 +98,17 @@ export function StepUpDialog({
 
   const handleTotpSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!canSubmitTotp) return;
-    await submitProof({
-      totpCode: sanitizedTotp,
-      ...(needsTargetConfirm ? { typedConfirmation: typedTarget.trim() } : {}),
-    });
+    await submitConfirmOnly();
   };
 
-  const handlePasskeyVerify = async () => {
-    if (!canUsePasskey) return;
-    setLocalError(null);
-    setSubmitting(true);
-    try {
-      const optionsJSON = await api.getWebAuthnStepUpOptions();
-      const assertion = await startAuthentication({ optionsJSON });
-      await onConfirm({
-        webauthnResponse: assertion,
-        ...(needsTargetConfirm ? { typedConfirmation: typedTarget.trim() } : {}),
-      });
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Passkey verification cancelled or failed.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  void totpEnabled;
+  void passkeyCount;
+  void browserSupportsWebAuthn;
+  void startAuthentication;
+  void api;
+  void totpCode;
+  void setTotpCode;
+  void totpInputId;
 
   return (
     <div
@@ -169,15 +153,6 @@ export function StepUpDialog({
           </div>
         )}
 
-        {noMethodsEnrolled && (
-          <div className="dktx-alert-banner dktx-alert-warning" role="alert">
-            {bi(
-              'Bạn chưa bật bảo mật 2 lớp (2FA). Hãy bật TOTP hoặc Passkey trong mục Bảo mật trước.',
-              'No 2FA method is enrolled on your account. Configure TOTP or a Passkey in Security first.',
-            )}
-          </div>
-        )}
-
         {visibleError && (
           <div className="dktx-alert-banner dktx-alert-error" role="alert">
             <span>
@@ -211,55 +186,6 @@ export function StepUpDialog({
             </div>
           )}
 
-          {totpEnabled !== false && (
-            <div className="dktx-field">
-              <label htmlFor={totpInputId} className="dktx-label">
-                {bi('Mã bảo mật 2 lớp (6 số trên điện thoại)', 'Authenticator 6-digit 2FA code')}
-              </label>
-              <input
-                id={totpInputId}
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                autoComplete="one-time-code"
-                className="dktx-input dktx-totp-input"
-                placeholder="000000"
-                value={sanitizedTotp}
-                onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                disabled={isBusy || noMethodsEnrolled}
-                autoFocus={!needsTargetConfirm}
-              />
-            </div>
-          )}
-
-          {webauthnAvailable && (
-            <>
-              {totpEnabled !== false && (
-                <div className="dktx-divider">
-                  {bi('hoặc xác nhận bằng vân tay / Passkey', 'or verify with passkey')}
-                </div>
-              )}
-              <button
-                type="button"
-                className="dktx-btn dktx-btn-secondary"
-                disabled={!canUsePasskey}
-                onClick={() => void handlePasskeyVerify()}
-              >
-                <span aria-hidden="true">&#128273;</span>
-                <span>{bi('Xác nhận bằng Passkey / Vân tay', 'Verify with Passkey (WebAuthn)')}</span>
-              </button>
-              {needsTargetConfirm && !targetMatches && (
-                <div className="dktx-hint">
-                  {bi(
-                    'Hãy gõ đúng tên máy ở trên trước khi nhập mã xác nhận.',
-                    'Enter the exact target name above before activating 2FA verification.',
-                  )}
-                </div>
-              )}
-            </>
-          )}
-
           <div className="dktx-modal-footer">
             <button
               type="button"
@@ -272,11 +198,11 @@ export function StepUpDialog({
             <button
               type="submit"
               className="sm-btn sm-btn-primary"
-              disabled={!canSubmitTotp}
+              disabled={!canSubmitConfirm}
             >
               {isBusy
-                ? bi('Đang xác nhận…', 'Verifying…')
-                : confirmLabel ?? bi('Xác nhận thực hiện', 'Verify & Execute')}
+                ? bi('Đang thực hiện…', 'Executing…')
+                : confirmLabel ?? bi('Xác nhận thực hiện', 'Confirm & Execute')}
             </button>
           </div>
         </form>

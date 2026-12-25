@@ -30,6 +30,7 @@ import {
 } from '../services/tailscaleAcl.js';
 import {
   asyncRoute,
+  isOwnPcRequest,
   requireAuth,
   requireRole,
   verifyStepUp,
@@ -871,6 +872,29 @@ export function createSetupRouter(
       });
 
       res.json({ updatedCount: updated.length, instances: updated });
+    }),
+  );
+
+  router.get(
+    '/local-helper-bridge',
+    requireAuth(services),
+    asyncRoute((req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const token = services.config.localHelperToken?.trim() ?? '';
+      const port = services.config.localHelperPort ?? 47390;
+      const boundPort =
+        typeof req.socket?.localPort === 'number' && req.socket.localPort > 0
+          ? req.socket.localPort
+          : undefined;
+      if (!isOwnPcRequest(req, services.config, boundPort) || token.length < 16) {
+        res.json({ available: false });
+        return;
+      }
+      res.json({
+        available: true,
+        port,
+        pairingToken: token,
+      });
     }),
   );
 

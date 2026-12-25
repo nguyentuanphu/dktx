@@ -23,6 +23,8 @@ const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
   invalid_state: 'Google Sign-In state validation failed. Please retry.',
   state_expired: 'Google Sign-In session expired. Please try again.',
   token_invalid: 'Could not verify the signed hnmo.au Google identity assertion.',
+  remote_2fa_required:
+    'Signing in from another device requires TOTP or a Passkey on your account. Set one up on your main PC first.',
   not_allowlisted:
     'Your Google account is not linked to a user on this HVR Control Plane. Ask an Administrator to bind your Google email.',
   sub_mismatch:

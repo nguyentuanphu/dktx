@@ -27,7 +27,7 @@ import {
   invalidateBootstrapSetupToken,
   verifyBootstrapSetupToken,
 } from '../security/setupToken.js';
-import type { UserAuthRecord } from '../db/repositories.js';
+import type { SessionRecord, UserAuthRecord } from '../db/repositories.js';
 import {
   buildHubGoogleStartUrl,
   constantTimeStringEquals,
@@ -41,6 +41,7 @@ import {
   readRequestCookie,
   resolveGoogleRuntimeConfig,
   resolveTrustedCallbackOrigin,
+  sanitizeHubLinkedServers,
   toGoogleConfigSummary,
   verifyHubIdentityAssertion,
 } from '../security/googleAuth.js';
@@ -52,6 +53,8 @@ import {
   extractSourceIp,
   getAllowedOrigins,
   getParam,
+  isHttpsRequest,
+  isOwnPcRequest,
   requireAuth,
   requireRole,
   resolveSessionAuth,
@@ -70,6 +73,9 @@ const VALID_ROLES = new Set<Role>(['Viewer', 'Operator', 'Administrator']);
 const GOOGLE_STATE_COOKIE = 'dktx_gstate';
 const GOOGLE_DESKTOP_APPROVE_COOKIE = 'dktx_gdesk_approve';
 const GOOGLE_MFA_COOKIE = 'dktx_google_mfa';
+const TRUSTED_REMOTE_DEVICE_COOKIE = 'dktx_trusted_device';
+const TRUSTED_DEVICE_TTL_SECONDS = 30 * 24 * 60 * 60;
+const KV_HUB_SERVERS_PREFIX = 'hub.linked_servers.';
 const DEFAULT_DESKTOP_GOOGLE_TX_TTL_MS = 5 * 60_000;
 const MAX_DESKTOP_GOOGLE_TX = 64;
 const MAX_DESKTOP_GOOGLE_TX_PER_IP = 4;
@@ -300,7 +306,8 @@ function createIssuedSession(
   userId: string,
   deviceLabel: string,
   mfaVerified: boolean,
-): void {
+  trustedDeviceId?: string,
+): SessionRecord {
   const rawToken = generateRandomToken(32);
   const tokenHash = hashToken(rawToken);
   const userAgent =
@@ -320,7 +327,69 @@ function createIssuedSession(
   });
 
   bindSessionSecurityStamp(services.repos, session.id, userId);
+  if (trustedDeviceId) {
+    services.repos.kvConfig.set(`session_trusted_device:${session.id}`, trustedDeviceId);
+  }
   setSessionCookie(req, res, services.config, rawToken);
+  return session;
+}
+
+function getBoundPortFromReq(req: Request): number | undefined {
+  return typeof req.socket?.localPort === 'number' && req.socket.localPort > 0
+    ? req.socket.localPort
+    : undefined;
+}
+
+function hasValidTrustedRemoteDevice(
+  services: AppServices,
+  req: Request,
+  userId: string,
+): boolean {
+  const raw = readRequestCookie(req.headers.cookie, TRUSTED_REMOTE_DEVICE_COOKIE);
+  if (!raw || !raw.includes('.')) return false;
+  const [deviceId, secret] = raw.split('.', 2);
+  if (!deviceId || !secret) return false;
+  const stored = services.repos.kvConfig.get(`trusted_device:${userId}:${deviceId}`);
+  if (!stored) return false;
+  try {
+    const rec = JSON.parse(stored) as { secretHash?: string; expiresAtMs?: number };
+    if (typeof rec.expiresAtMs !== 'number' || Date.now() > rec.expiresAtMs) {
+      services.repos.kvConfig.delete(`trusted_device:${userId}:${deviceId}`);
+      return false;
+    }
+    const providedHash = createHash('sha256').update(secret).digest('hex');
+    return Boolean(rec.secretHash && constantTimeStringEquals(providedHash, rec.secretHash));
+  } catch {
+    return false;
+  }
+}
+
+function issueTrustedRemoteDeviceCookie(
+  services: AppServices,
+  req: Request,
+  res: Response,
+  userId: string,
+): string {
+  const deviceId = randomBytes(12).toString('base64url');
+  const secret = randomBytes(24).toString('base64url');
+  const secretHash = createHash('sha256').update(secret).digest('hex');
+  const expiresAtMs = Date.now() + TRUSTED_DEVICE_TTL_SECONDS * 1000;
+  services.repos.kvConfig.set(
+    `trusted_device:${userId}:${deviceId}`,
+    JSON.stringify({ secretHash, expiresAtMs }),
+  );
+  const parts = [
+    `${TRUSTED_REMOTE_DEVICE_COOKIE}=${encodeURIComponent(`${deviceId}.${secret}`)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${TRUSTED_DEVICE_TTL_SECONDS}`,
+  ];
+  if (isHttpsRequest(req, services.config)) {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+  return deviceId;
 }
 
 export interface CreateAuthRouterOptions {
@@ -362,10 +431,23 @@ export function createAuthRouter(
         });
         return;
       }
+      const rawServers = services.repos.kvConfig.get(
+        `${KV_HUB_SERVERS_PREFIX}${auth.user.id}`,
+      );
+      let hubLinkedServers: ReturnType<typeof sanitizeHubLinkedServers> = [];
+      if (rawServers) {
+        try {
+          hubLinkedServers = sanitizeHubLinkedServers(JSON.parse(rawServers));
+        } catch {
+          hubLinkedServers = [];
+        }
+      }
       res.json({
         authenticated: true,
         user: auth.profile,
         bootstrapRequired: false,
+        ownPc: isOwnPcRequest(req, services.config, getBoundPortFromReq(req)),
+        hubLinkedServers,
       });
     }),
   );
@@ -573,7 +655,7 @@ export function createAuthRouter(
         return;
       }
 
-      if (user.totpEnabled) {
+      if (!isOwnPcRequest(req, services.config, getBoundPortFromReq(req)) && user.totpEnabled) {
         const totpCode = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
         const recoveryCode =
           typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
@@ -713,8 +795,14 @@ export function createAuthRouter(
         res.status(404).json({ error: 'Session not found.' });
         return;
       }
+      const boundTrustedId = services.repos.kvConfig.get(`session_trusted_device:${sessionId}`);
+      if (boundTrustedId) {
+        services.repos.kvConfig.delete(`trusted_device:${auth.user.id}:${boundTrustedId}`);
+        services.repos.kvConfig.delete(`session_trusted_device:${sessionId}`);
+      }
       if (sessionId === auth.session.id) {
         clearSessionCookie(req, res, services.config);
+        clearTransientCookie(req, res, services.config, TRUSTED_REMOTE_DEVICE_COOKIE, '/');
       }
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -809,6 +897,7 @@ export function createAuthRouter(
         action: 'users:manage',
         targetType: 'user',
         targetId: auth.user.id,
+        targetName: auth.user.loginName,
       });
       if (!ok) return;
 
@@ -1597,6 +1686,7 @@ export function createAuthRouter(
       }
 
       let claims;
+      let hubServers: ReturnType<typeof sanitizeHubLinkedServers> = [];
       try {
         const exchanged = await exchangeHubAuthCode(runtime, {
           code,
@@ -1608,6 +1698,7 @@ export function createAuthRouter(
           expectedCallback,
           expectedNonce: nonce,
         });
+        hubServers = sanitizeHubLinkedServers(exchanged.servers);
       } catch (err) {
         const reasonCode =
           err instanceof HubAuthExchangeError ? err.code : 'token_invalid';
@@ -1661,6 +1752,13 @@ export function createAuthRouter(
         return;
       }
 
+      if (hubServers.length > 0) {
+        services.repos.kvConfig.set(
+          `${KV_HUB_SERVERS_PREFIX}${user.id}`,
+          JSON.stringify(hubServers),
+        );
+      }
+
       if (desktopMode) {
         const tx = desktopGoogleTxMap.get(state);
         if (!tx || Date.now() > tx.expiresAtMs || tx.status !== 'pending') {
@@ -1705,31 +1803,51 @@ export function createAuthRouter(
         return;
       }
 
-      if (user.totpEnabled) {
-        const mfaToken = generateRandomToken(24);
-        setChallenge(
-          `gmfa:${mfaToken}`,
-          {
-            challenge: JSON.stringify({
-              newlyPinned: lookup.newlyPinned,
-              flow: 'hub_relay',
-            }),
-            userId: user.id,
-            purpose: 'authenticate',
-          },
-          5 * 60_000,
-        );
-        setTransientCookie(
-          req,
-          res,
-          services.config,
-          GOOGLE_MFA_COOKIE,
-          mfaToken,
-          300,
-          '/',
-        );
-        res.redirect(302, '/?google_mfa=required');
-        return;
+      const ownPc = isOwnPcRequest(req, services.config, getBoundPortFromReq(req));
+      const rememberedRemote = ownPc || hasValidTrustedRemoteDevice(services, req, user.id);
+
+      if (!rememberedRemote) {
+        if (!user.totpEnabled && user.passkeyCount === 0) {
+          services.repos.audit.log({
+            actorUserId: user.id,
+            actorLoginName: user.loginName,
+            actorRole: user.role,
+            sourceIp,
+            operation: 'auth.login.google',
+            targetType: 'user',
+            targetId: user.id,
+            outcome: 'denied',
+            details: { reason: 'remote_2fa_setup_required' },
+          });
+          finishFailure('remote_2fa_required');
+          return;
+        }
+        if (user.totpEnabled) {
+          const mfaToken = generateRandomToken(24);
+          setChallenge(
+            `gmfa:${mfaToken}`,
+            {
+              challenge: JSON.stringify({
+                newlyPinned: lookup.newlyPinned,
+                flow: 'hub_relay',
+              }),
+              userId: user.id,
+              purpose: 'authenticate',
+            },
+            5 * 60_000,
+          );
+          setTransientCookie(
+            req,
+            res,
+            services.config,
+            GOOGLE_MFA_COOKIE,
+            mfaToken,
+            300,
+            '/',
+          );
+          res.redirect(302, '/?google_mfa=required');
+          return;
+        }
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
@@ -1973,31 +2091,41 @@ export function createAuthRouter(
         return;
       }
 
-      if (user.totpEnabled) {
-        const mfaToken = generateRandomToken(24);
-        setChallenge(
-          `gmfa:${mfaToken}`,
-          {
-            challenge: JSON.stringify({
-              newlyPinned: Boolean(tx.newlyPinned),
-              flow: 'hub_relay_desktop',
-            }),
-            userId: user.id,
-            purpose: 'authenticate',
-          },
-          5 * 60_000,
-        );
-        setTransientCookie(
-          req,
-          res,
-          services.config,
-          GOOGLE_MFA_COOKIE,
-          mfaToken,
-          300,
-          '/',
-        );
-        res.json({ status: 'mfa_required' });
-        return;
+      const ownPcDesktop = isOwnPcRequest(req, services.config, getBoundPortFromReq(req));
+      const rememberedDesktop =
+        ownPcDesktop || hasValidTrustedRemoteDevice(services, req, user.id);
+
+      if (!rememberedDesktop) {
+        if (!user.totpEnabled && user.passkeyCount === 0) {
+          res.json({ status: 'error', error: 'remote_2fa_required' });
+          return;
+        }
+        if (user.totpEnabled) {
+          const mfaToken = generateRandomToken(24);
+          setChallenge(
+            `gmfa:${mfaToken}`,
+            {
+              challenge: JSON.stringify({
+                newlyPinned: Boolean(tx.newlyPinned),
+                flow: 'hub_relay_desktop',
+              }),
+              userId: user.id,
+              purpose: 'authenticate',
+            },
+            5 * 60_000,
+          );
+          setTransientCookie(
+            req,
+            res,
+            services.config,
+            GOOGLE_MFA_COOKIE,
+            mfaToken,
+            300,
+            '/',
+          );
+          res.json({ status: 'mfa_required' });
+          return;
+        }
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
@@ -2146,6 +2274,9 @@ export function createAuthRouter(
       services.repos.users.recordSuccessfulLogin(user.id);
       services.loginLimiter.reset(`login:ip:${sourceIp}`);
       const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+      const trustedId = !isOwnPcRequest(req, services.config, getBoundPortFromReq(req))
+        ? issueTrustedRemoteDeviceCookie(services, req, res, user.id)
+        : undefined;
       createIssuedSession(
         services,
         req,
@@ -2153,6 +2284,7 @@ export function createAuthRouter(
         user.id,
         sanitizeDeviceLabel(body.deviceLabel, ua),
         true,
+        trustedId,
       );
 
       services.repos.audit.log({
@@ -2181,6 +2313,7 @@ export function createAuthRouter(
         action: 'users:manage',
         targetType: 'user',
         targetId: auth.user.id,
+        targetName: auth.user.loginName,
       });
       if (!ok) return;
 
