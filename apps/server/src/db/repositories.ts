@@ -2759,24 +2759,27 @@ export class HnmoLinksRepository {
   addEncryptedBackupRecord(input: {
     id?: string;
     instanceId: string;
+    instanceLabel?: string | null;
     fileName: string;
     sha256: string;
     sizeBytes: number;
     createdUtc: string;
     storedPath: string;
     keyId?: string | null;
+    receivedAt?: string;
   }): HnmoEncryptedBackupEntry {
     const id = input.id ?? randomUUID();
-    const now = new Date().toISOString();
+    const now = input.receivedAt ?? new Date().toISOString();
     this.db
       .prepare(
         `INSERT INTO hnmo_encrypted_backups (
-           id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, instance_id, instance_label, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.instanceId,
+        input.instanceLabel ?? null,
         input.fileName,
         input.sha256,
         input.sizeBytes,
@@ -2796,13 +2799,13 @@ export class HnmoLinksRepository {
     };
   }
 
-  listEncryptedBackups(instanceId: string): Array<HnmoEncryptedBackupEntry & { storedPath: string }> {
+  listEncryptedBackups(instanceId: string): Array<HnmoEncryptedBackupEntry & { storedPath: string; receivedAt: string }> {
     const rows = this.db
       .prepare(
-        `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id
+        `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id, created_at
          FROM hnmo_encrypted_backups
          WHERE instance_id = ?
-         ORDER BY created_utc DESC, created_at DESC`,
+         ORDER BY created_at DESC, rowid DESC`,
       )
       .all(instanceId) as Row[];
     return rows.map((r) => ({
@@ -2814,7 +2817,53 @@ export class HnmoLinksRepository {
       createdUtc: String(r.created_utc),
       storedPath: String(r.stored_path),
       keyId: asNullableString(r.key_id),
+      receivedAt: String(r.created_at),
     }));
+  }
+
+  listOrphanEncryptedBackups(): Array<HnmoEncryptedBackupEntry & { storedPath: string; instanceLabel: string | null; receivedAt: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT b.id, b.instance_id, b.instance_label, b.file_name, b.sha256, b.size_bytes, b.created_utc, b.stored_path, b.key_id, b.created_at
+         FROM hnmo_encrypted_backups b
+         LEFT JOIN instances i ON i.id = b.instance_id
+         WHERE i.id IS NULL
+         ORDER BY b.created_at DESC, b.rowid DESC`,
+      )
+      .all() as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      instanceId: String(r.instance_id),
+      instanceLabel: asNullableString(r.instance_label),
+      fileName: String(r.file_name),
+      sha256: String(r.sha256),
+      sizeBytes: Number(r.size_bytes),
+      createdUtc: String(r.created_utc),
+      storedPath: String(r.stored_path),
+      keyId: asNullableString(r.key_id),
+      receivedAt: String(r.created_at),
+    }));
+  }
+
+  getEncryptedBackupById(id: string): (HnmoEncryptedBackupEntry & { storedPath: string }) | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, instance_id, file_name, sha256, size_bytes, created_utc, stored_path, key_id
+         FROM hnmo_encrypted_backups
+         WHERE id = ?`,
+      )
+      .get(id) as Row | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      instanceId: String(row.instance_id),
+      fileName: String(row.file_name),
+      sha256: String(row.sha256),
+      sizeBytes: Number(row.size_bytes),
+      createdUtc: String(row.created_utc),
+      storedPath: String(row.stored_path),
+      keyId: asNullableString(row.key_id),
+    };
   }
 
   getEncryptedBackupRecord(

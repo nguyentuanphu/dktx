@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -37,8 +38,6 @@ const DESTRUCTIVE_HNMO_ACTIONS = new Set([
   'maintenance',
   'update',
   'emergency-lock',
-  'kick-player',
-  'broadcast',
 ]);
 
 function isPublicIpAddress(rawIp: string | null | undefined): string | null {
@@ -227,6 +226,35 @@ export function createHnmoRouter(services: AppServices): Router {
     listLinksHandler,
   );
 
+  router.get(
+    '/encrypted-backups/orphans',
+    requireAuth(services),
+    requireRole(services, 'fleet:read'),
+    asyncRoute((_req, res) => {
+      const backups = services.repos.hnmoLinks
+        .listOrphanEncryptedBackups()
+        .map(({ storedPath: _stored, ...entry }) => entry);
+      res.json({ backups });
+    }),
+  );
+
+  router.delete(
+    '/encrypted-backups/orphans/:backupId',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req, res) => {
+      const backupId = getParam(req, 'backupId');
+      const record = services.repos.hnmoLinks.getEncryptedBackupById(backupId);
+      if (!record) {
+        res.status(404).json({ error: 'Orphan encrypted backup not found.' });
+        return;
+      }
+      services.repos.hnmoLinks.deleteEncryptedBackupRecord(backupId);
+      await rm(record.storedPath, { force: true }).catch(() => {});
+      res.json({ ok: true });
+    }),
+  );
+
   /**
    * Pairs this HVR control plane with a remote HNMO Bridge host using a one-time pairing
    * code or `hnmo-pair://<code>` QR payload (`POST /api/control/pairing/redeem`).
@@ -354,6 +382,23 @@ export function createHnmoRouter(services: AppServices): Router {
           ? { backupKeySaved: redeemed.backupKeySaved }
           : {}),
       });
+
+      // Trigger the first encrypted backup directly after pairing (non-blocking).
+      const dataDir = services.config.dataDir;
+      if (dataDir && dataDir !== 'memory' && updatedLink.enabled && updatedLink.encryptedBackup?.nightlyEnabled) {
+        void exportAndStoreEncryptedBackup({
+          instanceId: instance.id,
+          instanceLabel: instance.displayName,
+          target: {
+            bridgeBaseUrl: link.bridgeBaseUrl,
+            bearerToken: redeemed.token,
+            mockMode,
+          },
+          hnmoBridge: services.hnmoBridge,
+          hnmoLinks: services.repos.hnmoLinks,
+          backupsRootDir: path.join(dataDir, 'hnmo-backups'),
+        }).catch(() => {});
+      }
     } catch (err) {
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -1229,6 +1274,7 @@ export function createHnmoRouter(services: AppServices): Router {
       try {
         const result = await exportAndStoreEncryptedBackup({
           instanceId,
+          instanceLabel: resolved.instance.displayName,
           target: resolved.target,
           hnmoBridge: services.hnmoBridge,
           hnmoLinks: services.repos.hnmoLinks,

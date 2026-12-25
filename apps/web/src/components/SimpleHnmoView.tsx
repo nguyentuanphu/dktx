@@ -636,16 +636,23 @@ export function SimpleHnmoView({
                     <div className="dktx-alert-banner dktx-alert-danger" role="alert" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
                       <div>
                         <strong>💥 {bi('HNMO vừa bị dừng đột ngột', 'HNMO Stopped Unexpectedly')}</strong>
-                        {status.crashState.reasonCode && (
-                          <span className="dktx-mono" style={{ marginLeft: 8, fontSize: 12 }}>
-                            [{status.crashState.reasonCode}]
-                          </span>
-                        )}
                         <div style={{ marginTop: 4 }}>
-                          {lang === 'vi' ? crashDisplay.messageVi : crashDisplay.messageEn}
+                          {bi(
+                            'Máy chủ game vừa tắt bất ngờ — bấm "Bật lại HNMO ngay" để chạy lại.',
+                            'The game server stopped unexpectedly — click "Start HNMO" to bring it back up.',
+                          )}
                         </div>
-                        {status.crashState.stoppedAtUtc && (
-                          <div className="dktx-hint">{formatShortTimestamp(status.crashState.stoppedAtUtc)}</div>
+                        {(status.crashState.reasonCode || crashDisplay.messageEn || crashDisplay.messageVi || status.crashState.stoppedAtUtc) && (
+                          <details style={{ marginTop: 6 }}>
+                            <summary className="dktx-hint" style={{ cursor: 'pointer' }}>
+                              {bi('Chi tiết', 'Details')}
+                            </summary>
+                            <div className="dktx-hint" style={{ marginTop: 4 }}>
+                              {lang === 'vi' ? crashDisplay.messageVi : crashDisplay.messageEn}
+                              {status.crashState.reasonCode ? ` (${status.crashState.reasonCode})` : ''}
+                              {status.crashState.stoppedAtUtc ? ` · ${formatShortTimestamp(status.crashState.stoppedAtUtc)}` : ''}
+                            </div>
+                          </details>
                         )}
                       </div>
                       {canSafe && crashDisplay.showStartButton && (
@@ -683,18 +690,24 @@ export function SimpleHnmoView({
                       <div
                         key={`${fault.code}-${idx}`}
                         className={`dktx-alert-banner ${fault.severity === 'error' ? 'dktx-alert-danger' : 'dktx-alert-warning'}`}
-                        style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}
+                        style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}
                       >
                         <div>
-                          <strong>{fault.reasonCode || fault.code}</strong>
-                          {fault.target ? <span className="dktx-mono" style={{ marginLeft: 6, fontSize: 12 }}>({fault.target})</span> : null}
+                          {lang === 'vi'
+                            ? (fault.fixVi || fault.messageVi)
+                            : (fault.fixEn || fault.messageEn)}
                         </div>
-                        <div>{lang === 'vi' ? fault.messageVi : fault.messageEn}</div>
-                        {(fault.fixVi || fault.fixEn) && (
-                          <div className="dktx-hint">
-                            💡 {lang === 'vi' ? (fault.fixVi ?? fault.fixEn) : (fault.fixEn ?? fault.fixVi)}
+                        <details>
+                          <summary className="dktx-hint" style={{ cursor: 'pointer' }}>
+                            {bi('Chi tiết', 'Details')}
+                          </summary>
+                          <div className="dktx-hint" style={{ marginTop: 2 }}>
+                            {lang === 'vi' ? fault.messageVi : fault.messageEn}{' '}
+                            <span className="dktx-mono">
+                              ({fault.reasonCode || fault.code}{fault.target ? ` · ${fault.target}` : ''})
+                            </span>
                           </div>
-                        )}
+                        </details>
                       </div>
                     ))}
                   </div>
@@ -768,7 +781,9 @@ export function SimpleHnmoView({
                           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                             <button
                               type="button"
-                              className="sm-chip-btn"
+                              role="switch"
+                              aria-checked={info?.visible ?? true}
+                              className={`sm-switch-btn${(info?.visible ?? true) ? ' is-on' : ''}`}
                               onClick={() => {
                                 const nextVisible = !(info?.visible ?? true);
                                 setStepUpErr(null);
@@ -788,7 +803,10 @@ export function SimpleHnmoView({
                                 });
                               }}
                             >
-                              {(info?.visible ?? true) ? bi('👁 Đang hiện', '👁 Shown') : bi('🙈 Đang ẩn', '🙈 Hidden')}
+                              <span className="sm-switch-track" aria-hidden="true">
+                                <span className="sm-switch-thumb" />
+                              </span>
+                              <span>{(info?.visible ?? true) ? bi('Đang hiện', 'Shown') : bi('Đang ẩn', 'Hidden')}</span>
                             </button>
                             {enabled && (
                               <button
@@ -1018,13 +1036,20 @@ export function SimpleHnmoView({
                     {isAdmin && (
                       <button
                         type="button"
-                        className={`sm-chip-btn${selectedLink.encryptedBackup?.nightlyEnabled !== false ? ' active' : ''}`}
+                        role="switch"
+                        aria-checked={selectedLink.encryptedBackup?.nightlyEnabled !== false}
+                        className={`sm-switch-btn${selectedLink.encryptedBackup?.nightlyEnabled !== false ? ' is-on' : ''}`}
                         disabled={encBackupBusy}
                         onClick={() => void handleToggleNightlyEncryptedBackup()}
                       >
-                        {selectedLink.encryptedBackup?.nightlyEnabled !== false
-                          ? bi('✓ Tự động mỗi đêm', '✓ Nightly ON')
-                          : bi('Đang tắt', 'Nightly OFF')}
+                        <span className="sm-switch-track" aria-hidden="true">
+                          <span className="sm-switch-thumb" />
+                        </span>
+                        <span>
+                          {selectedLink.encryptedBackup?.nightlyEnabled !== false
+                            ? bi('Mỗi đêm: Bật', 'Nightly: On')
+                            : bi('Mỗi đêm: Tắt', 'Nightly: Off')}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -1148,7 +1173,9 @@ export function SimpleHnmoView({
                     {canSafe && (
                       <button
                         type="button"
-                        className={`sm-chip-btn${status?.autostartEnabled ? ' active' : ''}`}
+                        role="switch"
+                        aria-checked={Boolean(status?.autostartEnabled)}
+                        className={`sm-switch-btn${status?.autostartEnabled ? ' is-on' : ''}`}
                         onClick={() => {
                           const nextEnabled = !(status?.autostartEnabled ?? true);
                           setStepUpErr(null);
@@ -1164,7 +1191,14 @@ export function SimpleHnmoView({
                           });
                         }}
                       >
-                        {status?.autostartEnabled ? bi('✓ Đang bật', '✓ Enabled') : bi('Đang tắt', 'Disabled')}
+                        <span className="sm-switch-track" aria-hidden="true">
+                          <span className="sm-switch-thumb" />
+                        </span>
+                        <span>
+                          {status?.autostartEnabled
+                            ? bi('Tự bật: Bật', 'Autostart: On')
+                            : bi('Tự bật: Tắt', 'Autostart: Off')}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -1220,16 +1254,19 @@ export function SimpleHnmoView({
                           className="sm-btn sm-btn-danger"
                           disabled={!kickPlayerName.trim()}
                           onClick={() => {
+                            const charName = kickPlayerName.trim();
                             setStepUpErr(null);
                             setPendingAction({
                               kind: 'command',
                               action: 'kick-player',
                               season: kickRealm,
-                              payload: { realm: kickRealm, playerName: kickPlayerName.trim() },
-                              title: bi('Kick người chơi khỏi game', 'Kick Online Player'),
-                              description: `${bi('Ngắt kết nối nhân vật:', 'Disconnect character:')} ${kickPlayerName.trim()} (${kickRealm})`,
-                              requiredTargetName: selectedInstance.displayName,
-                              confirmLabel: bi('Xác nhận Kick', 'Confirm Kick'),
+                              payload: { realm: kickRealm, playerName: charName },
+                              title: bi(`Kick nhân vật "${charName}"?`, `Kick character "${charName}"?`),
+                              description: bi(
+                                `Ngắt kết nối nhân vật ${charName} khỏi cụm ${kickRealm}.`,
+                                `Disconnect character ${charName} from ${kickRealm}.`,
+                              ),
+                              confirmLabel: bi('Kick ngay', 'Kick player'),
                             });
                           }}
                         >
@@ -1247,22 +1284,25 @@ export function SimpleHnmoView({
                         />
                         <button
                           type="button"
-                          className="sm-btn"
+                          className="sm-btn sm-btn-primary"
                           disabled={!broadcastText.trim()}
                           onClick={() => {
-                            setStepUpErr(null);
-                            setPendingAction({
-                              kind: 'command',
-                              action: 'broadcast',
-                              payload: { message: broadcastText.trim() },
-                              title: bi('Gửi thông báo trong game', 'Send In-Game Broadcast'),
-                              description: broadcastText.trim(),
-                              requiredTargetName: selectedInstance.displayName,
-                              confirmLabel: bi('Gửi thông báo', 'Send Broadcast'),
-                            });
+                            const msg = broadcastText.trim();
+                            setError(null);
+                            void api
+                              .controlHnmo(selectedInstance.id, {
+                                action: 'broadcast',
+                                payload: { message: msg },
+                              })
+                              .then(async () => {
+                                setBroadcastText('');
+                                setBanner(bi('Đã gửi thông báo trong game.', 'In-game broadcast sent.'));
+                                await onRefreshLinks();
+                              })
+                              .catch((err) => setError(err));
                           }}
                         >
-                          📢 {bi('Gửi thông báo', 'Broadcast')}
+                          📢 {bi('Gửi', 'Send')}
                         </button>
                       </div>
                     </>

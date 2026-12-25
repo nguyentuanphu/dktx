@@ -43,8 +43,17 @@ export async function getAvailableDiskBytes(dirPath: string): Promise<number> {
   return Number(stats.bavail) * Number(stats.bsize);
 }
 
+function formatLocalCalendarDate(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 export interface ExportEncryptedBackupParams {
   instanceId: string;
+  instanceLabel?: string | null;
   target: HnmoBridgeTarget;
   hnmoBridge: Pick<HnmoBridgeClient, 'openEncryptedBackupStream'>;
   hnmoLinks: Pick<
@@ -57,8 +66,10 @@ export interface ExportEncryptedBackupParams {
   >;
   backupsRootDir: string;
   keyId?: string;
+  headerTimeoutMs?: number;
   idleTimeoutMs?: number;
   maxRetained?: number;
+  nowMs?: number;
   getFreeSpaceBytes?: (dirPath: string) => Promise<number>;
 }
 
@@ -88,6 +99,7 @@ export async function exportAndStoreEncryptedBackup(
 
     const opened = await params.hnmoBridge.openEncryptedBackupStream(params.target, {
       keyId: effectiveKeyId,
+      headerTimeoutMs: params.headerTimeoutMs,
       idleTimeoutMs: params.idleTimeoutMs,
     });
 
@@ -95,9 +107,9 @@ export async function exportAndStoreEncryptedBackup(
       opened.abort();
       throw new Error('Refusing encrypted backup without a valid x-backup-sha256 checksum.');
     }
-    if (!Number.isInteger(opened.contentLength) || opened.contentLength < 0) {
+    if (!Number.isInteger(opened.contentLength) || opened.contentLength <= 0) {
       opened.abort();
-      throw new Error('Refusing encrypted backup without a valid x-backup-size-bytes header.');
+      throw new Error('Refusing encrypted backup with size 0 or invalid x-backup-size-bytes header.');
     }
 
     const freeBytesFn = params.getFreeSpaceBytes ?? getAvailableDiskBytes;
@@ -110,7 +122,8 @@ export async function exportAndStoreEncryptedBackup(
       );
     }
 
-    const fileName = generateEncryptedBackupFilename(opened.createdUtc);
+    const receivedAtIso = new Date(params.nowMs ?? Date.now()).toISOString();
+    const fileName = generateEncryptedBackupFilename(receivedAtIso);
     const finalPath = join(instanceDir, fileName);
     tmpPath = `${finalPath}.tmp-${randomBytes(4).toString('hex')}`;
 
@@ -132,7 +145,7 @@ export async function exportAndStoreEncryptedBackup(
       createWriteStream(tmpPath, { mode: 0o600 }),
     );
 
-    if (sizeBytes !== opened.contentLength) {
+    if (sizeBytes <= 0 || sizeBytes !== opened.contentLength) {
       throw new Error(
         `Encrypted backup size mismatch (expected ${opened.contentLength} bytes, got ${sizeBytes}).`,
       );
@@ -150,18 +163,22 @@ export async function exportAndStoreEncryptedBackup(
 
     const entry = params.hnmoLinks.addEncryptedBackupRecord({
       instanceId: params.instanceId,
+      instanceLabel: params.instanceLabel ?? null,
       fileName,
       sha256: computedSha,
       sizeBytes,
       createdUtc: opened.createdUtc,
       storedPath: finalPath,
       keyId: opened.keyId ?? effectiveKeyId ?? null,
+      receivedAt: receivedAtIso,
     });
 
+    // Use HVR's own arrival clock (not HNMO's header clock) for due/retention tracking.
     params.hnmoLinks.recordEncryptedBackupResult(params.instanceId, {
-      lastBackupAt: opened.createdUtc,
+      lastBackupAt: receivedAtIso,
       sha256: computedSha,
       error: null,
+      attemptAt: receivedAtIso,
     });
 
     // Prune ONLY after the new copy has been verified and committed.
@@ -219,8 +236,15 @@ export async function runNightlyEncryptedBackupsIfDue(params: {
     const lastAt = link.encryptedBackup.lastBackupAt
       ? Date.parse(link.encryptedBackup.lastBackupAt)
       : NaN;
-    if (Number.isFinite(lastAt) && nowMs - lastAt < NIGHTLY_BACKUP_INTERVAL_MS) {
-      continue;
+    if (Number.isFinite(lastAt)) {
+      // Nightly window: run between 03:00 and 05:00 local time, at most once per local day.
+      const hour = new Date(nowMs).getHours();
+      if (hour < 3 || hour >= 5) {
+        continue;
+      }
+      if (formatLocalCalendarDate(lastAt) === formatLocalCalendarDate(nowMs)) {
+        continue;
+      }
     }
 
     const creds = params.hnmoLinks.getDecryptedCredentials(link.instanceId);
@@ -232,6 +256,7 @@ export async function runNightlyEncryptedBackupsIfDue(params: {
     try {
       await exportAndStoreEncryptedBackup({
         instanceId: link.instanceId,
+        instanceLabel: inst?.displayName ?? null,
         target: {
           bridgeBaseUrl: creds.bridgeBaseUrl,
           bearerToken: creds.bearerToken,
@@ -240,6 +265,7 @@ export async function runNightlyEncryptedBackupsIfDue(params: {
         hnmoBridge: params.hnmoBridge,
         hnmoLinks: params.hnmoLinks,
         backupsRootDir: params.backupsRootDir,
+        nowMs,
       });
       results.push({ instanceId: link.instanceId, ok: true });
     } catch (err) {

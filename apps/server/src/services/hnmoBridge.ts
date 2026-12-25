@@ -2074,7 +2074,7 @@ export class HnmoBridgeClient {
    */
   async openEncryptedBackupStream(
     target: HnmoBridgeTarget,
-    opts: { keyId?: string; idleTimeoutMs?: number } = {},
+    opts: { keyId?: string; headerTimeoutMs?: number; idleTimeoutMs?: number } = {},
     abortSignal?: AbortSignal,
   ): Promise<{
     stream: Readable;
@@ -2133,7 +2133,8 @@ export class HnmoBridgeClient {
       }
     }
 
-    const headerTimer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const headerTimeoutMs = Math.max(100, opts.headerTimeoutMs ?? 30 * 60_000);
+    const headerTimer = setTimeout(() => controller.abort(), headerTimeoutMs);
     headerTimer.unref?.();
 
     try {
@@ -2194,6 +2195,15 @@ export class HnmoBridgeClient {
         );
       }
       const contentLength = Number(sizeHeader);
+      if (!Number.isInteger(contentLength) || contentLength <= 0) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response reported size 0; refusing empty backup.',
+          path,
+          response.status,
+        );
+      }
 
       const createdHeader = response.headers.get('x-backup-created-utc')?.trim() ?? '';
       if (!createdHeader || !Number.isFinite(Date.parse(createdHeader))) {

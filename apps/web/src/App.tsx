@@ -443,20 +443,7 @@ function AppShell() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <select
-              className="dktx-select"
-              style={{ width: 'auto', padding: '4px 6px', fontSize: 12 }}
-              aria-label={bi('Chọn màu giao diện', 'Select theme')}
-              value={theme}
-              onChange={(e) => setTheme(e.target.value as HvrThemeId)}
-            >
-              {HVR_THEME_LIST.map((preset) => (
-                <option key={preset.id} value={preset.id}>
-                  {lang === 'vi' ? preset.labelVi : preset.labelEn}
-                </option>
-              ))}
-            </select>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <button
               type="button"
               className="sm-chip-btn"

@@ -5277,18 +5277,7 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
       });
       assert.equal(badAuto.status, 400, badAuto.rawText);
 
-      // Item 2: kick-player & broadcast require typed machine name ONLY (no TOTP code)
-      const kickNoTyped = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
-        method: 'POST',
-        jar,
-        body: {
-          action: 'kick-player',
-          season: 's6',
-          payload: { realm: 's6', playerName: 'Player1' },
-        },
-      });
-      assert.equal(kickNoTyped.status, 428, kickNoTyped.rawText);
-
+      // Item 2 (Main 01:15): kick-player & broadcast do NOT require typing machine name; emergency-lock still does
       const kickOk = await apiRequest<{ ok: boolean }>(baseUrl, `/api/hnmo/${inst.id}/action`, {
         method: 'POST',
         jar,
@@ -5296,11 +5285,30 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
           action: 'kick-player',
           season: 's6',
           payload: { realm: 's6', playerName: 'Player1' },
-          stepUp: { typedConfirmation: inst.displayName },
         },
       });
       assert.equal(kickOk.status, 200, kickOk.rawText);
       assert.equal(kickOk.data.ok, true);
+
+      const bcastOk = await apiRequest<{ ok: boolean }>(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'broadcast',
+          payload: { message: 'Hello players' },
+        },
+      });
+      assert.equal(bcastOk.status, 200, bcastOk.rawText);
+      assert.equal(bcastOk.data.ok, true);
+
+      const lockNoTyped = await apiRequest(baseUrl, `/api/hnmo/${inst.id}/action`, {
+        method: 'POST',
+        jar,
+        body: {
+          action: 'emergency-lock',
+        },
+      });
+      assert.equal(lockNoTyped.status, 428, lockNoTyped.rawText);
     } finally {
       await ctx.close();
       rmSync(tmpDir, { recursive: true, force: true });

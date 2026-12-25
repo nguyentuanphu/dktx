@@ -2208,18 +2208,111 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     });
     assert.equal(backoffSkip.length, 0);
 
-    // Nightly scheduler: skips before 24h after success, runs after 24h
+    // Point 4 (PR 23-2): Size 0 is refused and keeps existing 7 copies
+    const zeroSizeBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const empty = Buffer.alloc(0);
+        const sha = createHash('sha256').update(empty).digest('hex');
+        return new Response(empty, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': '0',
+            'x-backup-created-utc': '2026-12-25T02:15:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: zeroSizeBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /size 0/i,
+    );
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+
+    // Point 2 (PR 23-2): Skewed x-backup-created-utc (+/- 10 years) does NOT break arrival ordering or due checks
+    let skewSeq = 0;
+    const skewedBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        skewSeq += 1;
+        const buf = Buffer.from(`skew-payload-${skewSeq}`, 'utf8');
+        const sha = createHash('sha256').update(buf).digest('hex');
+        const remoteUtc = skewSeq === 1 ? '2036-01-01T00:00:00Z' : '2016-01-01T00:00:00Z';
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(buf.byteLength),
+            'x-backup-created-utc': remoteUtc,
+          },
+        });
+      },
+    });
+    const baseArrivalMs = new Date(2026, 11, 26, 4, 0, 0).getTime();
+    const firstSkew = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      instanceLabel: inst.displayName,
+      target,
+      hnmoBridge: skewedBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+      nowMs: baseArrivalMs,
+    });
+    for (let k = 1; k <= 7; k += 1) {
+      await exportAndStoreEncryptedBackup({
+        instanceId: inst.id,
+        instanceLabel: inst.displayName,
+        target,
+        hnmoBridge: skewedBridge,
+        hnmoLinks: repos.hnmoLinks,
+        backupsRootDir: tmpDir,
+        nowMs: baseArrivalMs + k * 60_000,
+      });
+    }
+    const afterSkew = repos.hnmoLinks.listEncryptedBackups(inst.id);
+    assert.equal(afterSkew.length, 7);
+    assert.equal(
+      afterSkew.some((b) => b.id === firstSkew.entry.id),
+      false,
+      'Oldest copy by arrival must be pruned even if its remote header said +10 years (2036)',
+    );
+
+    // Point 5 (PR 23-2): Nightly scheduler skips outside 03:00-05:00 local window, runs inside 03:00-05:00 next day
+    const outsideWindowMs = new Date(2026, 11, 27, 14, 0, 0).getTime();
+    const skipOutside = await runNightlyEncryptedBackupsIfDue({
+      hnmoBridge: bridge,
+      hnmoLinks: repos.hnmoLinks,
+      instances: repos.instances,
+      oracleAccounts: repos.oracleAccounts,
+      backupsRootDir: tmpDir,
+      nowMs: outsideWindowMs,
+    });
+    assert.equal(skipOutside.length, 0);
+
+    const insideWindowMs = new Date(2026, 11, 27, 3, 30, 0).getTime();
     const dueRes = await runNightlyEncryptedBackupsIfDue({
       hnmoBridge: bridge,
       hnmoLinks: repos.hnmoLinks,
       instances: repos.instances,
       oracleAccounts: repos.oracleAccounts,
       backupsRootDir: tmpDir,
-      nowMs: Math.max(failAtMs + 25 * 60 * 60 * 1000, Date.UTC(2026, 11, 27, 3, 0, 0)),
+      nowMs: insideWindowMs,
     });
     assert.equal(dueRes.length, 1);
     assert.equal(dueRes[0]?.ok, true);
     assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+
+    // Point 3 (PR 23-2): Removing the server keeps its 7 backup copies as orphans instead of silently cascading away
+    db.prepare('DELETE FROM instances WHERE id = ?').run(inst.id);
+    const orphans = repos.hnmoLinks.listOrphanEncryptedBackups();
+    assert.equal(orphans.length, 7);
+    assert.equal(orphans[0]?.instanceLabel, 'sg-a1-secret-host');
   } finally {
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
