@@ -991,8 +991,6 @@ export function SshTerminal({
         }
         confirmLabel="Issue Ticket & Connect"
         requiredTargetName={requiresTypedTarget ? instance.displayName : undefined}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

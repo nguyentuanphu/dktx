@@ -53,6 +53,7 @@ import {
   extractSourceIp,
   getAllowedOrigins,
   getParam,
+  getUserSecurityStamp,
   isHttpsRequest,
   isOwnPcRequest,
   requireAuth,
@@ -340,27 +341,79 @@ function getBoundPortFromReq(req: Request): number | undefined {
     : undefined;
 }
 
+const MAX_TRUSTED_DEVICES_PER_USER = 10;
+
+interface TrustedDeviceRecord {
+  secretHash?: string;
+  expiresAtMs?: number;
+  securityStamp?: string;
+  createdAtMs?: number;
+}
+
 function hasValidTrustedRemoteDevice(
   services: AppServices,
   req: Request,
-  userId: string,
+  user: { id: string; isDisabled: boolean },
 ): boolean {
+  if (user.isDisabled) return false;
   const raw = readRequestCookie(req.headers.cookie, TRUSTED_REMOTE_DEVICE_COOKIE);
   if (!raw || !raw.includes('.')) return false;
   const [deviceId, secret] = raw.split('.', 2);
   if (!deviceId || !secret) return false;
-  const stored = services.repos.kvConfig.get(`trusted_device:${userId}:${deviceId}`);
+  const kvKey = `trusted_device:${user.id}:${deviceId}`;
+  const stored = services.repos.kvConfig.get(kvKey);
   if (!stored) return false;
   try {
-    const rec = JSON.parse(stored) as { secretHash?: string; expiresAtMs?: number };
-    if (typeof rec.expiresAtMs !== 'number' || Date.now() > rec.expiresAtMs) {
-      services.repos.kvConfig.delete(`trusted_device:${userId}:${deviceId}`);
+    const rec = JSON.parse(stored) as TrustedDeviceRecord;
+    const currentStamp = getUserSecurityStamp(services.repos, user.id);
+    if (
+      typeof rec.expiresAtMs !== 'number' ||
+      Date.now() > rec.expiresAtMs ||
+      !rec.securityStamp ||
+      rec.securityStamp !== currentStamp
+    ) {
+      services.repos.kvConfig.delete(kvKey);
       return false;
     }
     const providedHash = createHash('sha256').update(secret).digest('hex');
     return Boolean(rec.secretHash && constantTimeStringEquals(providedHash, rec.secretHash));
   } catch {
+    services.repos.kvConfig.delete(kvKey);
     return false;
+  }
+}
+
+function pruneAndCapTrustedDevices(services: AppServices, userId: string, currentStamp: string): void {
+  const prefix = `trusted_device:${userId}:`;
+  const rows = services.repos.kvConfig.listByPrefix(prefix);
+  const now = Date.now();
+  const active: Array<{ key: string; createdAtMs: number }> = [];
+  for (const row of rows) {
+    try {
+      const rec = JSON.parse(row.value) as TrustedDeviceRecord;
+      if (
+        typeof rec.expiresAtMs !== 'number' ||
+        now > rec.expiresAtMs ||
+        !rec.securityStamp ||
+        rec.securityStamp !== currentStamp
+      ) {
+        services.repos.kvConfig.delete(row.key);
+      } else {
+        active.push({
+          key: row.key,
+          createdAtMs: typeof rec.createdAtMs === 'number' ? rec.createdAtMs : 0,
+        });
+      }
+    } catch {
+      services.repos.kvConfig.delete(row.key);
+    }
+  }
+  if (active.length >= MAX_TRUSTED_DEVICES_PER_USER) {
+    active.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    const toRemove = active.length - MAX_TRUSTED_DEVICES_PER_USER + 1;
+    for (let i = 0; i < toRemove; i += 1) {
+      services.repos.kvConfig.delete(active[i]!.key);
+    }
   }
 }
 
@@ -370,13 +423,16 @@ function issueTrustedRemoteDeviceCookie(
   res: Response,
   userId: string,
 ): string {
+  const securityStamp = getUserSecurityStamp(services.repos, userId);
+  pruneAndCapTrustedDevices(services, userId, securityStamp);
   const deviceId = randomBytes(12).toString('base64url');
   const secret = randomBytes(24).toString('base64url');
   const secretHash = createHash('sha256').update(secret).digest('hex');
-  const expiresAtMs = Date.now() + TRUSTED_DEVICE_TTL_SECONDS * 1000;
+  const now = Date.now();
+  const expiresAtMs = now + TRUSTED_DEVICE_TTL_SECONDS * 1000;
   services.repos.kvConfig.set(
     `trusted_device:${userId}:${deviceId}`,
-    JSON.stringify({ secretHash, expiresAtMs }),
+    JSON.stringify({ secretHash, expiresAtMs, securityStamp, createdAtMs: now }),
   );
   const parts = [
     `${TRUSTED_REMOTE_DEVICE_COOKIE}=${encodeURIComponent(`${deviceId}.${secret}`)}`,
@@ -390,6 +446,36 @@ function issueTrustedRemoteDeviceCookie(
   }
   res.append('Set-Cookie', parts.join('; '));
   return deviceId;
+}
+
+type SignInSecondFactorDecision =
+  | { allow: true; via: 'own_pc' | 'trusted_device' }
+  | { allow: false; kind: 'deny_no_2fa_remote' }
+  | { allow: false; kind: 'require_totp'; methods: Array<'totp' | 'passkey'> }
+  | { allow: false; kind: 'require_passkey'; methods: ['passkey'] };
+
+function decideSecondFactorForSignIn(
+  services: AppServices,
+  req: Request,
+  user: { id: string; isDisabled: boolean; totpEnabled: boolean; passkeyCount: number },
+): SignInSecondFactorDecision {
+  if (isOwnPcRequest(req, services.config, getBoundPortFromReq(req))) {
+    return { allow: true, via: 'own_pc' };
+  }
+  if (hasValidTrustedRemoteDevice(services, req, user)) {
+    return { allow: true, via: 'trusted_device' };
+  }
+  if (!user.totpEnabled && user.passkeyCount === 0) {
+    return { allow: false, kind: 'deny_no_2fa_remote' };
+  }
+  if (user.totpEnabled) {
+    return {
+      allow: false,
+      kind: 'require_totp',
+      methods: user.passkeyCount > 0 ? ['totp', 'passkey'] : ['totp'],
+    };
+  }
+  return { allow: false, kind: 'require_passkey', methods: ['passkey'] };
 }
 
 export interface CreateAuthRouterOptions {
@@ -655,7 +741,41 @@ export function createAuthRouter(
         return;
       }
 
-      if (!isOwnPcRequest(req, services.config, getBoundPortFromReq(req)) && user.totpEnabled) {
+      const sfDecision = decideSecondFactorForSignIn(services, req, user);
+      let mfaVerified = false;
+      let trustedDeviceId: string | undefined;
+      let loginVia: string = 'password';
+
+      if (!sfDecision.allow) {
+        if (sfDecision.kind === 'deny_no_2fa_remote') {
+          services.repos.audit.log({
+            actorUserId: user.id,
+            actorLoginName: user.loginName,
+            actorRole: user.role,
+            sourceIp,
+            operation: 'auth.login',
+            targetType: 'user',
+            targetId: user.id,
+            outcome: 'denied',
+            details: { reason: 'remote_2fa_setup_required' },
+          });
+          res.status(403).json({
+            error: 'Signing in from another device requires TOTP or a Passkey configured first.',
+            code: 'remote_2fa_required',
+          });
+          return;
+        }
+
+        if (sfDecision.kind === 'require_passkey') {
+          res.json({
+            authenticated: false,
+            user: null,
+            requiresTwoFactor: true,
+            methods: sfDecision.methods,
+          });
+          return;
+        }
+
         const totpCode = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
         const recoveryCode =
           typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
@@ -665,7 +785,7 @@ export function createAuthRouter(
             authenticated: false,
             user: null,
             requiresTwoFactor: true,
-            methods: user.passkeyCount > 0 ? ['totp', 'passkey'] : ['totp'],
+            methods: sfDecision.methods,
           });
           return;
         }
@@ -690,6 +810,12 @@ export function createAuthRouter(
           res.status(401).json({ error: 'Invalid or already-used 2FA code.' });
           return;
         }
+
+        mfaVerified = true;
+        loginVia = 'password+totp';
+        trustedDeviceId = issueTrustedRemoteDeviceCookie(services, req, res, user.id);
+      } else {
+        loginVia = `password (${sfDecision.via})`;
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
@@ -702,7 +828,8 @@ export function createAuthRouter(
         res,
         user.id,
         sanitizeDeviceLabel(body.deviceLabel, ua),
-        user.totpEnabled,
+        mfaVerified,
+        trustedDeviceId,
       );
 
       services.repos.audit.log({
@@ -714,7 +841,7 @@ export function createAuthRouter(
         targetType: 'user',
         targetId: user.id,
         outcome: 'success',
-        details: { method: user.totpEnabled ? 'password+totp' : 'password' },
+        details: { method: loginVia, mfaVerified },
       });
 
       const refreshedProfile = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);
@@ -769,6 +896,7 @@ export function createAuthRouter(
         auth.user.id,
         auth.session.id,
       );
+      rotateUserSecurityStamp(services.repos, auth.user.id, auth.session.id);
       services.repos.audit.log({
         actorUserId: auth.user.id,
         actorLoginName: auth.user.loginName,
@@ -872,6 +1000,7 @@ export function createAuthRouter(
       const hashes = backupCodes.map((c) => hashRecoveryCode(c));
       services.repos.users.enableTotp(auth.user.id, result.matchedStep, hashes);
       services.repos.sessions.setMfaVerified(auth.session.id, true);
+      rotateUserSecurityStamp(services.repos, auth.user.id, auth.session.id);
 
       services.repos.audit.log({
         actorUserId: auth.user.id,
@@ -1004,6 +1133,7 @@ export function createAuthRouter(
         });
 
         const passkeyCount = services.repos.passkeys.listByUserId(auth.user.id).length;
+        rotateUserSecurityStamp(services.repos, auth.user.id, auth.session.id);
         services.repos.audit.log({
           actorUserId: auth.user.id,
           actorLoginName: auth.user.loginName,
@@ -1257,6 +1387,7 @@ export function createAuthRouter(
         res.status(404).json({ error: 'Passkey not found.' });
         return;
       }
+      rotateUserSecurityStamp(services.repos, auth.user.id, auth.session.id);
       services.repos.audit.log({
         actorUserId: auth.user.id,
         actorLoginName: auth.user.loginName,
@@ -1803,11 +1934,10 @@ export function createAuthRouter(
         return;
       }
 
-      const ownPc = isOwnPcRequest(req, services.config, getBoundPortFromReq(req));
-      const rememberedRemote = ownPc || hasValidTrustedRemoteDevice(services, req, user.id);
+      const sfDecision = decideSecondFactorForSignIn(services, req, user);
 
-      if (!rememberedRemote) {
-        if (!user.totpEnabled && user.passkeyCount === 0) {
+      if (!sfDecision.allow) {
+        if (sfDecision.kind === 'deny_no_2fa_remote') {
           services.repos.audit.log({
             actorUserId: user.id,
             actorLoginName: user.loginName,
@@ -1822,32 +1952,45 @@ export function createAuthRouter(
           finishFailure('remote_2fa_required');
           return;
         }
-        if (user.totpEnabled) {
-          const mfaToken = generateRandomToken(24);
-          setChallenge(
-            `gmfa:${mfaToken}`,
-            {
-              challenge: JSON.stringify({
-                newlyPinned: lookup.newlyPinned,
-                flow: 'hub_relay',
-              }),
-              userId: user.id,
-              purpose: 'authenticate',
-            },
-            5 * 60_000,
-          );
-          setTransientCookie(
-            req,
-            res,
-            services.config,
-            GOOGLE_MFA_COOKIE,
-            mfaToken,
-            300,
-            '/',
-          );
-          res.redirect(302, '/?google_mfa=required');
+        if (sfDecision.kind === 'require_passkey') {
+          services.repos.audit.log({
+            actorUserId: user.id,
+            actorLoginName: user.loginName,
+            actorRole: user.role,
+            sourceIp,
+            operation: 'auth.login.google',
+            targetType: 'user',
+            targetId: user.id,
+            outcome: 'denied',
+            details: { reason: 'remote_passkey_required' },
+          });
+          finishFailure('remote_passkey_required');
           return;
         }
+        const mfaToken = generateRandomToken(24);
+        setChallenge(
+          `gmfa:${mfaToken}`,
+          {
+            challenge: JSON.stringify({
+              newlyPinned: lookup.newlyPinned,
+              flow: 'hub_relay',
+            }),
+            userId: user.id,
+            purpose: 'authenticate',
+          },
+          5 * 60_000,
+        );
+        setTransientCookie(
+          req,
+          res,
+          services.config,
+          GOOGLE_MFA_COOKIE,
+          mfaToken,
+          300,
+          '/',
+        );
+        res.redirect(302, '/?google_mfa=required');
+        return;
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
@@ -1873,7 +2016,12 @@ export function createAuthRouter(
         targetType: 'user',
         targetId: user.id,
         outcome: 'success',
-        details: { method: 'hub_relay', newlyPinned: lookup.newlyPinned },
+        details: {
+          method: 'hub_relay',
+          via: sfDecision.via,
+          mfaVerified: false,
+          newlyPinned: lookup.newlyPinned,
+        },
       });
 
       res.redirect(302, '/');
@@ -2091,41 +2239,41 @@ export function createAuthRouter(
         return;
       }
 
-      const ownPcDesktop = isOwnPcRequest(req, services.config, getBoundPortFromReq(req));
-      const rememberedDesktop =
-        ownPcDesktop || hasValidTrustedRemoteDevice(services, req, user.id);
+      const sfDecision = decideSecondFactorForSignIn(services, req, user);
 
-      if (!rememberedDesktop) {
-        if (!user.totpEnabled && user.passkeyCount === 0) {
+      if (!sfDecision.allow) {
+        if (sfDecision.kind === 'deny_no_2fa_remote') {
           res.json({ status: 'error', error: 'remote_2fa_required' });
           return;
         }
-        if (user.totpEnabled) {
-          const mfaToken = generateRandomToken(24);
-          setChallenge(
-            `gmfa:${mfaToken}`,
-            {
-              challenge: JSON.stringify({
-                newlyPinned: Boolean(tx.newlyPinned),
-                flow: 'hub_relay_desktop',
-              }),
-              userId: user.id,
-              purpose: 'authenticate',
-            },
-            5 * 60_000,
-          );
-          setTransientCookie(
-            req,
-            res,
-            services.config,
-            GOOGLE_MFA_COOKIE,
-            mfaToken,
-            300,
-            '/',
-          );
-          res.json({ status: 'mfa_required' });
+        if (sfDecision.kind === 'require_passkey') {
+          res.json({ status: 'error', error: 'remote_passkey_required' });
           return;
         }
+        const mfaToken = generateRandomToken(24);
+        setChallenge(
+          `gmfa:${mfaToken}`,
+          {
+            challenge: JSON.stringify({
+              newlyPinned: Boolean(tx.newlyPinned),
+              flow: 'hub_relay_desktop',
+            }),
+            userId: user.id,
+            purpose: 'authenticate',
+          },
+          5 * 60_000,
+        );
+        setTransientCookie(
+          req,
+          res,
+          services.config,
+          GOOGLE_MFA_COOKIE,
+          mfaToken,
+          300,
+          '/',
+        );
+        res.json({ status: 'mfa_required' });
+        return;
       }
 
       services.repos.users.recordSuccessfulLogin(user.id);
@@ -2151,7 +2299,12 @@ export function createAuthRouter(
         targetType: 'user',
         targetId: user.id,
         outcome: 'success',
-        details: { method: 'hub_relay_desktop', newlyPinned: Boolean(tx.newlyPinned) },
+        details: {
+          method: 'hub_relay_desktop',
+          via: sfDecision.via,
+          mfaVerified: false,
+          newlyPinned: Boolean(tx.newlyPinned),
+        },
       });
 
       const refreshed = services.repos.users.getProfileById(user.id) ?? toUserProfile(user);

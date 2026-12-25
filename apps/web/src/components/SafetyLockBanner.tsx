@@ -275,8 +275,6 @@ export function SafetyLockBanner({
         requiredTargetName={
           dialogAction ? targetNameForLock(dialogAction.lock) : undefined
         }
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={dialogAction ? busyId === dialogAction.lock.id : false}
         error={dialogError}
         onCancel={() => {

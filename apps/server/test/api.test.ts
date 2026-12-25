@@ -2634,6 +2634,107 @@ describe('Google Sign-In via hnmo.au Hub Relay (Ed25519 Assertion + PKCE + Fail-
     });
     assert.equal(nonTotpMe.data.authenticated, true);
 
+    // Remote Google web + desktop for nothing-set-up -> remote_2fa_required; passkey-only -> remote_passkey_required (no session)
+    const remoteNo2faWeb = await runHubRelayCallback(
+      (s) => `code=code-nontotp-viewer&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
+    );
+    assert.equal(remoteNo2faWeb.location, '/?google_error=remote_2fa_required');
+    assert.equal(remoteNo2faWeb.jar.get('dktx_session'), undefined);
+
+    const runRemoteDesktopComplete = async (): Promise<{ status: string; error?: string; jar: CookieJar }> => {
+      const dJar = new CookieJar();
+      const dStart = await apiRequest<{ state: string; pollToken: string; userCode: string }>(
+        baseUrl,
+        '/api/auth/google/desktop-start',
+        { method: 'POST', jar: dJar, body: { deviceLabel: 'Remote-Desktop' } },
+      );
+      assert.equal(dStart.status, 200);
+      const dSysJar = new CookieJar();
+      const dLaunch = await fetch(
+        `${baseUrl}/api/auth/google/desktop-launch?state=${encodeURIComponent(dStart.data.state)}`,
+        { redirect: 'manual' },
+      );
+      assert.equal(dLaunch.status, 302);
+      const dLaunchCookies =
+        typeof (dLaunch.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (dLaunch.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      dSysJar.capture(dLaunchCookies);
+      const dHubLoc = new URL(dLaunch.headers.get('location')!);
+      lastAuthNonce = dHubLoc.searchParams.get('nonce')!;
+      lastAuthCallback = dHubLoc.searchParams.get('callback')!;
+      (mockHubServer as unknown as { setChallenge: (n: string, c: string) => void }).setChallenge(
+        lastAuthNonce,
+        dHubLoc.searchParams.get('code_challenge')!,
+      );
+      const dCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-nontotp-viewer&state=${encodeURIComponent(dStart.data.state)}`,
+        { headers: { Cookie: dSysJar.header() }, redirect: 'manual' },
+      );
+      assert.equal(dCb.status, 200);
+      const dCbCookies =
+        typeof (dCb.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
+          ? (dCb.headers as Headers & { getSetCookie: () => string[] }).getSetCookie()
+          : [];
+      dSysJar.capture(dCbCookies);
+      const dCsrf = extractApproveCsrf(await dCb.text());
+      const dApprove = await fetch(`${baseUrl}/api/auth/google/desktop-approve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: dSysJar.header(),
+          Origin: 'https://dktx.example.ts.net',
+        },
+        body: new URLSearchParams({
+          state: dStart.data.state,
+          csrfToken: dCsrf,
+          userCode: dStart.data.userCode,
+          decision: 'approve',
+        }).toString(),
+      });
+      assert.equal(dApprove.status, 200);
+      const dPoll = await apiRequest<{ status: string; error?: string }>(
+        baseUrl,
+        '/api/auth/google/desktop-complete',
+        {
+          method: 'POST',
+          jar: dJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: { state: dStart.data.state, pollToken: dStart.data.pollToken },
+        },
+      );
+      assert.equal(dPoll.status, 200);
+      return { ...dPoll.data, jar: dJar };
+    };
+
+    const remoteNo2faDesk = await runRemoteDesktopComplete();
+    assert.equal(remoteNo2faDesk.status, 'error');
+    assert.equal(remoteNo2faDesk.error, 'remote_2fa_required');
+    assert.equal(remoteNo2faDesk.jar.get('dktx_session'), undefined);
+
+    ctx.repos.passkeys.create({
+      userId: nonTotpUserId,
+      credentialId: 'pk-cred-google-remote',
+      publicKey: new Uint8Array([5, 6, 7, 8]),
+      counter: 0,
+      deviceType: 'singleDevice',
+      backedUp: false,
+      label: 'GooglePasskeyOnly',
+    });
+
+    const remotePkWeb = await runHubRelayCallback(
+      (s) => `code=code-nontotp-viewer&state=${encodeURIComponent(s)}`,
+      { 'X-Forwarded-For': '100.64.0.50' },
+    );
+    assert.equal(remotePkWeb.location, '/?google_error=remote_passkey_required');
+    assert.equal(remotePkWeb.jar.get('dktx_session'), undefined);
+
+    const remotePkDesk = await runRemoteDesktopComplete();
+    assert.equal(remotePkDesk.status, 'error');
+    assert.equal(remotePkDesk.error, 'remote_passkey_required');
+    assert.equal(remotePkDesk.jar.get('dktx_session'), undefined);
+
     // Explicit Deny on desktop-approve cancels transaction
     const denyStart = await apiRequest<{ state: string; pollToken: string; userCode: string }>(
       baseUrl,
@@ -4560,6 +4661,173 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
         body: { action: 'SOFTSTOP', stepUp: { typedConfirmation: inst.displayName } },
       });
       assert.equal(okConfirm.status, 200, okConfirm.rawText);
+
+      // 1. Own-PC login without TOTP records mfa_verified = 0 accurately
+      const ownPcAdmin = ctx.repos.users.findByLoginName('ownpcadmin')!;
+      assert.ok(ownPcAdmin);
+      const adminSessionRow = ctx.repos.db
+        .prepare('SELECT mfa_verified FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(ownPcAdmin.id) as { mfa_verified: number } | undefined;
+      assert.ok(adminSessionRow);
+      assert.equal(adminSessionRow.mfa_verified, 0);
+
+      // 2. /api/setup/local-helper-bridge: Viewer gets 403; Admin gets 200 + audit log (without token)
+      const createViewer = await apiRequest<{ user: UserProfile }>(baseUrl, '/api/users', {
+        method: 'POST',
+        jar,
+        body: {
+          loginName: 'helperviewer',
+          password: 'TestViewerPass!2026',
+          role: 'Viewer',
+          stepUp: { typedConfirmation: 'helperviewer' },
+        },
+      });
+      assert.equal(createViewer.status, 201, createViewer.rawText);
+      const vJar = new CookieJar();
+      assert.equal(
+        (
+          await apiRequest(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            jar: vJar,
+            body: { loginName: 'helperviewer', password: 'TestViewerPass!2026' },
+          })
+        ).status,
+        200,
+      );
+      const viewerBridge = await apiRequest(baseUrl, '/api/setup/local-helper-bridge', {
+        jar: vJar,
+      });
+      assert.equal(viewerBridge.status, 403);
+
+      const adminBridge = await apiRequest<{ available: boolean; pairingToken?: string }>(
+        baseUrl,
+        '/api/setup/local-helper-bridge',
+        { jar },
+      );
+      assert.equal(adminBridge.status, 200);
+      assert.equal(adminBridge.data.available, true);
+      assert.equal(adminBridge.data.pairingToken, 'helper-bridge-token-abcdef0123456789');
+      const bridgeAuditRows = ctx.repos.db
+        .prepare("SELECT details_json FROM audit_log WHERE operation = 'setup.local_helper_bridge.read'")
+        .all() as Array<{ details_json: string }>;
+      assert.ok(bridgeAuditRows.length >= 1);
+      assert.equal(
+        JSON.stringify(bridgeAuditRows).includes('helper-bridge-token-abcdef0123456789'),
+        false,
+      );
+
+      // 3. Remote password login: nothing set up -> 403 remote_2fa_required; passkey-only -> requiresTwoFactor ['passkey'] (no session)
+      const remoteNo2faLogin = await apiRequest<{ code?: string }>(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
+        body: { loginName: 'helperviewer', password: 'TestViewerPass!2026' },
+      });
+      assert.equal(remoteNo2faLogin.status, 403);
+      assert.equal(remoteNo2faLogin.data.code, 'remote_2fa_required');
+
+      ctx.repos.passkeys.create({
+        userId: createViewer.data.user.id,
+        credentialId: 'pk-cred-remote-test',
+        publicKey: new Uint8Array([1, 2, 3, 4]),
+        counter: 0,
+        deviceType: 'singleDevice',
+        backedUp: false,
+        label: 'TestPasskey',
+      });
+      const pkJar = new CookieJar();
+      const remotePkLogin = await apiRequest<{
+        authenticated: boolean;
+        requiresTwoFactor?: boolean;
+        methods?: string[];
+      }>(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        jar: pkJar,
+        headers: { 'X-Forwarded-For': '100.64.0.50' },
+        body: { loginName: 'helperviewer', password: 'TestViewerPass!2026' },
+      });
+      assert.equal(remotePkLogin.status, 200);
+      assert.equal(remotePkLogin.data.authenticated, false);
+      assert.equal(remotePkLogin.data.requiresTwoFactor, true);
+      assert.deepEqual(remotePkLogin.data.methods, ['passkey']);
+      assert.equal(pkJar.get('dktx_session'), undefined);
+
+      // 4. Remembered remote device invalidated when security stamp rotates (e.g. sessions/revoke-others or password change)
+      const setupTotp = await apiRequest<{ secret: string }>(baseUrl, '/api/auth/totp/setup', {
+        method: 'POST',
+        jar,
+      });
+      const admWallet = new TotpWallet(setupTotp.data.secret);
+      assert.equal(
+        (
+          await apiRequest(baseUrl, '/api/auth/totp/verify', {
+            method: 'POST',
+            jar,
+            body: { code: admWallet.nextCode() },
+          })
+        ).status,
+        200,
+      );
+      const remoteTotpJar = new CookieJar();
+      const remoteTotpLogin = await apiRequest<{ authenticated: boolean }>(
+        baseUrl,
+        '/api/auth/login',
+        {
+          method: 'POST',
+          jar: remoteTotpJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: {
+            loginName: 'ownpcadmin',
+            password: 'StrongOwnPcPass!2026',
+            totpCode: admWallet.nextCode(),
+          },
+        },
+      );
+      assert.equal(remoteTotpLogin.status, 200);
+      assert.equal(remoteTotpLogin.data.authenticated, true);
+      assert.ok(remoteTotpJar.get('dktx_trusted_device'));
+
+      // Remembered cookie lets next remote login succeed without TOTP
+      const rememberedJar = new CookieJar();
+      rememberedJar.capture([`dktx_trusted_device=${remoteTotpJar.get('dktx_trusted_device')}`]);
+      const rememberedOk = await apiRequest<{ authenticated: boolean }>(
+        baseUrl,
+        '/api/auth/login',
+        {
+          method: 'POST',
+          jar: rememberedJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: { loginName: 'ownpcadmin', password: 'StrongOwnPcPass!2026' },
+        },
+      );
+      assert.equal(rememberedOk.status, 200);
+      assert.equal(rememberedOk.data.authenticated, true);
+
+      // Revoke other sessions (sign out everywhere) -> rotates securityStamp -> remembered device rejected!
+      assert.equal(
+        (
+          await apiRequest(baseUrl, '/api/auth/sessions/revoke-others', {
+            method: 'POST',
+            jar,
+            body: {},
+          })
+        ).status,
+        200,
+      );
+      const staleRememberedJar = new CookieJar();
+      staleRememberedJar.capture([`dktx_trusted_device=${remoteTotpJar.get('dktx_trusted_device')}`]);
+      const staleRes = await apiRequest<{ authenticated: boolean; requiresTwoFactor?: boolean }>(
+        baseUrl,
+        '/api/auth/login',
+        {
+          method: 'POST',
+          jar: staleRememberedJar,
+          headers: { 'X-Forwarded-For': '100.64.0.50' },
+          body: { loginName: 'ownpcadmin', password: 'StrongOwnPcPass!2026' },
+        },
+      );
+      assert.equal(staleRes.status, 200);
+      assert.equal(staleRes.data.authenticated, false);
+      assert.equal(staleRes.data.requiresTwoFactor, true);
     } finally {
       await ctx.close();
       rmSync(tmpDir, { recursive: true, force: true });

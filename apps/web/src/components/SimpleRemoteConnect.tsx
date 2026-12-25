@@ -1530,8 +1530,6 @@ export function SimpleRemoteConnect({
             ? bi('Xác nhận & Tạo liên kết RDP', 'Verify & Open RDP')
             : bi('Xác nhận & Mở cửa sổ lệnh', 'Verify & Open Shell')
         }
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

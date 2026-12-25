@@ -690,8 +690,6 @@ export function AlertsPage({ user, onNavigate }: AlertsPageProps) {
         title="Verify 2FA to Update Alert Rules"
         description="Saving global alert threshold rules requires step-up authentication."
         confirmLabel="Save Alert Rules"
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

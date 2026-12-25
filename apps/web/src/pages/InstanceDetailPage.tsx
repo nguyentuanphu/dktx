@@ -1705,8 +1705,6 @@ export function InstanceDetailPage({
         description={pendingDialog?.description}
         confirmLabel={pendingDialog?.confirmLabel ?? 'Verify & Execute'}
         requiredTargetName={pendingDialog?.requiredTargetName}
-        totpEnabled={user.totpEnabled}
-        passkeyCount={user.passkeyCount}
         busy={stepUpBusy}
         error={stepUpError}
         onCancel={() => {

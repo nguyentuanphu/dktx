@@ -2708,6 +2708,28 @@ export class KvConfigRepository {
       .run(key);
     return Number(res.changes) > 0;
   }
+
+  listByPrefix(prefix: string): Array<{ key: string; value: string; updatedAt: string }> {
+    const escaped = prefix.replace(/[\\%_]/g, (m) => `\\${m}`);
+    const rows = this.db
+      .prepare(
+        "SELECT key, value, is_encrypted, updated_at FROM kv_config WHERE key LIKE ? ESCAPE '\\' ORDER BY updated_at ASC",
+      )
+      .all(`${escaped}%`) as Array<{
+      key: string;
+      value: string;
+      is_encrypted: number;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({
+      key: String(row.key),
+      value:
+        Number(row.is_encrypted) === 1
+          ? this.vault.decrypt(String(row.value))
+          : String(row.value),
+      updatedAt: String(row.updated_at),
+    }));
+  }
 }
 
 /**

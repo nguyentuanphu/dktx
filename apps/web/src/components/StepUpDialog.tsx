@@ -1,7 +1,5 @@
 import { useEffect, useId, useState, type FormEvent } from 'react';
-import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 import { normalizeTargetMatch, type StepUpProof } from '@dktx/shared';
-import { api } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { translatePlainError } from '../utils/plainErrors';
 
@@ -13,8 +11,6 @@ export interface StepUpDialogProps {
   confirmLabel?: string;
   /** When set, the user must type this exact target/machine name before Submit activates. */
   requiredTargetName?: string | null;
-  totpEnabled?: boolean;
-  passkeyCount?: number;
   busy?: boolean;
   error?: string | null;
   onCancel: () => void;
@@ -22,8 +18,7 @@ export interface StepUpDialogProps {
 }
 
 /**
- * Step-up 2FA confirmation modal supporting 6-digit TOTP codes, WebAuthn Passkeys,
- * and optional exact typed target confirmation for destructive actions.
+ * Confirmation modal supporting optional exact typed target confirmation for destructive actions.
  */
 export function StepUpDialog({
   open,
@@ -32,8 +27,6 @@ export function StepUpDialog({
   impactWarning,
   confirmLabel,
   requiredTargetName,
-  totpEnabled = true,
-  passkeyCount,
   busy = false,
   error = null,
   onCancel,
@@ -42,17 +35,14 @@ export function StepUpDialog({
   const { lang, simpleMode, bi } = useSimpleMode();
   const titleId = useId();
   const targetInputId = useId();
-  const totpInputId = useId();
 
   const [typedTarget, setTypedTarget] = useState('');
-  const [totpCode, setTotpCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setTypedTarget('');
-      setTotpCode('');
       setSubmitting(false);
       setLocalError(null);
     }
@@ -100,15 +90,6 @@ export function StepUpDialog({
     event.preventDefault();
     await submitConfirmOnly();
   };
-
-  void totpEnabled;
-  void passkeyCount;
-  void browserSupportsWebAuthn;
-  void startAuthentication;
-  void api;
-  void totpCode;
-  void setTotpCode;
-  void totpInputId;
 
   return (
     <div
