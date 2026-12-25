@@ -783,9 +783,9 @@ export interface HnmoPairingRedeemResult {
   role: ControlV2DeviceRole;
   token: string;
   createdUtc: string;
-  /** Optional one-time backup recovery key returned once at pairing (never stored on HVR). */
-  recoveryKey?: string | null;
+  /** Optional non-secret key ID & saved status reported by HNMO (the key itself never leaves HNMO). */
   backupKeyId?: string | null;
+  backupKeySaved?: boolean;
 }
 
 // Normalized HNMO control status summary persisted per link
@@ -900,6 +900,8 @@ export interface HnmoEncryptedBackupStatus {
   recoveryKeyConfirmedAt?: string | null;
   lastBackupAt?: string | null;
   lastBackupSha256?: string | null;
+  lastAttemptAt?: string | null;
+  consecutiveFailures?: number;
   lastError?: string | null;
   retainedCount: number;
   maxRetained: number;

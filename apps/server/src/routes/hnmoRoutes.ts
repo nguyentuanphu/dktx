@@ -321,6 +321,7 @@ export function createHnmoRouter(services: AppServices): Router {
         services.repos.hnmoLinks.updateEncryptedBackupConfig(instance.id, {
           nightlyEnabled: true,
           ...(redeemed.backupKeyId ? { keyId: redeemed.backupKeyId } : {}),
+          ...(redeemed.backupKeySaved ? { recoveryKeyConfirmed: true } : {}),
         }) ?? link;
 
       services.repos.audit.log({
@@ -348,8 +349,10 @@ export function createHnmoRouter(services: AppServices): Router {
           role: redeemed.role,
           createdUtc: redeemed.createdUtc,
         },
-        ...(redeemed.recoveryKey ? { recoveryKey: redeemed.recoveryKey } : {}),
         ...(redeemed.backupKeyId ? { backupKeyId: redeemed.backupKeyId } : {}),
+        ...(typeof redeemed.backupKeySaved === 'boolean'
+          ? { backupKeySaved: redeemed.backupKeySaved }
+          : {}),
       });
     } catch (err) {
       services.repos.audit.log({
@@ -1230,7 +1233,6 @@ export function createHnmoRouter(services: AppServices): Router {
           hnmoBridge: services.hnmoBridge,
           hnmoLinks: services.repos.hnmoLinks,
           backupsRootDir: path.join(dataDir, 'hnmo-backups'),
-          hostNames: [resolved.instance.displayName, resolved.instance.tailscaleHostname],
         });
         const updatedLink = services.repos.hnmoLinks.getLinkByInstanceId(instanceId);
 

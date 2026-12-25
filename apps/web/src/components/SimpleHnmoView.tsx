@@ -147,7 +147,6 @@ export function SimpleHnmoView({
   const [kickRealm, setKickRealm] = useState('s6');
   const [kickPlayerName, setKickPlayerName] = useState('');
   const [broadcastText, setBroadcastText] = useState('');
-  const [oneTimeRecoveryKey, setOneTimeRecoveryKey] = useState<string | null>(null);
   const [encBackups, setEncBackups] = useState<HnmoEncryptedBackupEntry[] | null>(null);
   const [encBackupBusy, setEncBackupBusy] = useState(false);
 
@@ -287,7 +286,7 @@ export function SimpleHnmoView({
     try {
       if (pendingAction.kind === 'pair') {
         setNeedsGoogleHost(false);
-        const pairResult = await api.pairHnmo(
+        await api.pairHnmo(
           selectedInstance.id,
           {
             bridgeBaseUrl: pendingAction.bridgeBaseUrl,
@@ -297,9 +296,6 @@ export function SimpleHnmoView({
           },
           proof,
         );
-        if (pairResult.recoveryKey) {
-          setOneTimeRecoveryKey(pairResult.recoveryKey);
-        }
         setPairingCode('');
         setBanner(
           bi(
@@ -425,29 +421,6 @@ export function SimpleHnmoView({
     }
   };
 
-  const handleConfirmRecoveryKey = async () => {
-    if (!selectedInstance) return;
-    setEncBackupBusy(true);
-    setError(null);
-    try {
-      await api.updateEncryptedHnmoBackupConfig(selectedInstance.id, {
-        recoveryKeyConfirmed: true,
-      });
-      setOneTimeRecoveryKey(null);
-      setBanner(
-        bi(
-          'Đã xác nhận bạn đã lưu khóa khôi phục.',
-          'Confirmed recovery key has been saved.',
-        ),
-      );
-      await onRefreshLinks();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setEncBackupBusy(false);
-    }
-  };
-
   const handleToggleNightlyEncryptedBackup = async () => {
     if (!selectedInstance || !selectedLink) return;
     const next = !(selectedLink.encryptedBackup?.nightlyEnabled ?? true);
@@ -487,39 +460,6 @@ export function SimpleHnmoView({
       />
 
       {banner && <div className="sm-safe-note">✓ {banner}</div>}
-      {oneTimeRecoveryKey && selectedInstance && (
-        <section className="sm-card" role="alert">
-          <strong style={{ fontSize: 15 }}>
-            🔐 {bi('Khóa khôi phục sao lưu (chỉ hiện 1 lần)', 'One-Time Backup Recovery Key')}
-          </strong>
-          <p className="dktx-hint" style={{ margin: '4px 0' }}>
-            {bi(
-              'Khóa này không được lưu trên máy nhận. Hãy sao chép và cất giữ an toàn ngay bây giờ để khôi phục bản sao lưu mã hóa.',
-              'This key is never stored on the receiving server. Copy and save it safely now to restore encrypted backups.',
-            )}
-          </p>
-          <div className="dktx-mono" style={{ padding: 10, borderRadius: 8, background: 'var(--bg-input)', wordBreak: 'break-all' }}>
-            {oneTimeRecoveryKey}
-          </div>
-          <div className="sm-btn-grid-2" style={{ marginTop: 8 }}>
-            <button
-              type="button"
-              className="sm-btn"
-              onClick={() => void navigator.clipboard?.writeText(oneTimeRecoveryKey)}
-            >
-              📋 {bi('Sao chép khóa', 'Copy key')}
-            </button>
-            <button
-              type="button"
-              className="sm-btn sm-btn-primary"
-              disabled={encBackupBusy}
-              onClick={() => void handleConfirmRecoveryKey()}
-            >
-              ✓ {bi('Tôi đã lưu khóa này', 'I saved this key')}
-            </button>
-          </div>
-        </section>
-      )}
       {needsGoogleHost ? (
         <section className="sm-card" role="alert">
           <div style={{ fontWeight: 700, fontSize: 15 }}>
@@ -1097,8 +1037,8 @@ export function SimpleHnmoView({
                     </strong>{' '}
                     · {selectedLink.encryptedBackup?.retainedCount ?? 0}/7 ·{' '}
                     {selectedLink.encryptedBackup?.recoveryKeyConfirmedAt
-                      ? bi('✓ Đã xác nhận khóa khôi phục', '✓ Recovery key confirmed')
-                      : bi('⚠ Chưa xác nhận khóa khôi phục', '⚠ Recovery key not confirmed')}
+                      ? bi('✓ HNMO báo đã lưu khóa khôi phục', '✓ HNMO reports recovery key saved')
+                      : bi('⚠ Hãy lưu khóa khôi phục trong HNMO trên máy chủ đó', '⚠ Save the recovery key in HNMO on that computer')}
                   </div>
                   {selectedLink.encryptedBackup?.lastError && (
                     <div className="dktx-alert-banner dktx-alert-warning">

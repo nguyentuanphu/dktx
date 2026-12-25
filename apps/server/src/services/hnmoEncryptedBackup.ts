@@ -1,63 +1,46 @@
-import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, rename, rm } from 'node:fs/promises';
+import { mkdir, rename, rm, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { HnmoEncryptedBackupEntry } from '@dktx/shared';
 import type { DktxRepositories } from '../db/repositories.js';
 import type { HnmoBridgeClient, HnmoBridgeTarget } from './hnmoBridge.js';
 
 export const MAX_RETAINED_ENCRYPTED_BACKUPS = 7;
 export const NIGHTLY_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const ENC_MAGIC_HEADER = Buffer.from('HNMO-ENC-V1\n', 'utf8');
+export const BASE_FAILURE_BACKOFF_MS = 60 * 60 * 1000; // 1 hour minimum
+export const MIN_FREE_SPACE_MARGIN_BYTES = 64 * 1024 * 1024; // 64 MiB headroom
+
+const inFlightByInstance = new Set<string>();
+let filenameCounter = 0;
 
 /**
- * Ensures the encrypted backup filename never exposes the host or instance name.
+ * Generates a unique, host-anonymous `.enc` filename chosen strictly by HVR.
  */
-export function sanitizeAnonymousBackupFilename(
-  rawFileName: string | null | undefined,
-  hostNames: Array<string | null | undefined> = [],
-  createdUtc: string = new Date().toISOString(),
-): string {
-  const compactTs = createdUtc.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z').replace(/[^0-9A-Za-z]/g, '');
-  const fallback = `hnmo-enc-${compactTs || Date.now()}-${randomBytes(3).toString('hex')}.enc`;
-  const trimmed = typeof rawFileName === 'string' ? rawFileName.trim() : '';
-  if (!trimmed || !/^[a-zA-Z0-9._-]+\.enc$/.test(trimmed)) {
-    return fallback;
-  }
-  const lower = trimmed.toLowerCase();
-  for (const host of hostNames) {
-    const cleanHost = typeof host === 'string' ? host.trim().toLowerCase() : '';
-    if (cleanHost.length >= 2 && lower.includes(cleanHost)) {
-      return fallback;
-    }
-  }
-  return trimmed;
+export function generateEncryptedBackupFilename(createdUtc: string = new Date().toISOString()): string {
+  filenameCounter = (filenameCounter + 1) % 1_000_000;
+  const compactTs = createdUtc
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z')
+    .replace(/[^0-9A-Za-z]/g, '');
+  const seq = String(filenameCounter).padStart(4, '0');
+  return `hnmo-enc-${compactTs || Date.now()}-${seq}-${randomBytes(4).toString('hex')}.enc`;
 }
 
 /**
- * Decrypts a `HNMO-ENC-V1` encrypted backup buffer using ONLY the owner's recovery key.
+ * Computes exponential failure backoff (>= 1h, capped at 24h).
  */
-export function decryptHnmoEncryptedPayload(
-  encryptedBuffer: Buffer,
-  recoveryKey: string,
-): Buffer {
-  const minLength = ENC_MAGIC_HEADER.byteLength + 12 + 16;
-  if (
-    encryptedBuffer.byteLength < minLength ||
-    !encryptedBuffer.subarray(0, ENC_MAGIC_HEADER.byteLength).equals(ENC_MAGIC_HEADER)
-  ) {
-    throw new Error('Invalid HNMO-ENC-V1 encrypted backup header.');
-  }
-  const ivStart = ENC_MAGIC_HEADER.byteLength;
-  const tagStart = ivStart + 12;
-  const dataStart = tagStart + 16;
-  const iv = encryptedBuffer.subarray(ivStart, tagStart);
-  const tag = encryptedBuffer.subarray(tagStart, dataStart);
-  const ciphertext = encryptedBuffer.subarray(dataStart);
-  const key = createHash('sha256').update(recoveryKey, 'utf8').digest();
-  const decipher = createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+export function computeEncryptedBackupBackoffMs(consecutiveFailures: number): number {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 0) return 0;
+  const exponent = Math.min(5, Math.floor(consecutiveFailures) - 1);
+  return Math.min(NIGHTLY_BACKUP_INTERVAL_MS, BASE_FAILURE_BACKOFF_MS * 2 ** exponent);
+}
+
+export async function getAvailableDiskBytes(dirPath: string): Promise<number> {
+  const stats = await statfs(dirPath);
+  return Number(stats.bavail) * Number(stats.bsize);
 }
 
 export interface ExportEncryptedBackupParams {
@@ -73,64 +56,97 @@ export interface ExportEncryptedBackupParams {
     | 'getLinkByInstanceId'
   >;
   backupsRootDir: string;
-  hostNames?: Array<string | null | undefined>;
   keyId?: string;
+  idleTimeoutMs?: number;
   maxRetained?: number;
+  getFreeSpaceBytes?: (dirPath: string) => Promise<number>;
 }
 
 /**
- * Pulls a pre-encrypted archive stream from HNMO Bridge, verifies its SHA-256,
- * saves it under `backupsRootDir/<instanceId>/`, and prunes older copies beyond `maxRetained` (default 7).
- * The encryption key never touches this server.
+ * Pulls an opaque pre-encrypted archive stream from HNMO Bridge using `pipeline`,
+ * verifies free disk space, exact byte length, and SHA-256 before committing or
+ * pruning older copies beyond `maxRetained` (default 7).
  */
 export async function exportAndStoreEncryptedBackup(
   params: ExportEncryptedBackupParams,
 ): Promise<{ entry: HnmoEncryptedBackupEntry; prunedCount: number }> {
+  if (inFlightByInstance.has(params.instanceId)) {
+    throw new Error('An encrypted backup is already running for this server.');
+  }
+  inFlightByInstance.add(params.instanceId);
+
   const maxRetained = Math.max(1, params.maxRetained ?? MAX_RETAINED_ENCRYPTED_BACKUPS);
   const safeInstanceDir = params.instanceId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const instanceDir = join(params.backupsRootDir, safeInstanceDir);
-  await mkdir(instanceDir, { recursive: true, mode: 0o700 });
-
-  const linkBefore = params.hnmoLinks.getLinkByInstanceId(params.instanceId);
-  const effectiveKeyId = params.keyId ?? linkBefore?.encryptedBackup?.keyId ?? undefined;
-
-  const opened = await params.hnmoBridge.openEncryptedBackupStream(params.target, {
-    keyId: effectiveKeyId,
-  });
-
-  const fileName = sanitizeAnonymousBackupFilename(
-    opened.fileName,
-    params.hostNames ?? [],
-    opened.createdUtc,
-  );
-  const finalPath = join(instanceDir, fileName);
-  const tmpPath = `${finalPath}.tmp-${randomBytes(4).toString('hex')}`;
-
-  const hash = createHash('sha256');
-  let sizeBytes = 0;
+  let tmpPath = '';
 
   try {
-    const out = createWriteStream(tmpPath, { mode: 0o600 });
-    await new Promise<void>((resolve, reject) => {
-      out.on('error', reject);
-      opened.stream.on('error', reject);
-      opened.stream.on('data', (chunk: Buffer | Uint8Array) => {
+    await mkdir(instanceDir, { recursive: true, mode: 0o700 });
+
+    const linkBefore = params.hnmoLinks.getLinkByInstanceId(params.instanceId);
+    const effectiveKeyId = params.keyId ?? linkBefore?.encryptedBackup?.keyId ?? undefined;
+
+    const opened = await params.hnmoBridge.openEncryptedBackupStream(params.target, {
+      keyId: effectiveKeyId,
+      idleTimeoutMs: params.idleTimeoutMs,
+    });
+
+    if (!opened.sha256 || !/^[0-9a-f]{64}$/.test(opened.sha256)) {
+      opened.abort();
+      throw new Error('Refusing encrypted backup without a valid x-backup-sha256 checksum.');
+    }
+    if (!Number.isInteger(opened.contentLength) || opened.contentLength < 0) {
+      opened.abort();
+      throw new Error('Refusing encrypted backup without a valid x-backup-size-bytes header.');
+    }
+
+    const freeBytesFn = params.getFreeSpaceBytes ?? getAvailableDiskBytes;
+    const freeBytes = await freeBytesFn(instanceDir);
+    const requiredBytes = opened.contentLength + MIN_FREE_SPACE_MARGIN_BYTES;
+    if (freeBytes < requiredBytes) {
+      opened.abort();
+      throw new Error(
+        'Not enough free disk space on this machine to save the encrypted backup.',
+      );
+    }
+
+    const fileName = generateEncryptedBackupFilename(opened.createdUtc);
+    const finalPath = join(instanceDir, fileName);
+    tmpPath = `${finalPath}.tmp-${randomBytes(4).toString('hex')}`;
+
+    const hash = createHash('sha256');
+    let sizeBytes = 0;
+
+    const meterTransform = new Transform({
+      transform(chunk, _encoding, callback) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         hash.update(buf);
         sizeBytes += buf.byteLength;
-      });
-      opened.stream.pipe(out);
-      out.on('finish', resolve);
+        callback(null, buf);
+      },
     });
 
+    await pipeline(
+      opened.stream,
+      meterTransform,
+      createWriteStream(tmpPath, { mode: 0o600 }),
+    );
+
+    if (sizeBytes !== opened.contentLength) {
+      throw new Error(
+        `Encrypted backup size mismatch (expected ${opened.contentLength} bytes, got ${sizeBytes}).`,
+      );
+    }
+
     const computedSha = hash.digest('hex');
-    if (opened.sha256 && computedSha !== opened.sha256.toLowerCase()) {
+    if (computedSha !== opened.sha256.toLowerCase()) {
       throw new Error(
         `Encrypted backup SHA-256 mismatch (expected ${opened.sha256}, got ${computedSha}).`,
       );
     }
 
     await rename(tmpPath, finalPath);
+    tmpPath = '';
 
     const entry = params.hnmoLinks.addEncryptedBackupRecord({
       instanceId: params.instanceId,
@@ -148,6 +164,7 @@ export async function exportAndStoreEncryptedBackup(
       error: null,
     });
 
+    // Prune ONLY after the new copy has been verified and committed.
     const all = params.hnmoLinks.listEncryptedBackups(params.instanceId);
     let prunedCount = 0;
     for (const stale of all.slice(maxRetained)) {
@@ -158,16 +175,20 @@ export async function exportAndStoreEncryptedBackup(
 
     return { entry, prunedCount };
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => {});
+    if (tmpPath) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
     const msg = err instanceof Error ? err.message : String(err);
     params.hnmoLinks.recordEncryptedBackupResult(params.instanceId, { error: msg });
     throw err;
+  } finally {
+    inFlightByInstance.delete(params.instanceId);
   }
 }
 
 /**
- * Runs nightly encrypted backups for every paired, enabled link whose `nightlyEnabled`
- * flag is on and whose last encrypted copy is missing or >= 24h old.
+ * Runs nightly encrypted backups beside sync (one at a time per server),
+ * honoring >= 1h exponential backoff after failures and 24h cadence after success.
  */
 export async function runNightlyEncryptedBackupsIfDue(params: {
   hnmoBridge: Pick<HnmoBridgeClient, 'openEncryptedBackupStream'>;
@@ -184,6 +205,16 @@ export async function runNightlyEncryptedBackupsIfDue(params: {
   for (const link of links) {
     if (!link.enabled || !link.hasPairedDevice || link.rePairRequired) continue;
     if (!link.encryptedBackup?.nightlyEnabled) continue;
+    if (inFlightByInstance.has(link.instanceId)) continue;
+
+    const failures = link.encryptedBackup.consecutiveFailures ?? 0;
+    if (failures > 0 && link.encryptedBackup.lastAttemptAt) {
+      const lastAttemptMs = Date.parse(link.encryptedBackup.lastAttemptAt);
+      const backoffMs = computeEncryptedBackupBackoffMs(failures);
+      if (Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < backoffMs) {
+        continue;
+      }
+    }
 
     const lastAt = link.encryptedBackup.lastBackupAt
       ? Date.parse(link.encryptedBackup.lastBackupAt)
@@ -209,7 +240,6 @@ export async function runNightlyEncryptedBackupsIfDue(params: {
         hnmoBridge: params.hnmoBridge,
         hnmoLinks: params.hnmoLinks,
         backupsRootDir: params.backupsRootDir,
-        hostNames: inst ? [inst.displayName, inst.tailscaleHostname] : [],
       });
       results.push({ instanceId: link.instanceId, ok: true });
     } catch (err) {

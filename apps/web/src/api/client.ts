@@ -1203,8 +1203,8 @@ export function createApiClient(options: ApiClientOptions = {}) {
     ): Promise<{
       link: HnmoLinkSummary;
       device?: unknown;
-      recoveryKey?: string | null;
       backupKeyId?: string | null;
+      backupKeySaved?: boolean;
     }> {
       const { data } = await request<unknown>(`/api/hnmo/${encodeURIComponent(instanceId)}/pair`, {
         method: 'POST',
@@ -1214,8 +1214,8 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return {
         link: (rec?.link as HnmoLinkSummary) ?? (data as HnmoLinkSummary),
         device: rec?.device,
-        recoveryKey: typeof rec?.recoveryKey === 'string' ? rec.recoveryKey : null,
         backupKeyId: typeof rec?.backupKeyId === 'string' ? rec.backupKeyId : null,
+        backupKeySaved: typeof rec?.backupKeySaved === 'boolean' ? rec.backupKeySaved : undefined,
       };
     },
 

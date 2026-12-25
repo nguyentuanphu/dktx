@@ -442,6 +442,12 @@ export function initSchema(db: DatabaseSync): void {
   if (!hnmoLinkCols.has('last_encrypted_backup_error')) {
     db.exec('ALTER TABLE hnmo_links ADD COLUMN last_encrypted_backup_error TEXT;');
   }
+  if (!hnmoLinkCols.has('last_encrypted_backup_attempt_at')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN last_encrypted_backup_attempt_at TEXT;');
+  }
+  if (!hnmoLinkCols.has('encrypted_backup_failures')) {
+    db.exec('ALTER TABLE hnmo_links ADD COLUMN encrypted_backup_failures INTEGER NOT NULL DEFAULT 0;');
+  }
 
   if ((encCol && encCol.notnull === 1) || !hasExpires) {
     checkpointWalTruncate(db);

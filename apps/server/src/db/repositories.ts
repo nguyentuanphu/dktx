@@ -2413,6 +2413,8 @@ export class HnmoLinksRepository {
         recoveryKeyConfirmedAt: asNullableString(row.backup_key_confirmed_at),
         lastBackupAt: asNullableString(row.last_encrypted_backup_at),
         lastBackupSha256: asNullableString(row.last_encrypted_backup_sha256),
+        lastAttemptAt: asNullableString(row.last_encrypted_backup_attempt_at),
+        consecutiveFailures: Number(row.encrypted_backup_failures ?? 0),
         lastError: asNullableString(row.last_encrypted_backup_error),
         retainedCount: Number(row.retained_count ?? 0),
         maxRetained: 7,
@@ -2581,7 +2583,9 @@ export class HnmoLinksRepository {
                 paired_device_id, paired_device_name, paired_role, auth_mode,
                 enabled, last_polled_at, last_status_json, last_error,
                 nightly_backup_enabled, backup_key_id, backup_key_confirmed_at,
-                last_encrypted_backup_at, last_encrypted_backup_sha256, last_encrypted_backup_error,
+                last_encrypted_backup_at, last_encrypted_backup_sha256,
+                last_encrypted_backup_attempt_at, encrypted_backup_failures,
+                last_encrypted_backup_error,
                 (SELECT COUNT(*) FROM hnmo_encrypted_backups b WHERE b.instance_id = hnmo_links.instance_id) AS retained_count
          FROM hnmo_links
          WHERE instance_id = ?`,
@@ -2601,7 +2605,9 @@ export class HnmoLinksRepository {
                 paired_device_id, paired_device_name, paired_role, auth_mode,
                 enabled, last_polled_at, last_status_json, last_error,
                 nightly_backup_enabled, backup_key_id, backup_key_confirmed_at,
-                last_encrypted_backup_at, last_encrypted_backup_sha256, last_encrypted_backup_error,
+                last_encrypted_backup_at, last_encrypted_backup_sha256,
+                last_encrypted_backup_attempt_at, encrypted_backup_failures,
+                last_encrypted_backup_error,
                 (SELECT COUNT(*) FROM hnmo_encrypted_backups b WHERE b.instance_id = hnmo_links.instance_id) AS retained_count
          FROM hnmo_links
          ORDER BY created_at ASC`,
@@ -2723,14 +2729,18 @@ export class HnmoLinksRepository {
       lastBackupAt?: string;
       sha256?: string | null;
       error?: string | null;
+      attemptAt?: string;
     },
   ): void {
-    const now = new Date().toISOString();
+    const now = input.attemptAt ?? new Date().toISOString();
+    const hasError = typeof input.error === 'string' && input.error.length > 0;
     this.db
       .prepare(
         `UPDATE hnmo_links
          SET last_encrypted_backup_at = COALESCE(?, last_encrypted_backup_at),
              last_encrypted_backup_sha256 = COALESCE(?, last_encrypted_backup_sha256),
+             last_encrypted_backup_attempt_at = ?,
+             encrypted_backup_failures = CASE WHEN ? THEN COALESCE(encrypted_backup_failures, 0) + 1 ELSE 0 END,
              last_encrypted_backup_error = ?,
              updated_at = ?
          WHERE instance_id = ?`,
@@ -2738,6 +2748,8 @@ export class HnmoLinksRepository {
       .run(
         input.lastBackupAt ?? null,
         input.sha256 ?? null,
+        now,
+        hasError ? 1 : 0,
         input.error ?? null,
         now,
         instanceId,

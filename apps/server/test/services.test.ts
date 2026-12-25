@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import net from 'node:net';
@@ -34,10 +34,23 @@ import {
   HnmoBridgeError,
 } from '../src/services/hnmoBridge.js';
 import {
-  decryptHnmoEncryptedPayload,
   exportAndStoreEncryptedBackup,
   runNightlyEncryptedBackupsIfDue,
 } from '../src/services/hnmoEncryptedBackup.js';
+
+function decryptHnmoEncryptedPayloadForTest(
+  encryptedBuffer: Buffer,
+  recoveryKey: string,
+): Buffer {
+  const magic = Buffer.from('HNMO-ENC-V1\n', 'utf8');
+  const iv = encryptedBuffer.subarray(magic.byteLength, magic.byteLength + 12);
+  const tag = encryptedBuffer.subarray(magic.byteLength + 12, magic.byteLength + 28);
+  const ciphertext = encryptedBuffer.subarray(magic.byteLength + 28);
+  const key = createHash('sha256').update(recoveryKey, 'utf8').digest();
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
 import { SafetyLockManager } from '../src/services/safetyLock.js';
 import { HelperSshTicketService } from '../src/services/helperTicket.js';
 import {
@@ -2052,7 +2065,6 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
         hnmoBridge: bridge,
         hnmoLinks: repos.hnmoLinks,
         backupsRootDir: tmpDir,
-        hostNames: [inst.displayName, inst.tailscaleHostname],
       });
       lastPruned = res.prunedCount;
     }
@@ -2076,30 +2088,134 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     assert.equal(diskBytes.toString('utf8').includes(recoveryKey), false);
 
     // Real restore test: decrypt stored .enc file using ONLY the recovery key
-    const restored = decryptHnmoEncryptedPayload(diskBytes, recoveryKey);
+    const restored = decryptHnmoEncryptedPayloadForTest(diskBytes, recoveryKey);
     assert.deepEqual(restored, originalPlaintext);
 
     // Wrong recovery key fails authentication tag check
-    assert.throws(() => decryptHnmoEncryptedPayload(diskBytes, 'WRONG-RECOVERY-KEY'));
+    assert.throws(() => decryptHnmoEncryptedPayloadForTest(diskBytes, 'WRONG-RECOVERY-KEY'));
 
-    // Nightly scheduler: skips before 24h, runs after 24h
-    const skipRes = await runNightlyEncryptedBackupsIfDue({
+    // Point 5: HNMO sending the same x-backup-filename twice must NOT overwrite older copy
+    const sameNameBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const buf = Buffer.from('opaque-enc-payload', 'utf8');
+        const sha = createHash('sha256').update(buf).digest('hex');
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'x-backup-filename': 'duplicate-name.enc',
+            'x-backup-sha256': sha,
+            'x-backup-size-bytes': String(buf.byteLength),
+            'x-backup-created-utc': '2026-12-25T02:00:00Z',
+          },
+        });
+      },
+    });
+    const dup1 = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      target,
+      hnmoBridge: sameNameBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+    });
+    const dup2 = await exportAndStoreEncryptedBackup({
+      instanceId: inst.id,
+      target,
+      hnmoBridge: sameNameBridge,
+      hnmoLinks: repos.hnmoLinks,
+      backupsRootDir: tmpDir,
+    });
+    assert.notEqual(dup1.entry.fileName, dup2.entry.fileName);
+
+    // Point 2: Missing x-backup-sha256 or wrong size is refused AND does NOT prune existing 7 copies
+    const badHeaderBridge = new HnmoBridgeClient({
+      fetchFn: async () =>
+        new Response(Buffer.from('bad', 'utf8'), {
+          status: 200,
+          headers: {
+            'x-backup-size-bytes': '3',
+            'x-backup-created-utc': '2026-12-25T02:05:00Z',
+          },
+        }),
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: badHeaderBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+        }),
+      /x-backup-sha256/i,
+    );
+    assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id).length, 7);
+
+    // Point 6: Insufficient free disk space is refused cleanly
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: sameNameBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+          getFreeSpaceBytes: async () => 1024,
+        }),
+      /not enough free disk space/i,
+    );
+
+    // Point 3: Stalled stream aborts after idleTimeoutMs instead of hanging forever
+    const stalledBridge = new HnmoBridgeClient({
+      fetchFn: async () => {
+        const stalledStream = new ReadableStream<Uint8Array>({
+          start() {
+            // Intentionally never enqueue or close
+          },
+        });
+        return new Response(stalledStream, {
+          status: 200,
+          headers: {
+            'x-backup-sha256': 'a'.repeat(64),
+            'x-backup-size-bytes': '100',
+            'x-backup-created-utc': '2026-12-25T02:10:00Z',
+          },
+        });
+      },
+    });
+    await assert.rejects(
+      () =>
+        exportAndStoreEncryptedBackup({
+          instanceId: inst.id,
+          target,
+          hnmoBridge: stalledBridge,
+          hnmoLinks: repos.hnmoLinks,
+          backupsRootDir: tmpDir,
+          idleTimeoutMs: 80,
+        }),
+      /stalled/i,
+    );
+
+    // Point 4: Exponential backoff after failure (>= 1h) skips immediate retry and runs after 61m
+    const linkAfterFail = repos.hnmoLinks.getLinkByInstanceId(inst.id)!;
+    const failAtMs = Date.parse(linkAfterFail.encryptedBackup!.lastAttemptAt!);
+    const backoffSkip = await runNightlyEncryptedBackupsIfDue({
       hnmoBridge: bridge,
       hnmoLinks: repos.hnmoLinks,
       instances: repos.instances,
       oracleAccounts: repos.oracleAccounts,
       backupsRootDir: tmpDir,
-      nowMs: Date.UTC(2026, 11, 25, 2, 0, 0),
+      nowMs: failAtMs + 30 * 60 * 1000,
     });
-    assert.equal(skipRes.length, 0);
+    assert.equal(backoffSkip.length, 0);
 
+    // Nightly scheduler: skips before 24h after success, runs after 24h
     const dueRes = await runNightlyEncryptedBackupsIfDue({
       hnmoBridge: bridge,
       hnmoLinks: repos.hnmoLinks,
       instances: repos.instances,
       oracleAccounts: repos.oracleAccounts,
       backupsRootDir: tmpDir,
-      nowMs: Date.UTC(2026, 11, 26, 3, 0, 0),
+      nowMs: Math.max(failAtMs + 25 * 60 * 60 * 1000, Date.UTC(2026, 11, 27, 3, 0, 0)),
     });
     assert.equal(dueRes.length, 1);
     assert.equal(dueRes[0]?.ok, true);

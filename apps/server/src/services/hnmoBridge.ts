@@ -1075,8 +1075,8 @@ export class HnmoBridgeClient {
         role: 'Administrator',
         token: `mock-bearer-${code.toLowerCase()}`,
         createdUtc: new Date().toISOString(),
-        recoveryKey: `HNMO-REC-MOCK-${code.toUpperCase()}`,
         backupKeyId: 'mock-key-1',
+        backupKeySaved: true,
       };
     }
 
@@ -1128,11 +1128,11 @@ export class HnmoBridgeClient {
         typeof rec.createdUtc === 'string' && rec.createdUtc.trim()
           ? rec.createdUtc
           : new Date().toISOString(),
-      ...(typeof rec.recoveryKey === 'string' && rec.recoveryKey.trim()
-        ? { recoveryKey: rec.recoveryKey.trim() }
-        : {}),
       ...(typeof rec.backupKeyId === 'string' && rec.backupKeyId.trim()
         ? { backupKeyId: rec.backupKeyId.trim() }
+        : {}),
+      ...(typeof rec.backupKeySaved === 'boolean'
+        ? { backupKeySaved: rec.backupKeySaved }
         : {}),
     };
   }
@@ -2074,15 +2074,15 @@ export class HnmoBridgeClient {
    */
   async openEncryptedBackupStream(
     target: HnmoBridgeTarget,
-    opts: { keyId?: string } = {},
+    opts: { keyId?: string; idleTimeoutMs?: number } = {},
     abortSignal?: AbortSignal,
   ): Promise<{
     stream: Readable;
-    fileName: string;
-    sha256: string | null;
-    contentLength: number | null;
+    sha256: string;
+    contentLength: number;
     createdUtc: string;
     keyId: string | null;
+    abort: () => void;
   }> {
     const path = '/api/control/v2/backups/encrypted-export';
     const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
@@ -2092,7 +2092,6 @@ export class HnmoBridgeClient {
     }
     const useMock = !this.customFetch && (target.mockMode ?? this.defaultMockMode);
     const nowIso = new Date().toISOString();
-    const compactTs = nowIso.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 
     if (useMock) {
       const keyMaterial = createHash('sha256')
@@ -2113,14 +2112,14 @@ export class HnmoBridgeClient {
         ciphertext,
       ]);
       const sha256 = createHash('sha256').update(encryptedBuf).digest('hex');
-      const fileName = `hnmo-enc-${compactTs}-${randomBytes(3).toString('hex')}.enc`;
+      const stream = Readable.from([encryptedBuf]);
       return {
-        stream: Readable.from([encryptedBuf]),
-        fileName,
+        stream,
         sha256,
         contentLength: encryptedBuf.byteLength,
         createdUtc: nowIso,
         keyId: opts.keyId ?? 'mock-key-1',
+        abort: () => stream.destroy(),
       };
     }
 
@@ -2134,8 +2133,8 @@ export class HnmoBridgeClient {
       }
     }
 
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    timer.unref?.();
+    const headerTimer = setTimeout(() => controller.abort(), this.timeoutMs);
+    headerTimer.unref?.();
 
     try {
       const fetchImpl = this.customFetch ?? fetch;
@@ -2173,33 +2172,107 @@ export class HnmoBridgeClient {
         );
       }
 
-      const headerName = response.headers.get('x-backup-filename')?.trim() ?? '';
-      const cleanHeaderName = headerName.replace(/[^a-zA-Z0-9._-]/g, '');
-      const fileName =
-        cleanHeaderName && cleanHeaderName.endsWith('.enc')
-          ? cleanHeaderName
-          : `hnmo-enc-${compactTs}-${randomBytes(3).toString('hex')}.enc`;
-      const sha256Header = response.headers.get('x-backup-sha256')?.trim().toLowerCase() ?? null;
-      const sizeHeader = response.headers.get('x-backup-size-bytes')?.trim() ?? '';
-      const contentLength =
-        /^\d+$/.test(sizeHeader) ? Number(sizeHeader) : null;
-      const createdUtc =
-        response.headers.get('x-backup-created-utc')?.trim() || nowIso;
+      const sha256Header = response.headers.get('x-backup-sha256')?.trim().toLowerCase() ?? '';
+      if (!/^[0-9a-f]{64}$/.test(sha256Header)) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response is missing a valid x-backup-sha256 header.',
+          path,
+          response.status,
+        );
+      }
 
-      const stream = Readable.fromWeb(
-        response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
-      );
+      const sizeHeader = response.headers.get('x-backup-size-bytes')?.trim() ?? '';
+      if (!/^\d+$/.test(sizeHeader)) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response is missing a valid x-backup-size-bytes header.',
+          path,
+          response.status,
+        );
+      }
+      const contentLength = Number(sizeHeader);
+
+      const createdHeader = response.headers.get('x-backup-created-utc')?.trim() ?? '';
+      if (!createdHeader || !Number.isFinite(Date.parse(createdHeader))) {
+        await response.body.cancel().catch(() => {});
+        throw new HnmoBridgeError(
+          'INVALID_RESPONSE',
+          'HNMO encrypted-export response is missing a valid x-backup-created-utc header.',
+          path,
+          response.status,
+        );
+      }
+
+      const idleTimeoutMs = Math.max(50, opts.idleTimeoutMs ?? 60_000);
+      const reader = response.body.getReader();
+      let reading = false;
+      let closed = false;
+
+      const stream = new Readable({
+        read() {
+          if (reading || closed) return;
+          reading = true;
+          let idleTimer: NodeJS.Timeout | null = setTimeout(() => {
+            closed = true;
+            controller.abort();
+            void reader.cancel().catch(() => {});
+            stream.destroy(new Error(`Encrypted backup stream stalled (no data for ${idleTimeoutMs}ms).`));
+          }, idleTimeoutMs);
+          idleTimer.unref?.();
+
+          reader.read().then(
+            ({ value, done }) => {
+              if (idleTimer) {
+                clearTimeout(idleTimer);
+                idleTimer = null;
+              }
+              reading = false;
+              if (closed) return;
+              if (done) {
+                closed = true;
+                stream.push(null);
+              } else {
+                stream.push(Buffer.from(value));
+              }
+            },
+            (err) => {
+              if (idleTimer) {
+                clearTimeout(idleTimer);
+                idleTimer = null;
+              }
+              reading = false;
+              if (!closed) {
+                closed = true;
+                stream.destroy(err instanceof Error ? err : new Error(String(err)));
+              }
+            },
+          );
+        },
+        destroy(err, cb) {
+          closed = true;
+          controller.abort();
+          void reader.cancel().catch(() => {});
+          cb(err);
+        },
+      });
 
       return {
         stream,
-        fileName,
-        sha256: sha256Header && /^[0-9a-f]{64}$/.test(sha256Header) ? sha256Header : null,
+        sha256: sha256Header,
         contentLength,
-        createdUtc,
+        createdUtc: createdHeader,
         keyId: opts.keyId ?? null,
+        abort: () => {
+          closed = true;
+          controller.abort();
+          stream.destroy();
+        },
       };
     } finally {
-      clearTimeout(timer);
+      clearTimeout(headerTimer);
       if (abortSignal) {
         abortSignal.removeEventListener('abort', onExternalAbort);
       }

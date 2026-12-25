@@ -91,6 +91,7 @@ export class SyncWorker {
 
   private timer: NodeJS.Timeout | null = null;
   private allSyncInFlight: Promise<SyncAllResult> | null = null;
+  private nightlyBackupInFlight: Promise<unknown> | null = null;
   private readonly activeAccountSyncs = new Map<string, Promise<SyncAccountResult>>();
 
   constructor(
@@ -515,18 +516,24 @@ export class SyncWorker {
 
       if (
         this.backupsRootDir &&
+        !this.nightlyBackupInFlight &&
         'listLinks' in this.repos.hnmoLinks &&
         typeof this.repos.hnmoLinks.listLinks === 'function'
       ) {
-        await runNightlyEncryptedBackupsIfDue({
+        // Run beside sync without blocking syncAllEnabledAccounts or holding up other accounts.
+        this.nightlyBackupInFlight = runNightlyEncryptedBackupsIfDue({
           hnmoBridge: this.hnmoBridge,
           hnmoLinks: this.repos.hnmoLinks as DktxRepositories['hnmoLinks'],
           instances: this.repos.instances,
           oracleAccounts: this.repos.oracleAccounts,
           backupsRootDir: this.backupsRootDir,
-        }).catch(() => {
-          // Nightly backup failures are isolated per link and recorded in last_encrypted_backup_error.
-        });
+        })
+          .catch(() => {
+            // Nightly backup failures are isolated per link and recorded with exponential backoff.
+          })
+          .finally(() => {
+            this.nightlyBackupInFlight = null;
+          });
       }
 
       return {
