@@ -170,6 +170,7 @@ export function AuditSecurityPage({
     pairingCode?: string;
   } | null>(null);
   const [showAdvancedDevices, setShowAdvancedDevices] = useState(false);
+  const [showAuditLog, setShowAuditLog] = useState(false);
 
   // Admin: User management & Google OAuth settings
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
@@ -1220,7 +1221,7 @@ export function AuditSecurityPage({
               gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
               gap: 12,
               marginBottom: 14,
-              alignItems: 'end',
+              alignItems: 'start',
             }}
           >
             <div className="dktx-field">
@@ -1239,11 +1240,10 @@ export function AuditSecurityPage({
 
             <SafeSecretInput
               id="new-user-pass"
-              label="Initial Password (min 12 chars)"
+              label="Initial Password"
               value={newUserPassword}
               onChange={setNewUserPassword}
-              placeholder="Strong password (3+ classes)"
-              securityHint="Never reuse personal passwords"
+              placeholder="Min 12 chars (3+ classes)"
             />
 
             <div className="dktx-field">
@@ -1500,9 +1500,18 @@ export function AuditSecurityPage({
               >
                 {verifyingChain ? 'Verifying…' : 'Verify Hash Chain'}
               </button>
+              <button
+                type="button"
+                className="dktx-btn dktx-btn-secondary dktx-btn-sm"
+                onClick={() => setShowAuditLog((v) => !v)}
+              >
+                {showAuditLog ? 'Thu gọn ▴ / Collapse ▴' : 'Hiện nhật ký ▾ / Show Log ▾'}
+              </button>
             </div>
           </div>
 
+          {showAuditLog && (
+          <>
           <div
             style={{
               display: 'grid',
@@ -1644,6 +1653,8 @@ export function AuditSecurityPage({
               </button>
             </div>
           </div>
+          </>
+          )}
         </section>
       ) : (
         <section className="dktx-card" aria-label="Audit Log Access">
