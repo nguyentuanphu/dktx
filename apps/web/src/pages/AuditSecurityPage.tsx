@@ -1001,7 +1001,9 @@ export function AuditSecurityPage({
             className="dktx-btn dktx-btn-secondary dktx-btn-sm"
             onClick={() => setShowAdvancedDevices((v) => !v)}
           >
-            {showAdvancedDevices ? 'Hide Advanced Device Pairing ▴' : 'Show Advanced Device Pairing ▾'}
+            {showAdvancedDevices
+              ? 'Ẩn ghép nối thiết bị nâng cao ▴ / Hide Advanced Device Pairing ▴'
+              : 'Hiện ghép nối thiết bị nâng cao ▾ / Show Advanced Device Pairing ▾'}
           </button>
         </div>
       )}

@@ -13,6 +13,7 @@ import {
 import { ApiError, api } from '../api/client';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { buildOciIamPolicySnippets } from '../utils/dashboardFilters';
+import { parseOciDefaultConfigPaste } from '../utils/ociConfigPaste';
 import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { MonitoredRegionsPicker, OciRegionSelect } from './OciRegionSelect';
@@ -175,17 +176,21 @@ export function SimpleOracleWizard({
   }, [safeGroupName]);
 
   const handleOciConfigPaste = (raw: string) => {
-    setOciConfigPaste(raw);
-    const lines = raw.split(/\r?\n/);
-    for (const line of lines) {
-      const m = line.match(/^\s*([a-zA-Z0-9_]+)\s*=\s*(.+?)\s*$/);
-      if (!m) continue;
-      const k = m[1].toLowerCase();
-      const v = m[2].trim();
-      if (k === 'tenancy' && v.startsWith('ocid1.')) setTenancyOcid(v);
-      else if (k === 'user' && v.startsWith('ocid1.')) setUserOcid(v);
-      else if (k === 'region' && v) setHomeRegion(v);
+    const parsed = parseOciDefaultConfigPaste(raw);
+    if (parsed.rejectedPrivateKey) {
+      setOciConfigPaste('');
+      setError(
+        bi(
+          'Không cần dán khóa bí mật (PRIVATE KEY) vào đây — HVR tự tạo và giữ kín khóa bí mật bên trong app.',
+          'Private keys are not needed here — HVR generates and locks the private key internally.',
+        ),
+      );
+      return;
     }
+    setOciConfigPaste(parsed.sanitizedText);
+    if (parsed.tenancyOcid) setTenancyOcid(parsed.tenancyOcid);
+    if (parsed.userOcid) setUserOcid(parsed.userOcid);
+    if (parsed.homeRegion) setHomeRegion(parsed.homeRegion);
   };
 
   const handleGenerateKeyDirect = async () => {
@@ -712,6 +717,42 @@ export function SimpleOracleWizard({
               )}
             </div>
           </div>
+
+          <CollapsibleBlock
+            storageKey="oracle-step1-svg"
+            summary={bi('Minh họa vị trí bấm trên Oracle Cloud', 'Visual map: where to click on Oracle Cloud')}
+            defaultExpanded={false}
+          >
+            <div
+              style={{
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 12,
+                padding: 10,
+              }}
+            >
+              <svg viewBox="0 0 340 124" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+                <rect x="0" y="0" width="340" height="28" rx="6" fill="#18263d" stroke="#334c75" />
+                <rect x="10" y="9" width="76" height="10" rx="3" fill="#e11d48" opacity="0.85" />
+                <text x="14" y="17" fill="#fff" fontSize="7.5" fontFamily="sans-serif" fontWeight="bold">ORACLE Cloud</text>
+                <rect x="180" y="7" width="82" height="14" rx="4" fill="#1e3a8a" stroke="#60a5fa" />
+                <text x="186" y="17" fill="#dbeafe" fontSize="7.5" fontFamily="sans-serif">Khu vực (Region)</text>
+                <circle cx="322" cy="14" r="10" fill="#f59e0b" />
+                <text x="318" y="17" fill="#0b111b" fontSize="8.5" fontFamily="sans-serif" fontWeight="bold">👤</text>
+                <rect x="155" y="34" width="177" height="84" rx="8" fill="#131e31" stroke="#f59e0b" strokeWidth="1.4" />
+                <text x="166" y="51" fill="#fde68a" fontSize="9" fontFamily="sans-serif" fontWeight="bold">Menu Profile (góc phải trên)</text>
+                <rect x="164" y="59" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#3b82f6" />
+                <text x="171" y="73" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">1. Tenancy: ... → Lấy Tenancy OCID</text>
+                <rect x="164" y="87" width="159" height="22" rx="5" fill="#1d2f4d" stroke="#22c55e" />
+                <text x="171" y="101" fill="#ffffff" fontSize="8.5" fontFamily="sans-serif">2. User Settings → Lấy User OCID</text>
+                <rect x="10" y="38" width="136" height="76" rx="8" fill="#0f172a" stroke="#293852" />
+                <text x="18" y="57" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Bấm biểu tượng người</text>
+                <text x="24" y="70" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">ở góc trên bên phải.</text>
+                <text x="18" y="88" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">• Vào từng mục 1 và 2</text>
+                <text x="24" y="101" fill="#a6b4cb" fontSize="8.5" fontFamily="sans-serif">rồi bấm nút Copy OCID.</text>
+              </svg>
+            </div>
+          </CollapsibleBlock>
 
           <div className="dktx-field">
             <label className="dktx-label" htmlFor="sm-oci-paste">

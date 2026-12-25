@@ -445,7 +445,7 @@ internal sealed class PairingSettingsForm : Form
         Func<Task<(bool Ok, string Message)>>? onEraseLocalData = null)
     {
         _config = config;
-        Text = "HNMO VPS Remote (HVR) — Settings";
+        Text = "HNMO VPS Remote (HVR) — Settings / Cài đặt";
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -470,7 +470,7 @@ internal sealed class PairingSettingsForm : Form
 
         var endpointLabel = new Label
         {
-            Text = $"Local Helper Bridge: Ready on http://127.0.0.1:{listeningPort} (Auto-paired)",
+            Text = $"Local Helper Bridge: Ready on http://127.0.0.1:{listeningPort} (Auto-paired) / Đã sẵn sàng & tự ghép nối",
             AutoSize = true,
             Font = new Font(Font, FontStyle.Bold),
             Margin = new Padding(0, 0, 0, 10),
@@ -822,14 +822,14 @@ internal sealed class PairingSettingsForm : Form
         advancedPanel.Controls.Add(aclRow);
         advancedPanel.Controls.Add(eraseLocalBtn);
 
-        var toggleAdvancedBtn = TrayDialogs.MakeActionButton("Advanced Settings ▾");
+        var toggleAdvancedBtn = TrayDialogs.MakeActionButton("Advanced Settings ▾ / Cài đặt nâng cao ▾");
         toggleAdvancedBtn.Margin = new Padding(0);
         toggleAdvancedBtn.Click += (_, _) =>
         {
             advancedPanel.Visible = !advancedPanel.Visible;
             toggleAdvancedBtn.Text = advancedPanel.Visible
-                ? "Hide Advanced Settings ▴"
-                : "Advanced Settings ▾";
+                ? "Hide Advanced Settings ▴ / Ẩn cài đặt nâng cao ▴"
+                : "Advanced Settings ▾ / Cài đặt nâng cao ▾";
         };
 
         rightBtns.Controls.AddRange([closeBtn, saveBtn]);

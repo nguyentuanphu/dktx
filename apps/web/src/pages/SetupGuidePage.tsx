@@ -880,8 +880,8 @@ export function SetupGuidePage({
             onClick={() => setShowAdvancedAcl((v) => !v)}
           >
             {showAdvancedAcl
-              ? 'Hide Advanced Tailscale ACL (Mode T) ▴'
-              : 'Show Advanced Tailscale ACL (Mode T) ▾'}
+              ? 'Ẩn Tailscale ACL nâng cao (Mode T) ▴ / Hide Advanced Tailscale ACL (Mode T) ▴'
+              : 'Hiện Tailscale ACL nâng cao (Mode T) ▾ / Show Advanced Tailscale ACL (Mode T) ▾'}
           </button>
         </div>
       )}
