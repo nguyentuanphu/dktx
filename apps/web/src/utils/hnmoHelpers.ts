@@ -505,7 +505,7 @@ export function translateEncryptedBackupError(
       ? 'Không kết nối được tới máy chủ HNMO trong lúc sao lưu. HVR sẽ tự thử lại.'
       : 'Could not reach the HNMO server during backup. HVR will retry automatically.';
   }
-  return raw;
+  return vi ? 'Sao lưu chưa thành công. HVR sẽ thử lại.' : 'Backup did not complete. HVR will retry.';
 }
 
 /** Shortens a raw browser User-Agent string (e.g. "Mozilla/5.0 ...") into "Chrome trên Windows" / "Chrome on Windows". */

@@ -1408,6 +1408,19 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return data;
     },
 
+    getEncryptedHnmoBackupDownloadUrl(instanceId: string, backupId: string): string {
+      return `${baseUrl}/api/hnmo/${encodeURIComponent(instanceId)}/encrypted-backups/${encodeURIComponent(backupId)}/download`;
+    },
+
+    async listOrphanEncryptedBackups(): Promise<{
+      backups: Array<HnmoEncryptedBackupEntry & { instanceName?: string | null }>;
+    }> {
+      const { data } = await request<{
+        backups: Array<HnmoEncryptedBackupEntry & { instanceName?: string | null }>;
+      }>('/api/hnmo/encrypted-backups/orphans');
+      return data;
+    },
+
     async triggerEncryptedHnmoBackup(instanceId: string): Promise<{
       ok: boolean;
       entry: HnmoEncryptedBackupEntry;

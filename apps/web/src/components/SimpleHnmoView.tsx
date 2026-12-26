@@ -1868,6 +1868,14 @@ export function SimpleHnmoView({
                           )}
                         </div>
                       )}
+                      <details style={{ fontSize: 11.5 }}>
+                        <summary className="dktx-hint" style={{ cursor: 'pointer' }}>
+                          {bi('Chi tiết', 'Details')}
+                        </summary>
+                        <div className="dktx-hint dktx-mono" style={{ marginTop: 2, wordBreak: 'break-word' }}>
+                          {selectedLink.encryptedBackup.lastError}
+                        </div>
+                      </details>
                     </div>
                   )}
                   <div className="sm-btn-grid-2">
@@ -1902,14 +1910,77 @@ export function SimpleHnmoView({
                     </button>
                   </div>
                   {encBackups && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--dktx-border)',
+                          background: 'rgba(15, 23, 42, 0.35)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <strong style={{ fontSize: 12.5 }}>
+                          🔑 {bi('Khôi phục khi mất máy HNMO', 'Restore if the HNMO computer is lost')}
+                        </strong>
+                        <div className="dktx-hint">
+                          {bi('Khóa cần dùng:', 'Key needed:')}{' '}
+                          <span className="dktx-mono">
+                            {selectedLink.encryptedBackup?.keyId ||
+                              encBackups[0]?.keyId ||
+                              bi('Khóa khôi phục HNMO', 'HNMO recovery key')}
+                          </span>{' '}
+                          —{' '}
+                          {bi(
+                            'lưu trong mục Sao lưu của HNMO trên máy cũ hoặc bản sao lưu khóa offline của bạn (HVR không giữ khóa này).',
+                            'saved in HNMO Backup settings on the old host or your offline key copy (HVR never holds this key).',
+                          )}
+                        </div>
+                        <div className="dktx-hint">
+                          {bi(
+                            'Cách làm: tải file .enc bên dưới về máy mới → cài HNMO → chọn Khôi phục từ bản sao lưu mã hóa và nhập khóa.',
+                            'Steps: download an .enc file below to your new PC → install HNMO → choose Restore from encrypted backup and enter the key.',
+                          )}
+                        </div>
+                      </div>
                       {encBackups.length === 0 ? (
                         <div className="dktx-hint">{bi('Chưa có bản sao lưu mã hóa nào.', 'No encrypted copies yet.')}</div>
                       ) : (
                         encBackups.map((b) => (
-                          <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                            <span className="dktx-mono">{b.fileName}</span>
-                            <span className="dktx-hint">{formatShortTimestamp(b.createdUtc, lang)}</span>
+                          <div
+                            key={b.id}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                              padding: '6px 8px',
+                              borderRadius: 8,
+                              border: '1px solid var(--dktx-border)',
+                            }}
+                          >
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div className="dktx-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {b.fileName}
+                              </div>
+                              <div className="dktx-hint">
+                                {formatShortTimestamp(b.createdUtc, lang)} ·{' '}
+                                {(b.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+                                {b.keyId ? ` · ${bi('Khóa', 'Key')}: ${b.keyId}` : ''}
+                              </div>
+                            </div>
+                            {isAdmin && (
+                              <a
+                                href={api.getEncryptedHnmoBackupDownloadUrl(selectedInstance.id, b.id)}
+                                download={b.fileName}
+                                className="sm-chip-btn"
+                              >
+                                ⬇ {bi('Tải về', 'Download')}
+                              </a>
+                            )}
                           </div>
                         ))
                       )}
