@@ -1295,31 +1295,35 @@ export function SimpleHnmoView({
                 {(() => {
                   const connState = formatHnmoConnectionState(selectedLink, status, lang);
                   return (
-                    <div className="sm-stat-strip">
-                      <div className="sm-stat-box">
-                        <div className="sm-stat-label">{bi('Người chơi online', 'Players online')}</div>
-                        <div
-                          className="sm-stat-val"
-                          style={typeof status?.totalOnlinePlayers === 'number' ? undefined : { fontSize: 13.5 }}
-                        >
-                          {typeof status?.totalOnlinePlayers === 'number'
-                            ? status.totalOnlinePlayers
-                            : connState.shortLabel}
+                      <div className="sm-stat-strip">
+                        <div className="sm-stat-box">
+                          <div className="sm-stat-label">{bi('Người chơi online', 'Players online')}</div>
+                          <div
+                            className="sm-stat-val"
+                            style={connState.kind === 'ok' && typeof status?.totalOnlinePlayers === 'number' ? undefined : { fontSize: 13.5 }}
+                          >
+                            {connState.kind === 'ok' && typeof status?.totalOnlinePlayers === 'number'
+                              ? status.totalOnlinePlayers
+                              : connState.shortLabel}
+                          </div>
+                        </div>
+                        <div className="sm-stat-box">
+                          <div className="sm-stat-label">{bi('Phiên bản & Sao lưu', 'Version & Backup')}</div>
+                          <div className="sm-stat-val" style={{ fontSize: 13.5 }}>
+                            {status?.version || status?.lastBackupUtc
+                              ? (() => {
+                                  const ver = status?.version ? `v${status.version}` : bi('Chưa rõ bản', 'Version unknown');
+                                  const ts = status?.lastBackupUtc
+                                    ? formatShortTimestamp(status.lastBackupUtc)
+                                    : bi('Chưa có sao lưu', 'No backup yet');
+                                  return connState.kind === 'ok'
+                                    ? `${ver} · ${ts}`
+                                    : bi(`lần cuối biết được: ${ver} · ${ts}`, `last known: ${ver} · ${ts}`);
+                                })()
+                              : connState.shortLabel}
+                          </div>
                         </div>
                       </div>
-                      <div className="sm-stat-box">
-                        <div className="sm-stat-label">{bi('Phiên bản & Sao lưu', 'Version & Backup')}</div>
-                        <div className="sm-stat-val" style={{ fontSize: 13.5 }}>
-                          {status?.version || status?.lastBackupUtc
-                            ? `${status?.version ? `v${status.version}` : bi('Chưa rõ bản', 'Version unknown')} · ${
-                                status?.lastBackupUtc
-                                  ? formatShortTimestamp(status.lastBackupUtc)
-                                  : bi('Chưa có sao lưu', 'No backup yet')
-                              }`
-                            : connState.shortLabel}
-                        </div>
-                      </div>
-                    </div>
                   );
                 })()}
 
@@ -1358,13 +1362,14 @@ export function SimpleHnmoView({
                         </div>
                         {canSafe && !isOfflineOrStopped && !isUnknown && (
                           <div className="sm-realm-actions">
+                            {typeof info?.visible === 'boolean' && (
                             <button
                               type="button"
                               role="switch"
-                              aria-checked={info?.visible ?? true}
-                              className={`sm-switch-btn${(info?.visible ?? true) ? ' is-on' : ''}`}
+                              aria-checked={info.visible}
+                              className={`sm-switch-btn${info.visible ? ' is-on' : ''}`}
                               onClick={() => {
-                                const nextVisible = !(info?.visible ?? true);
+                                const nextVisible = !info.visible;
                                 setStepUpErr(null);
                                 setPendingAction({
                                   kind: 'command',
@@ -1385,8 +1390,9 @@ export function SimpleHnmoView({
                               <span className="sm-switch-track" aria-hidden="true">
                                 <span className="sm-switch-thumb" />
                               </span>
-                              <span>{(info?.visible ?? true) ? bi('Đang hiện', 'Shown') : bi('Đang ẩn', 'Hidden')}</span>
+                              <span>{info.visible ? bi('Đang hiện', 'Shown') : bi('Đang ẩn', 'Hidden')}</span>
                             </button>
+                            )}
                             {enabled && (
                               <button
                                 type="button"
@@ -1420,6 +1426,24 @@ export function SimpleHnmoView({
                 </div>
 
                 {/* Primary HNMO Actions */}
+                {(() => {
+                  const hnmoConn = formatHnmoConnectionState(selectedLink, status, lang);
+                  const actionsDisabled = hnmoConn.kind === 'stopped' || hnmoConn.kind === 'unreachable';
+                  if (!actionsDisabled) return null;
+                  return (
+                    <div className="dktx-hint" style={{ fontSize: 12.5 }}>
+                      {hnmoConn.kind === 'stopped'
+                        ? bi(
+                            'Các nút điều khiển đang tạm khóa vì HNMO đang tắt.',
+                            'Controls are disabled while HNMO is off.',
+                          )
+                        : bi(
+                            'Các nút điều khiển đang tạm khóa vì không kết nối được tới HNMO.',
+                            'Controls are disabled while HNMO is unreachable.',
+                          )}
+                    </div>
+                  );
+                })()}
                 <div className="sm-btn-grid-2">
                   {status?.adminUrl && (
                     <a
@@ -1435,6 +1459,10 @@ export function SimpleHnmoView({
                     <button
                       type="button"
                       className="sm-btn"
+                      disabled={(() => {
+                        const c = formatHnmoConnectionState(selectedLink, status, lang);
+                        return c.kind === 'stopped' || c.kind === 'unreachable';
+                      })()}
                       onClick={() => {
                         setStepUpErr(null);
                         setPendingAction({
@@ -1454,10 +1482,26 @@ export function SimpleHnmoView({
                 </div>
 
                 <div className="sm-btn-grid-2">
-                  <button type="button" className="sm-btn" onClick={() => void handleLoadPlayers()}>
+                  <button
+                    type="button"
+                    className="sm-btn"
+                    disabled={(() => {
+                      const c = formatHnmoConnectionState(selectedLink, status, lang);
+                      return c.kind === 'stopped' || c.kind === 'unreachable';
+                    })()}
+                    onClick={() => void handleLoadPlayers()}
+                  >
                     👥 {showPlayers ? bi('Ẩn người chơi', 'Hide players') : bi('Xem người chơi', 'View players')}
                   </button>
-                  <button type="button" className="sm-btn" onClick={() => void handleLoadBackups()}>
+                  <button
+                    type="button"
+                    className="sm-btn"
+                    disabled={(() => {
+                      const c = formatHnmoConnectionState(selectedLink, status, lang);
+                      return c.kind === 'stopped' || c.kind === 'unreachable';
+                    })()}
+                    onClick={() => void handleLoadBackups()}
+                  >
                     📦 {showBackups ? bi('Ẩn danh sách sao lưu', 'Hide backups') : bi('Danh sách sao lưu', 'Backups list')}
                   </button>
                 </div>
@@ -1539,7 +1583,11 @@ export function SimpleHnmoView({
                         disabled={
                           Boolean(hnmoUpdateInfo?.unsupported) ||
                           Boolean(hnmoUpdateInfo && !hnmoUpdateInfo.available) ||
-                          Boolean(hnmoUpdateProgress?.active && !hnmoUpdateProgress.done && !hnmoUpdateProgress.failed)
+                          Boolean(hnmoUpdateProgress?.active && !hnmoUpdateProgress.done && !hnmoUpdateProgress.failed) ||
+                          (() => {
+                            const c = formatHnmoConnectionState(selectedLink, status, lang);
+                            return c.kind === 'stopped' || c.kind === 'unreachable';
+                          })()
                         }
                         style={
                           hnmoUpdateInfo?.available && !hnmoUpdateInfo.unsupported
@@ -1605,6 +1653,10 @@ export function SimpleHnmoView({
                       <button
                         type="button"
                         className="sm-btn"
+                        disabled={(() => {
+                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          return c.kind === 'stopped' || c.kind === 'unreachable';
+                        })()}
                         onClick={() => {
                           setStepUpErr(null);
                           setPendingAction({
@@ -1637,7 +1689,13 @@ export function SimpleHnmoView({
                       <button
                         type="button"
                         className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-                        disabled={hnmoUpdateChecking}
+                        disabled={
+                          hnmoUpdateChecking ||
+                          (() => {
+                            const c = formatHnmoConnectionState(selectedLink, status, lang);
+                            return c.kind === 'stopped' || c.kind === 'unreachable';
+                          })()
+                        }
                         onClick={() => void runHnmoUpdateCheck(selectedInstance.id, true)}
                       >
                         ↻ {bi('Kiểm tra', 'Check')}
@@ -1712,6 +1770,10 @@ export function SimpleHnmoView({
                   <button
                     type="button"
                     className="sm-btn sm-btn-danger"
+                    disabled={(() => {
+                      const c = formatHnmoConnectionState(selectedLink, status, lang);
+                      return c.kind === 'stopped' || c.kind === 'unreachable';
+                    })()}
                     onClick={() => {
                       setStepUpErr(null);
                       setPendingAction({
@@ -1834,7 +1896,13 @@ export function SimpleHnmoView({
                     <button
                       type="button"
                       className="sm-btn"
-                      disabled={connCheckBusy}
+                      disabled={
+                        connCheckBusy ||
+                        (() => {
+                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          return c.kind === 'stopped' || c.kind === 'unreachable';
+                        })()
+                      }
                       onClick={() => void handleRunConnectionCheck('local')}
                     >
                       🔍 {connCheckBusy ? '…' : bi('Kiểm tra trên máy chủ', 'Check local ports')}
@@ -1842,7 +1910,13 @@ export function SimpleHnmoView({
                     <button
                       type="button"
                       className="sm-btn"
-                      disabled={connCheckBusy}
+                      disabled={
+                        connCheckBusy ||
+                        (() => {
+                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          return c.kind === 'stopped' || c.kind === 'unreachable';
+                        })()
+                      }
                       onClick={() => void handleRunConnectionCheck('external')}
                     >
                       🌍 {connCheckBusy ? '…' : bi('Kiểm tra từ bên ngoài', 'Test from outside')}
@@ -1894,6 +1968,10 @@ export function SimpleHnmoView({
                         type="button"
                         role="switch"
                         aria-checked={Boolean(status?.autostartEnabled)}
+                        disabled={(() => {
+                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          return c.kind === 'stopped' || c.kind === 'unreachable';
+                        })()}
                         className={`sm-switch-btn${status?.autostartEnabled ? ' is-on' : ''}`}
                         onClick={() => {
                           const nextEnabled = !(status?.autostartEnabled ?? true);
@@ -1952,12 +2030,12 @@ export function SimpleHnmoView({
                   {isAdmin && (
                     <CollapsibleBlock
                       storageKey={`hnmo-kick-broadcast-${selectedInstance.id}`}
-                      summary={`📢 ${bi('Kick nhân vật & Thông báo trong game', 'Kick Player & In-Game Message')}`}
+                      summary={`📢 ${bi('Ngắt kết nối nhân vật & Thông báo trong game', 'Disconnect Player & In-Game Message')}`}
                     >
                       <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         <select
-                          aria-label={bi('Chọn season để kick', 'Realm for kick')}
+                          aria-label={bi('Chọn season để ngắt kết nối', 'Season to disconnect from')}
                           className="dktx-input"
                           style={{ width: 130 }}
                           value={kickRealm}
@@ -1972,12 +2050,18 @@ export function SimpleHnmoView({
                           style={{ flex: 1, minWidth: 140 }}
                           value={kickPlayerName}
                           onChange={(e) => setKickPlayerName(e.target.value)}
-                          placeholder={bi('Tên nhân vật cần kick…', 'Character name to kick…')}
+                          placeholder={bi('Tên nhân vật cần ngắt kết nối…', 'Character name to disconnect…')}
                         />
                         <button
                           type="button"
                           className="sm-btn sm-btn-danger"
-                          disabled={!kickPlayerName.trim()}
+                          disabled={
+                            !kickPlayerName.trim() ||
+                            (() => {
+                              const c = formatHnmoConnectionState(selectedLink, status, lang);
+                              return c.kind === 'stopped' || c.kind === 'unreachable';
+                            })()
+                          }
                           onClick={() => {
                             const charName = kickPlayerName.trim();
                             setStepUpErr(null);
@@ -1986,31 +2070,40 @@ export function SimpleHnmoView({
                               action: 'kick-player',
                               season: kickRealm,
                               payload: { realm: kickRealm, playerName: charName },
-                              title: bi(`Kick nhân vật "${charName}"?`, `Kick character "${charName}"?`),
+                              title: bi(`Ngắt kết nối nhân vật "${charName}"?`, `Disconnect character "${charName}"?`),
                               description: bi(
                                 `Ngắt kết nối nhân vật ${charName} khỏi season ${kickRealm}.`,
                                 `Disconnect character ${charName} from ${kickRealm}.`,
                               ),
-                              confirmLabel: bi('Kick ngay', 'Kick player'),
+                              confirmLabel: bi('Ngắt kết nối', 'Disconnect'),
                             });
                           }}
                         >
-                          👢 {bi('Kick', 'Kick')}
+                          👢 {bi('Ngắt kết nối', 'Disconnect')}
                         </button>
                       </div>
 
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                         <input
                           className="dktx-input"
                           style={{ flex: 1, minWidth: 180 }}
+                          maxLength={160}
                           value={broadcastText}
-                          onChange={(e) => setBroadcastText(e.target.value)}
-                          placeholder={bi('Thông báo toàn server trong game…', 'In-game broadcast notice…')}
+                          onChange={(e) => setBroadcastText(e.target.value.slice(0, 160))}
+                          placeholder={bi('Thông báo toàn server trong game (tối đa 160 ký tự)…', 'In-game broadcast notice (max 160 chars)…')}
                         />
+                        <span className="dktx-hint" style={{ fontSize: 11 }}>{broadcastText.length}/160</span>
                         <button
                           type="button"
                           className="sm-btn sm-btn-primary"
-                          disabled={!broadcastText.trim()}
+                          disabled={
+                            !broadcastText.trim() ||
+                            broadcastText.trim().length > 160 ||
+                            (() => {
+                              const c = formatHnmoConnectionState(selectedLink, status, lang);
+                              return c.kind === 'stopped' || c.kind === 'unreachable';
+                            })()
+                          }
                           onClick={() => {
                             const msg = broadcastText.trim();
                             setError(null);
@@ -2024,7 +2117,24 @@ export function SimpleHnmoView({
                                 setBanner(bi('Đã gửi thông báo trong game.', 'In-game broadcast sent.'));
                                 await onRefreshLinks();
                               })
-                              .catch((err) => setError(err));
+                              .catch((err) => {
+                                const apiErr = err instanceof ApiError ? err : null;
+                                const details = apiErr?.details as Record<string, unknown> | undefined;
+                                setError(
+                                  translateHnmoActionError(
+                                    {
+                                      status: apiErr?.status ?? null,
+                                      code: apiErr?.code ?? null,
+                                      bridgeErrorCode:
+                                        apiErr?.bridgeErrorCode ??
+                                        (typeof details?.bridgeErrorCode === 'string' ? details.bridgeErrorCode : null),
+                                      message: err instanceof Error ? err.message : null,
+                                      messageVi: typeof details?.messageVi === 'string' ? details.messageVi : null,
+                                    },
+                                    lang,
+                                  ),
+                                );
+                              });
                           }}
                         >
                           📢 {bi('Gửi', 'Send')}

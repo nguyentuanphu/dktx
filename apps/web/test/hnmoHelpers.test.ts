@@ -284,3 +284,23 @@ test('formatHnmoConnectionState reports Không kết nối được with specifi
   assert.equal(unknown.kind, 'unknown');
   assert.equal(unknown.shortLabel, 'Chưa biết (chưa đồng bộ)');
 });
+
+test('translateHnmoActionError translates all batch-8 error codes cleanly in VI and EN', () => {
+  const codes = [
+    'invalid_player',
+    'player_not_online',
+    'season_not_on',
+    'season_no_answer',
+    'invalid_message',
+    'autostart_failed',
+    'invalid_theme',
+    'settings_not_saved',
+  ];
+  for (const bridgeErrorCode of codes) {
+    for (const lang of ['vi', 'en'] as const) {
+      const msg = translateHnmoActionError({ status: 400, code: 'HTTP_ERROR', bridgeErrorCode }, lang);
+      assert.ok(msg.length > 5, `${bridgeErrorCode} (${lang}) should have a non-empty message`);
+      assert.doesNotMatch(msg, /\bfailed\b/i);
+    }
+  }
+});

@@ -180,7 +180,7 @@ export function normalizeV2ToHnmoControlStatus(
     onlinePlayers: r.onlineCount,
     connectServerPort: r.connectServerPort,
     adminPort: r.adminPort,
-    visible: r.visible ?? true,
+    visible: typeof r.visible === 'boolean' ? r.visible : undefined,
   }));
 
   const enabledRealms = realms.filter((r) => r.enabled);

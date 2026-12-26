@@ -222,6 +222,48 @@ export function translateHnmoActionError(
       : 'The HNMO server sent unreadable data (needs HNMO 1.0.9 or later).';
   }
 
+  // Batch 8 / theme v2 error codes
+  if (bridgeCode === 'invalid_player') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Tên nhân vật không hợp lệ.')
+      : 'Invalid character name.';
+  }
+  if (bridgeCode === 'player_not_online') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Nhân vật này hiện không online.')
+      : 'That character is not online right now.';
+  }
+  if (bridgeCode === 'season_not_on') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Season này hiện đang tắt.')
+      : 'That season is currently turned off.';
+  }
+  if (bridgeCode === 'season_no_answer') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Season không phản hồi, hãy thử lại sau.')
+      : 'That season did not respond; please try again.';
+  }
+  if (bridgeCode === 'invalid_message') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Nội dung thông báo cần dài từ 1 đến 160 ký tự.')
+      : 'Message must be between 1 and 160 characters.';
+  }
+  if (bridgeCode === 'autostart_failed') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Không thể lưu cài đặt tự khởi động cùng Windows.')
+      : 'Could not save the start-with-Windows setting.';
+  }
+  if (bridgeCode === 'invalid_theme') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Màu giao diện không hợp lệ (chọn xanh rêu, xanh dương, vàng, đỏ hoặc tím).')
+      : 'Invalid theme (choose green, blue, gold, red, or violet).';
+  }
+  if (bridgeCode === 'settings_not_saved') {
+    return lang === 'vi'
+      ? (input.messageVi || 'Không lưu được cài đặt trên máy chủ HNMO.')
+      : 'Could not save settings on the HNMO server.';
+  }
+
   if (input.status === 409 || msg.includes('http 409')) {
     if (bridgeCode === 'needs_google' || code === 'NEEDS_GOOGLE') {
       return lang === 'vi'

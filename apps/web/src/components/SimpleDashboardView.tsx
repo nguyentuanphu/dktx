@@ -593,13 +593,18 @@ export function SimpleDashboardView({
                         <div className="dktx-hint">
                           {bi('Người chơi online:', 'Online players:')}{' '}
                           <strong>
-                            {typeof hnmo?.lastStatus?.totalOnlinePlayers === 'number'
+                            {hnmoConn.kind === 'ok' && typeof hnmo?.lastStatus?.totalOnlinePlayers === 'number'
                               ? hnmo.lastStatus.totalOnlinePlayers
                               : hnmoConn.shortLabel}
                           </strong> ·{' '}
                           {bi('Sao lưu gần nhất:', 'Last backup:')}{' '}
                           {hnmo?.lastStatus?.lastBackupUtc
-                            ? formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)
+                            ? hnmoConn.kind === 'ok'
+                              ? formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)
+                              : bi(
+                                  `lần cuối biết được: ${formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)}`,
+                                  `last known: ${formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)}`,
+                                )
                             : hnmoConn.kind === 'ok'
                               ? bi('Chưa rõ', 'Unknown')
                               : hnmoConn.shortLabel}
