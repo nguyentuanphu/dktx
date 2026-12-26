@@ -167,6 +167,26 @@ export function translateHnmoActionError(
   }
 
   if (
+    input.status === 403 &&
+    code !== 'REPAIR_REQUIRED' &&
+    (bridgeCode === 'insufficient_role' || bridgeCode === 'forbidden_peer')
+  ) {
+    if (lang === 'vi' && input.messageVi && !/\bfailed\b/i.test(input.messageVi)) {
+      return input.messageVi;
+    }
+    if (input.message && !/\bfailed\b/i.test(input.message)) {
+      return input.message.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
+    }
+    return bridgeCode === 'insufficient_role'
+      ? lang === 'vi'
+        ? 'Thiết bị này chỉ có quyền xem, nút này cần quyền cao hơn trên HNMO.'
+        : 'This device may only view; this button needs a higher role on HNMO.'
+      : lang === 'vi'
+        ? 'Địa chỉ thiết bị này chưa được phép điều khiển HNMO.'
+        : 'This device address is not allowed by HNMO.';
+  }
+
+  if (
     code === 'REPAIR_REQUIRED' ||
     input.status === 401 ||
     input.status === 403 ||
