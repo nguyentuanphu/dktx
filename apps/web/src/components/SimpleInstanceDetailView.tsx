@@ -345,7 +345,7 @@ export function SimpleInstanceDetailView({
                 <ul className="sm-checklist">
                   {backups.slice(0, 5).map((b) => (
                     <li key={b.id}>
-                      <strong>{b.displayName}</strong> · {formatShortTimestamp(b.timeCreated)} ({b.lifecycleState})
+                      <strong>{b.displayName}</strong> · {formatShortTimestamp(b.timeCreated, lang)} ({b.lifecycleState})
                     </li>
                   ))}
                 </ul>

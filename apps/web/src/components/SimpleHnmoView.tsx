@@ -180,6 +180,20 @@ export function SimpleHnmoView({
   const [kickRealm, setKickRealm] = useState('s6');
   const [kickPlayerName, setKickPlayerName] = useState('');
   const [broadcastText, setBroadcastText] = useState('');
+  const [browserOffline, setBrowserOffline] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+
+  useEffect(() => {
+    const onOffline = () => setBrowserOffline(true);
+    const onOnline = () => setBrowserOffline(false);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
   const [encBackups, setEncBackups] = useState<HnmoEncryptedBackupEntry[] | null>(null);
   const [encBackupBusy, setEncBackupBusy] = useState(false);
 
@@ -1133,7 +1147,7 @@ export function SimpleHnmoView({
                     </div>
                   </div>
                   {(() => {
-                    const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                    const connState = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                     return (
                       <span className={`dktx-badge ${connState.kind === 'ok' ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
                         {connState.kind === 'ok'
@@ -1148,7 +1162,7 @@ export function SimpleHnmoView({
                   })()}
                 </div>
                 {(() => {
-                  const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                   if (connState.kind !== 'stopped' && connState.kind !== 'unreachable') return null;
                   return <div className="dktx-hint">{connState.detailReason}</div>;
                 })()}
@@ -1170,7 +1184,7 @@ export function SimpleHnmoView({
 
                 {(() => {
                   const crashDisplay = getCrashRecoveryDisplay(selectedLink);
-                  const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                   if (crashDisplay.bridgeOffline) {
                     return (
                       <div className="dktx-alert-banner dktx-alert-danger" role="alert">
@@ -1212,7 +1226,7 @@ export function SimpleHnmoView({
                             <div className="dktx-hint" style={{ marginTop: 4 }}>
                               {lang === 'vi' ? crashDisplay.messageVi : crashDisplay.messageEn}
                               {status.crashState.reasonCode ? ` (${status.crashState.reasonCode})` : ''}
-                              {status.crashState.stoppedAtUtc ? ` · ${formatShortTimestamp(status.crashState.stoppedAtUtc)}` : ''}
+                              {status.crashState.stoppedAtUtc ? ` · ${formatShortTimestamp(status.crashState.stoppedAtUtc, lang)}` : ''}
                             </div>
                           </details>
                         )}
@@ -1293,7 +1307,7 @@ export function SimpleHnmoView({
                 )}
 
                 {(() => {
-                  const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                   return (
                       <div className="sm-stat-strip">
                         <div className="sm-stat-box">
@@ -1314,7 +1328,7 @@ export function SimpleHnmoView({
                               ? (() => {
                                   const ver = status?.version ? `v${status.version}` : bi('Chưa rõ bản', 'Version unknown');
                                   const ts = status?.lastBackupUtc
-                                    ? formatShortTimestamp(status.lastBackupUtc)
+                                    ? formatShortTimestamp(status.lastBackupUtc, lang)
                                     : bi('Chưa có sao lưu', 'No backup yet');
                                   return connState.kind === 'ok'
                                     ? `${ver} · ${ts}`
@@ -1334,7 +1348,7 @@ export function SimpleHnmoView({
                   </strong>
                   {CANONICAL_REALMS.map((realm) => {
                     const info = realmsByKey.get(realm.key);
-                    const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                    const connState = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                     const isUnknown = connState.kind === 'unknown' && !info;
                     const isOfflineOrStopped = connState.kind === 'stopped' || connState.kind === 'unreachable';
                     const running = !isOfflineOrStopped && !isUnknown && Boolean(info?.running);
@@ -1427,7 +1441,7 @@ export function SimpleHnmoView({
 
                 {/* Primary HNMO Actions */}
                 {(() => {
-                  const hnmoConn = formatHnmoConnectionState(selectedLink, status, lang);
+                  const hnmoConn = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                   const actionsDisabled = hnmoConn.kind === 'stopped' || hnmoConn.kind === 'unreachable';
                   if (!actionsDisabled) return null;
                   return (
@@ -1460,7 +1474,7 @@ export function SimpleHnmoView({
                       type="button"
                       className="sm-btn"
                       disabled={(() => {
-                        const c = formatHnmoConnectionState(selectedLink, status, lang);
+                        const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                         return c.kind === 'stopped' || c.kind === 'unreachable';
                       })()}
                       onClick={() => {
@@ -1486,7 +1500,7 @@ export function SimpleHnmoView({
                     type="button"
                     className="sm-btn"
                     disabled={(() => {
-                      const c = formatHnmoConnectionState(selectedLink, status, lang);
+                      const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                       return c.kind === 'stopped' || c.kind === 'unreachable';
                     })()}
                     onClick={() => void handleLoadPlayers()}
@@ -1497,7 +1511,7 @@ export function SimpleHnmoView({
                     type="button"
                     className="sm-btn"
                     disabled={(() => {
-                      const c = formatHnmoConnectionState(selectedLink, status, lang);
+                      const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                       return c.kind === 'stopped' || c.kind === 'unreachable';
                     })()}
                     onClick={() => void handleLoadBackups()}
@@ -1547,7 +1561,7 @@ export function SimpleHnmoView({
                               <div className="dktx-mono" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                 {b.fileName}
                               </div>
-                              <div className="dktx-hint">{formatShortTimestamp(b.createdUtc)}</div>
+                              <div className="dktx-hint">{formatShortTimestamp(b.createdUtc, lang)}</div>
                             </div>
                             {isAdmin && (
                               <button
@@ -1585,7 +1599,7 @@ export function SimpleHnmoView({
                           Boolean(hnmoUpdateInfo && !hnmoUpdateInfo.available) ||
                           Boolean(hnmoUpdateProgress?.active && !hnmoUpdateProgress.done && !hnmoUpdateProgress.failed) ||
                           (() => {
-                            const c = formatHnmoConnectionState(selectedLink, status, lang);
+                            const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                             return c.kind === 'stopped' || c.kind === 'unreachable';
                           })()
                         }
@@ -1654,7 +1668,7 @@ export function SimpleHnmoView({
                         type="button"
                         className="sm-btn"
                         disabled={(() => {
-                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                           return c.kind === 'stopped' || c.kind === 'unreachable';
                         })()}
                         onClick={() => {
@@ -1692,7 +1706,7 @@ export function SimpleHnmoView({
                         disabled={
                           hnmoUpdateChecking ||
                           (() => {
-                            const c = formatHnmoConnectionState(selectedLink, status, lang);
+                            const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                             return c.kind === 'stopped' || c.kind === 'unreachable';
                           })()
                         }
@@ -1771,7 +1785,7 @@ export function SimpleHnmoView({
                     type="button"
                     className="sm-btn sm-btn-danger"
                     disabled={(() => {
-                      const c = formatHnmoConnectionState(selectedLink, status, lang);
+                      const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                       return c.kind === 'stopped' || c.kind === 'unreachable';
                     })()}
                     onClick={() => {
@@ -1831,7 +1845,7 @@ export function SimpleHnmoView({
                     {bi('Bản mã hóa gần nhất:', 'Last encrypted copy:')}{' '}
                     <strong>
                       {selectedLink.encryptedBackup?.lastBackupAt
-                        ? `${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt)} (${formatRelativeAge(selectedLink.encryptedBackup.lastBackupAt, lang) ?? ''})`
+                        ? `${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt, lang)} (${formatRelativeAge(selectedLink.encryptedBackup.lastBackupAt, lang) ?? ''})`
                         : bi('Chưa có', 'None yet')}
                     </strong>{' '}
                     · {selectedLink.encryptedBackup?.retainedCount ?? 0}/7 ·{' '}
@@ -1877,7 +1891,7 @@ export function SimpleHnmoView({
                         encBackups.map((b) => (
                           <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                             <span className="dktx-mono">{b.fileName}</span>
-                            <span className="dktx-hint">{formatShortTimestamp(b.createdUtc)}</span>
+                            <span className="dktx-hint">{formatShortTimestamp(b.createdUtc, lang)}</span>
                           </div>
                         ))
                       )}
@@ -1899,7 +1913,7 @@ export function SimpleHnmoView({
                       disabled={
                         connCheckBusy ||
                         (() => {
-                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                           return c.kind === 'stopped' || c.kind === 'unreachable';
                         })()
                       }
@@ -1913,7 +1927,7 @@ export function SimpleHnmoView({
                       disabled={
                         connCheckBusy ||
                         (() => {
-                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                           return c.kind === 'stopped' || c.kind === 'unreachable';
                         })()
                       }
@@ -1969,7 +1983,7 @@ export function SimpleHnmoView({
                         role="switch"
                         aria-checked={Boolean(status?.autostartEnabled)}
                         disabled={(() => {
-                          const c = formatHnmoConnectionState(selectedLink, status, lang);
+                          const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                           return c.kind === 'stopped' || c.kind === 'unreachable';
                         })()}
                         className={`sm-switch-btn${status?.autostartEnabled ? ' is-on' : ''}`}
@@ -2058,7 +2072,7 @@ export function SimpleHnmoView({
                           disabled={
                             !kickPlayerName.trim() ||
                             (() => {
-                              const c = formatHnmoConnectionState(selectedLink, status, lang);
+                              const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                               return c.kind === 'stopped' || c.kind === 'unreachable';
                             })()
                           }
@@ -2100,7 +2114,7 @@ export function SimpleHnmoView({
                             !broadcastText.trim() ||
                             broadcastText.trim().length > 160 ||
                             (() => {
-                              const c = formatHnmoConnectionState(selectedLink, status, lang);
+                              const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
                               return c.kind === 'stopped' || c.kind === 'unreachable';
                             })()
                           }

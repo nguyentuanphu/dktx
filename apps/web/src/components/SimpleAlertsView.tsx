@@ -154,7 +154,7 @@ export function SimpleAlertsView({
                 )}
               </div>
               <div className="dktx-hint">
-                {bi('Ghi nhận lúc:', 'Detected:')} {formatShortTimestamp(alert.createdAt)} ·{' '}
+                {bi('Ghi nhận lúc:', 'Detected:')} {formatShortTimestamp(alert.createdAt, lang)} ·{' '}
                 <strong>
                   {lang === 'vi' && alert.title.startsWith('HNMO service/realm down on ')
                     ? `Dịch vụ / season HNMO ngừng hoạt động trên ${alert.title.slice('HNMO service/realm down on '.length)}`

@@ -402,13 +402,11 @@ export function formatShortTimestamp(
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   if (lang === 'vi') {
-    return date.toLocaleString('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).replace(',', '');
+    const dd = String(date.getDate()).padStart(2, '0');
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const hh = String(date.getHours()).padStart(2, '0');
+    const min = String(date.getMinutes()).padStart(2, '0');
+    return `${dd}/${mm}, ${hh}:${min}`;
   }
   return date.toLocaleString(undefined, {
     month: 'short',

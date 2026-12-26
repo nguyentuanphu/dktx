@@ -283,6 +283,16 @@ test('formatHnmoConnectionState reports Không kết nối được with specifi
   const unknown = formatHnmoConnectionState(makeLink({ lastError: null, rePairRequired: false }), null, 'vi');
   assert.equal(unknown.kind, 'unknown');
   assert.equal(unknown.shortLabel, 'Chưa biết (chưa đồng bộ)');
+
+  const browserOff = formatHnmoConnectionState(
+    makeLink({ lastError: 'fetch failed (ECONNREFUSED)' }),
+    null,
+    'vi',
+    true,
+  );
+  assert.equal(browserOff.kind, 'unreachable');
+  assert.equal(browserOff.shortLabel, 'Không kết nối được');
+  assert.match(browserOff.detailReason, /chưa có mạng/i);
 });
 
 test('translateHnmoActionError translates all batch-8 error codes cleanly in VI and EN', () => {

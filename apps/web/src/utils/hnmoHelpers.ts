@@ -318,8 +318,19 @@ export function formatHnmoConnectionState(
   } | null | undefined,
   status: { healthy?: boolean } | null | undefined,
   lang: 'vi' | 'en',
+  browserOffline = false,
 ): HnmoConnectionDisplay {
   const vi = lang === 'vi';
+
+  if (browserOffline) {
+    return {
+      kind: 'unreachable',
+      shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
+      detailReason: vi
+        ? 'Không kết nối được — HVR chưa có mạng.'
+        : 'Cannot connect — HVR has no internet connection.',
+    };
+  }
 
   if (status && status.healthy === false) {
     return {
