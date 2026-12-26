@@ -9,6 +9,7 @@ import {
   type HnmoConnectionCheckResult,
   type HnmoEncryptedBackupEntry,
   type HnmoLinkSummary,
+  type OrphanEncryptedBackupEntry,
   type StepUpProof,
   type UserProfile,
   type VpsInstance,
@@ -126,6 +127,71 @@ function formatRelativeAge(isoUtc: string | null | undefined, lang: 'vi' | 'en')
  * Simple Mode HNMO Game Fleet ("Khu vực HNMO" / Screen 3): displays all 4 canonical realms,
  * live player list, backup list/download, host-window state, and one-time Code/QR pairing.
  */
+function formatEncryptedBackupSize(sizeBytes: number): string {
+  if (sizeBytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(sizeBytes / 1024))} KB`;
+  }
+  return `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function EncryptedBackupList({
+  backups,
+  lang,
+  isAdmin,
+  emptyLabel,
+}: {
+  backups: Array<HnmoEncryptedBackupEntry | OrphanEncryptedBackupEntry>;
+  lang: 'vi' | 'en';
+  isAdmin: boolean;
+  emptyLabel?: string;
+}) {
+  if (backups.length === 0) {
+    return emptyLabel ? <div className="dktx-hint">{emptyLabel}</div> : null;
+  }
+  return (
+    <>
+      {backups.map((b) => {
+        const instanceLabel = 'instanceLabel' in b ? b.instanceLabel : null;
+        return (
+          <div
+            key={b.id}
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              padding: '6px 8px',
+              borderRadius: 8,
+              border: '1px solid var(--dktx-border)',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="dktx-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 12 }}>
+                {b.fileName}
+              </div>
+              <div className="dktx-hint">
+                {instanceLabel ? `${instanceLabel} · ` : ''}
+                {formatShortTimestamp(b.createdUtc, lang)} · {formatEncryptedBackupSize(b.sizeBytes)}
+                {b.keyId ? ` · ${lang === 'vi' ? 'Khóa' : 'Key'}: ${b.keyId}` : ''}
+              </div>
+            </div>
+            {isAdmin && (
+              <a
+                href={api.getEncryptedHnmoBackupDownloadUrl(b.instanceId, b.id)}
+                download={b.fileName}
+                className="sm-chip-btn"
+              >
+                ⬇ {lang === 'vi' ? 'Tải về' : 'Download'}
+              </a>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 export function SimpleHnmoView({
   user,
   instances,
@@ -196,9 +262,7 @@ export function SimpleHnmoView({
     };
   }, []);
   const [encBackups, setEncBackups] = useState<HnmoEncryptedBackupEntry[] | null>(null);
-  const [orphanBackups, setOrphanBackups] = useState<
-    Array<HnmoEncryptedBackupEntry & { instanceName?: string | null }>
-  >([]);
+  const [orphanBackups, setOrphanBackups] = useState<OrphanEncryptedBackupEntry[]>([]);
   const [encBackupBusy, setEncBackupBusy] = useState(false);
 
   const [pendingAction, setPendingAction] = useState<PendingHnmoAction | null>(null);
@@ -1062,47 +1126,7 @@ export function SimpleHnmoView({
               'Key needed: the recovery key you saved separately when enabling encrypted backup. Without this key nobody can open the copy, not even HVR.',
             )}
           </div>
-          {orphanBackups.map((b) => {
-            const sizeText =
-              b.sizeBytes < 1024 * 1024
-                ? `${Math.max(1, Math.round(b.sizeBytes / 1024))} KB`
-                : `${(b.sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
-            return (
-              <div
-                key={b.id}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                  padding: '6px 8px',
-                  borderRadius: 8,
-                  border: '1px solid var(--dktx-border)',
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="dktx-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 12 }}>
-                    {b.fileName}
-                  </div>
-                  <div className="dktx-hint">
-                    {b.instanceName ? `${b.instanceName} · ` : ''}
-                    {formatShortTimestamp(b.createdUtc, lang)} · {sizeText}
-                    {b.keyId ? ` · ${bi('Khóa', 'Key')}: ${b.keyId}` : ''}
-                  </div>
-                </div>
-                {isAdmin && (
-                  <a
-                    href={api.getEncryptedHnmoBackupDownloadUrl(b.instanceId, b.id)}
-                    download={b.fileName}
-                    className="sm-chip-btn"
-                  >
-                    ⬇ {bi('Tải về', 'Download')}
-                  </a>
-                )}
-              </div>
-            );
-          })}
+          <EncryptedBackupList backups={orphanBackups} lang={lang} isAdmin={isAdmin} />
         </section>
       )}
 
@@ -2029,96 +2053,18 @@ export function SimpleHnmoView({
                           )}
                         </div>
                       </div>
-                      {encBackups.length === 0 ? (
-                        <div className="dktx-hint">{bi('Chưa có bản sao lưu mã hóa nào.', 'No encrypted copies yet.')}</div>
-                      ) : (
-                        encBackups.map((b) => {
-                          const sizeText =
-                            b.sizeBytes < 1024 * 1024
-                              ? `${Math.max(1, Math.round(b.sizeBytes / 1024))} KB`
-                              : `${(b.sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
-                          return (
-                            <div
-                              key={b.id}
-                              style={{
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                alignItems: 'center',
-                                gap: 8,
-                                flexWrap: 'wrap',
-                                padding: '6px 8px',
-                                borderRadius: 8,
-                                border: '1px solid var(--dktx-border)',
-                              }}
-                            >
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div className="dktx-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                  {b.fileName}
-                                </div>
-                                <div className="dktx-hint">
-                                  {formatShortTimestamp(b.createdUtc, lang)} · {sizeText}
-                                  {b.keyId ? ` · ${bi('Khóa', 'Key')}: ${b.keyId}` : ''}
-                                </div>
-                              </div>
-                              {isAdmin && (
-                                <a
-                                  href={api.getEncryptedHnmoBackupDownloadUrl(selectedInstance.id, b.id)}
-                                  download={b.fileName}
-                                  className="sm-chip-btn"
-                                >
-                                  ⬇ {bi('Tải về', 'Download')}
-                                </a>
-                              )}
-                            </div>
-                          );
-                        })
-                      )}
+                      <EncryptedBackupList
+                        backups={encBackups}
+                        lang={lang}
+                        isAdmin={isAdmin}
+                        emptyLabel={bi('Chưa có bản sao lưu mã hóa nào.', 'No encrypted copies yet.')}
+                      />
                       {orphanBackups.length > 0 && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
                           <strong style={{ fontSize: 12.5 }}>
                             🗂 {bi('Bản sao lưu từ máy cũ đã gỡ khỏi HVR', 'Copies from removed HNMO computers')}
                           </strong>
-                          {orphanBackups.map((b) => {
-                            const sizeText =
-                              b.sizeBytes < 1024 * 1024
-                                ? `${Math.max(1, Math.round(b.sizeBytes / 1024))} KB`
-                                : `${(b.sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
-                            return (
-                              <div
-                                key={b.id}
-                                style={{
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                  gap: 8,
-                                  flexWrap: 'wrap',
-                                  padding: '6px 8px',
-                                  borderRadius: 8,
-                                  border: '1px solid var(--dktx-border)',
-                                }}
-                              >
-                                <div style={{ minWidth: 0, flex: 1 }}>
-                                  <div className="dktx-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                    {b.fileName}
-                                  </div>
-                                  <div className="dktx-hint">
-                                    {b.instanceName ? `${b.instanceName} · ` : ''}
-                                    {formatShortTimestamp(b.createdUtc, lang)} · {sizeText}
-                                    {b.keyId ? ` · ${bi('Khóa', 'Key')}: ${b.keyId}` : ''}
-                                  </div>
-                                </div>
-                                {isAdmin && (
-                                  <a
-                                    href={api.getEncryptedHnmoBackupDownloadUrl(b.instanceId, b.id)}
-                                    download={b.fileName}
-                                    className="sm-chip-btn"
-                                  >
-                                    ⬇ {bi('Tải về', 'Download')}
-                                  </a>
-                                )}
-                              </div>
-                            );
-                          })}
+                          <EncryptedBackupList backups={orphanBackups} lang={lang} isAdmin={isAdmin} />
                         </div>
                       )}
                     </div>

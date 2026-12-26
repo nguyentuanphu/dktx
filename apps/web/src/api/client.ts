@@ -32,6 +32,7 @@ import {
   type HnmoControlStatus,
   type HnmoEncryptedBackupEntry,
   type HnmoEncryptedBackupStatus,
+  type OrphanEncryptedBackupEntry,
   type HnmoLinkSummary,
   type HubLinkedServerSummary,
   type HvrUpdateStatus,
@@ -1413,10 +1414,10 @@ export function createApiClient(options: ApiClientOptions = {}) {
     },
 
     async listOrphanEncryptedBackups(): Promise<{
-      backups: Array<HnmoEncryptedBackupEntry & { instanceName?: string | null }>;
+      backups: OrphanEncryptedBackupEntry[];
     }> {
       const { data } = await request<{
-        backups: Array<HnmoEncryptedBackupEntry & { instanceName?: string | null }>;
+        backups: OrphanEncryptedBackupEntry[];
       }>('/api/hnmo/encrypted-backups/orphans');
       return data;
     },

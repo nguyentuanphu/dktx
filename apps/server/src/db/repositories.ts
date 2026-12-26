@@ -16,6 +16,7 @@ import {
   type GeneratedOciKeySummary,
   type HnmoControlStatus,
   type HnmoEncryptedBackupEntry,
+  type OrphanEncryptedBackupEntry,
   type HnmoLinkSummary,
   type IdleReclamationRisk,
   type InstanceMetricPoint,
@@ -2882,7 +2883,7 @@ export class HnmoLinksRepository {
     }));
   }
 
-  listOrphanEncryptedBackups(): Array<HnmoEncryptedBackupEntry & { storedPath: string; instanceLabel: string | null; receivedAt: string }> {
+  listOrphanEncryptedBackups(): Array<OrphanEncryptedBackupEntry & { storedPath: string; receivedAt: string }> {
     const rows = this.db
       .prepare(
         `SELECT b.id, b.instance_id, b.instance_label, b.file_name, b.sha256, b.size_bytes, b.created_utc, b.stored_path, b.key_id, b.source, b.created_at
