@@ -8,7 +8,7 @@ interface WhatsNewPageProps {
 }
 
 interface ReleaseEntry {
-  version: string;
+  version: string | null;
   date: string;
   titleVi: string;
   titleEn: string;
@@ -17,6 +17,31 @@ interface ReleaseEntry {
 }
 
 const RELEASE_ENTRIES: readonly ReleaseEntry[] = [
+  {
+    // The number is only known when the release is built, so there is none here. Fill it in with the next entry.
+    version: null,
+    date: '26 Dec 2026',
+    titleVi: 'Nút cập nhật HNMO, mã QR khi thiết lập và cập nhật vào đúng thư mục',
+    titleEn: 'Update button for HNMO, QR code at setup, and updates in the right folder',
+    itemsVi: [
+      'Bản cập nhật HVR luôn được cài vào đúng thư mục HVR đang chạy.',
+      'Thêm nút "Cập nhật HNMO" kèm tiến độ từng bước. Nút này dùng được khi máy chủ chạy HNMO 1.0.9 trở lên.',
+      'Lần mở đầu tiên hiện tiếng Việt, có mã QR để thêm mã xác thực 2 bước vào điện thoại.',
+      'Khi chưa ghép nối máy nào, trang đầu ghi rõ "Chưa có máy nào" và chỉ cách ghép nối.',
+      'Các dòng cụm game gọn hơn trên điện thoại.',
+      'Thêm trang "Có gì mới" này.',
+      'Lưu ý nâng cấp từ bản 0.2.103 trở về trước: nếu bạn từng chuyển thư mục HVR sang chỗ mới, hãy đóng HVR trước, tải gói mới một lần bằng tay và giải nén đè vào thư mục đang chạy.',
+    ],
+    itemsEn: [
+      'HVR updates are now always installed into the folder HVR is running from.',
+      'Added an "Update HNMO" button that shows each step. It works once the server runs HNMO 1.0.9 or later.',
+      'The first start is in Vietnamese and shows a QR code for adding the two-step code to your phone.',
+      'With no paired machine yet, the start page says "No machines yet" and shows how to pair one.',
+      'Tidier season rows on phones.',
+      'Added this "What\'s new" page.',
+      'Upgrade note for 0.2.103 and earlier: if you ever moved HVR to a new folder, close HVR first, download the new zip once by hand, and extract it over your running folder.',
+    ],
+  },
   {
     version: 'v0.2.103',
     date: '26 Dec 2026',
@@ -31,7 +56,6 @@ const RELEASE_ENTRIES: readonly ReleaseEntry[] = [
       'Thêm kiểm tra cổng kết nối trên máy chủ và kiểm tra từ bên ngoài bằng địa chỉ IP công khai.',
       'Thêm điều khiển kick nhân vật, gửi thông báo trong game (chỉ Quản trị viên), công tắc ẩn/hiện cụm game, và tự bật HNMO cùng Windows.',
       'Hiển thị thông báo song ngữ rõ ràng nếu máy chủ HNMO chưa đăng nhập Google để dùng điều khiển từ xa.',
-      'Lưu ý nâng cấp từ bản 0.2.103 trở về trước: nếu bạn từng chuyển thư mục HVR sang chỗ mới, hãy đóng HVR trước, tải gói mới một lần bằng tay và giải nén đè vào thư mục đang chạy.',
     ],
     itemsEn: [
       'Added 5 dark color themes (default green matching the HNMO launcher, blue, gold, red, and violet) with host brand color support.',
@@ -42,7 +66,6 @@ const RELEASE_ENTRIES: readonly ReleaseEntry[] = [
       'Added local port checks and external reachability checks using the server public IP address.',
       'Added Administrator-only player kick and in-game broadcast controls, season visibility switches, and Start-with-Windows toggle.',
       'Added a bilingual sign-in prompt when the HNMO host has not signed in with Google for remote control.',
-      'Upgrade note for 0.2.103 and earlier: if you ever moved HVR to a new folder, close HVR first, download the new zip once by hand, and extract it over your running folder.',
     ],
   },
 ];
@@ -105,7 +128,7 @@ export function WhatsNewPage({ updateStatus, onBack }: WhatsNewPageProps) {
             const showEn = showBothLanguages || lang === 'en';
             return (
               <article
-                key={entry.version}
+                key={entry.version ?? 'this-version'}
                 style={{
                   padding: '14px 16px',
                   borderRadius: 12,
@@ -115,7 +138,7 @@ export function WhatsNewPage({ updateStatus, onBack }: WhatsNewPageProps) {
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
                   <div style={{ fontWeight: 700, fontSize: 16 }}>
-                    {entry.version} — {lang === 'vi' ? entry.titleVi : entry.titleEn}
+                    {entry.version ?? bi('Bản này', 'This version')} — {lang === 'vi' ? entry.titleVi : entry.titleEn}
                   </div>
                   <span className="dktx-badge dktx-badge-ok">{entry.date}</span>
                 </div>
