@@ -319,6 +319,24 @@ test('formatHnmoConnectionState reports Không kết nối được with specifi
   assert.equal(refused403.shortLabel, 'Không kết nối được');
   assert.match(refused403.detailReason, /hết hạn/i);
 
+  const timeoutIp405 = formatHnmoConnectionState(
+    makeLink({ lastError: 'request timed out connecting to 10.1.0.9:44405' }),
+    null,
+    'vi',
+  );
+  assert.equal(timeoutIp405.kind, 'unreachable');
+  assert.equal(timeoutIp405.shortLabel, 'Không kết nối được');
+  assert.match(timeoutIp405.detailReason, /server không phản hồi/i);
+
+  const timeoutPort403 = formatHnmoConnectionState(
+    makeLink({ lastError: 'request timed out connecting to 10.4.0.1:4403' }),
+    null,
+    'vi',
+  );
+  assert.equal(timeoutPort403.kind, 'unreachable');
+  assert.equal(timeoutPort403.shortLabel, 'Không kết nối được');
+  assert.match(timeoutPort403.detailReason, /server không phản hồi/i);
+
   const unknown = formatHnmoConnectionState(makeLink({ lastError: null, rePairRequired: false }), null, 'vi');
   assert.equal(unknown.kind, 'unknown');
   assert.equal(unknown.shortLabel, 'Chưa biết (chưa đồng bộ)');

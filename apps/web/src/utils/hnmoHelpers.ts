@@ -427,13 +427,7 @@ export function formatHnmoConnectionState(
       };
     }
 
-    if (
-      err.includes('404') ||
-      err.includes('405') ||
-      err.includes('501') ||
-      err.includes('needs_hnmo_109') ||
-      err.includes('1.0.9')
-    ) {
+    if (/\bhttp (404|405|501)\b/.test(err) || err.includes('needs_hnmo_109')) {
       return {
         kind: 'unreachable',
         shortLabel: vi ? 'Cần HNMO 1.0.9' : 'Needs HNMO 1.0.9',
@@ -444,8 +438,7 @@ export function formatHnmoConnectionState(
     }
 
     if (
-      err.includes('401') ||
-      err.includes('403') ||
+      /\bhttp (401|403)\b/.test(err) ||
       err.includes('unauthorized') ||
       err.includes('forbidden') ||
       err.includes('expired')
