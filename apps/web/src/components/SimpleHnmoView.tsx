@@ -1667,31 +1667,35 @@ export function SimpleHnmoView({
                 )}
 
                 {/* Nightly Encrypted Backup to Paired Machine (Keep Last 7) */}
-                <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <strong style={{ fontSize: 13.5 }}>
-                      🔐 {bi('Sao lưu mã hóa hằng đêm (giữ 7 bản)', 'Nightly Encrypted Backup (keep 7)')}
-                    </strong>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={selectedLink.encryptedBackup?.nightlyEnabled !== false}
-                        className={`sm-switch-btn${selectedLink.encryptedBackup?.nightlyEnabled !== false ? ' is-on' : ''}`}
-                        disabled={encBackupBusy}
-                        onClick={() => void handleToggleNightlyEncryptedBackup()}
-                      >
-                        <span className="sm-switch-track" aria-hidden="true">
-                          <span className="sm-switch-thumb" />
-                        </span>
-                        <span>
-                          {selectedLink.encryptedBackup?.nightlyEnabled !== false
-                            ? bi('Mỗi đêm: Bật', 'Nightly: On')
-                            : bi('Mỗi đêm: Tắt', 'Nightly: Off')}
-                        </span>
-                      </button>
-                    )}
-                  </div>
+                <CollapsibleBlock
+                  storageKey={`hnmo-enc-backup-${selectedInstance.id}`}
+                  summary={`🔐 ${bi('Sao lưu mã hóa hằng đêm (giữ 7 bản)', 'Nightly Encrypted Backup (keep 7)')}`}
+                >
+                  <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong style={{ fontSize: 13.5 }}>
+                        {bi('Trạng thái mỗi đêm', 'Nightly status')}
+                      </strong>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={selectedLink.encryptedBackup?.nightlyEnabled !== false}
+                          className={`sm-switch-btn${selectedLink.encryptedBackup?.nightlyEnabled !== false ? ' is-on' : ''}`}
+                          disabled={encBackupBusy}
+                          onClick={() => void handleToggleNightlyEncryptedBackup()}
+                        >
+                          <span className="sm-switch-track" aria-hidden="true">
+                            <span className="sm-switch-thumb" />
+                          </span>
+                          <span>
+                            {selectedLink.encryptedBackup?.nightlyEnabled !== false
+                              ? bi('Mỗi đêm: Bật', 'Nightly: On')
+                              : bi('Mỗi đêm: Tắt', 'Nightly: Off')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   <div className="dktx-hint">
                     {bi('Bản mã hóa gần nhất:', 'Last encrypted copy:')}{' '}
                     <strong>
@@ -1748,13 +1752,15 @@ export function SimpleHnmoView({
                       )}
                     </div>
                   )}
-                </div>
+                  </div>
+                </CollapsibleBlock>
 
                 {/* Connection Check & Test from Outside */}
-                <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <strong style={{ fontSize: 13.5 }}>
-                    🌐 {bi('Kiểm tra cổng kết nối HNMO', 'Connection & Port Check')}
-                  </strong>
+                <CollapsibleBlock
+                  storageKey={`hnmo-conn-check-${selectedInstance.id}`}
+                  summary={`🌐 ${bi('Kiểm tra cổng kết nối HNMO', 'Connection & Port Check')}`}
+                >
+                  <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div className="sm-btn-grid-2">
                     <button
                       type="button"
@@ -1801,10 +1807,15 @@ export function SimpleHnmoView({
                       )}
                     </div>
                   )}
-                </div>
+                  </div>
+                </CollapsibleBlock>
 
-                {/* Launcher Controls: Autostart, Theme Sync, Kick & Broadcast */}
-                <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {/* Launcher Controls: Autostart & Theme Sync */}
+                <CollapsibleBlock
+                  storageKey={`hnmo-appearance-${selectedInstance.id}`}
+                  summary={`🎨 ${bi('Giao diện & Tự bật cùng Windows', 'Appearance & Start with Windows')}`}
+                >
+                  <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                     <span style={{ fontSize: 13.5, fontWeight: 600 }}>
                       🚀 {bi('Tự bật HNMO cùng Windows', 'Start HNMO with Windows')}
@@ -1866,9 +1877,15 @@ export function SimpleHnmoView({
                       <div className="dktx-hint" role="status">{themeSyncNote}</div>
                     )}
                   </div>
+                  </div>
+                </CollapsibleBlock>
 
                   {isAdmin && (
-                    <>
+                    <CollapsibleBlock
+                      storageKey={`hnmo-kick-broadcast-${selectedInstance.id}`}
+                      summary={`📢 ${bi('Kick nhân vật & Thông báo trong game', 'Kick Player & In-Game Message')}`}
+                    >
+                      <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         <select
                           aria-label={bi('Chọn cụm để kick', 'Realm for kick')}
@@ -1944,9 +1961,9 @@ export function SimpleHnmoView({
                           📢 {bi('Gửi', 'Send')}
                         </button>
                       </div>
-                    </>
+                      </div>
+                    </CollapsibleBlock>
                   )}
-                </div>
               </section>
             </>
           )}
