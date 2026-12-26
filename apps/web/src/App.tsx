@@ -99,6 +99,7 @@ function AppShell() {
       : { tab: 'dashboard', instanceId: null },
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileNoticesOpen, setMobileNoticesOpen] = useState(false);
 
   const [instances, setInstances] = useState<VpsInstance[]>([]);
   const [activeAlertsCount, setActiveAlertsCount] = useState(0);
@@ -472,51 +473,78 @@ function AppShell() {
         </header>
 
         <main className="dktx-main">
-          {updateBanner?.updateAvailable && route.tab !== 'guide' && (
-            <div className="dktx-alert-banner dktx-alert-info" role="status">
-              <span>
-                <strong>HVR v{updateBanner.latestVersion}</strong>{' '}
-                {bi(
-                  `đã sẵn sàng (bản hiện tại v${updateBanner.currentVersion}).`,
-                  `is ready (current v${updateBanner.currentVersion}).`,
-                )}
-              </span>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="dktx-btn dktx-btn-primary dktx-btn-sm"
-                  onClick={() => navigateToTab('guide')}
-                >
-                  {bi('Cập nhật ngay →', 'Update now →')}
-                </button>
-                <button
-                  type="button"
-                  className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-                  onClick={() => setUpdateBanner(null)}
-                >
-                  {bi('Ẩn', 'Dismiss')}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {twoFactorMissing && route.tab !== 'security' && (
-            <div className="dktx-alert-banner dktx-alert-warning" role="status">
-              <span>
-                {bi(
-                  'Bước bảo mật: bật mã 2 lớp (2FA) để dùng các nút bật/tắt máy, sao lưu và vào máy từ xa.',
-                  'Security step: enable 2FA (TOTP or Passkey) to unlock power, backup, and remote connect.',
-                )}
-              </span>
+          {((updateBanner?.updateAvailable && route.tab !== 'guide') ||
+            (twoFactorMissing && route.tab !== 'security')) && (
+            <div className="sm-mobile-notices-bar">
               <button
                 type="button"
-                className="dktx-btn dktx-btn-warning dktx-btn-sm"
-                onClick={() => navigateToTab('security')}
+                className="sm-mobile-notices-trigger"
+                aria-expanded={mobileNoticesOpen}
+                onClick={() => setMobileNoticesOpen((prev) => !prev)}
               >
-                {bi('Bật 2FA ngay', 'Enable 2FA')}
+                <span>
+                  🔔{' '}
+                  {[
+                    twoFactorMissing && route.tab !== 'security' ? bi('Cần bật 2FA', 'Enable 2FA') : null,
+                    updateBanner?.updateAvailable && route.tab !== 'guide'
+                      ? bi(`Có bản HVR v${updateBanner.latestVersion}`, `HVR v${updateBanner.latestVersion} ready`)
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+                <span>{mobileNoticesOpen ? '▲' : '▼'}</span>
               </button>
             </div>
           )}
+
+          <div className={`sm-top-notices${mobileNoticesOpen ? ' is-open' : ''}`}>
+            {updateBanner?.updateAvailable && route.tab !== 'guide' && (
+              <div className="dktx-alert-banner dktx-alert-info" role="status">
+                <span>
+                  <strong>HVR v{updateBanner.latestVersion}</strong>{' '}
+                  {bi(
+                    `đã sẵn sàng (bản hiện tại v${updateBanner.currentVersion}).`,
+                    `is ready (current v${updateBanner.currentVersion}).`,
+                  )}
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-primary dktx-btn-sm"
+                    onClick={() => navigateToTab('guide')}
+                  >
+                    {bi('Cập nhật ngay →', 'Update now →')}
+                  </button>
+                  <button
+                    type="button"
+                    className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                    onClick={() => setUpdateBanner(null)}
+                  >
+                    {bi('Ẩn', 'Dismiss')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {twoFactorMissing && route.tab !== 'security' && (
+              <div className="dktx-alert-banner dktx-alert-warning" role="status">
+                <span>
+                  {bi(
+                    'Bước bảo mật: bật mã 2 lớp (2FA) để dùng các nút bật/tắt máy, sao lưu và vào máy từ xa.',
+                    'Security step: enable 2FA (TOTP or Passkey) to unlock power, backup, and remote connect.',
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="dktx-btn dktx-btn-warning dktx-btn-sm"
+                  onClick={() => navigateToTab('security')}
+                >
+                  {bi('Bật 2FA ngay', 'Enable 2FA')}
+                </button>
+              </div>
+            )}
+          </div>
 
           <SafetyLockBanner
             user={user}

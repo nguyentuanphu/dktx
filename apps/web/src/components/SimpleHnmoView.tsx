@@ -207,14 +207,12 @@ export function SimpleHnmoView({
       setBridgeUrl(prefilledBridgeUrl);
     } else if (selectedLink?.bridgeBaseUrl && !bridgeUrl) {
       setBridgeUrl(selectedLink.bridgeBaseUrl);
-    } else if (selectedInstance?.tailscaleIp && !bridgeUrl) {
-      setBridgeUrl(`http://${selectedInstance.tailscaleIp}:8080`);
     } else if (discovery?.hnmoEndpoints?.[0]?.url && !bridgeUrl) {
       setBridgeUrl(discovery.hnmoEndpoints[0].url);
     } else if (localHnmo?.bridgeUrls?.[0] && !bridgeUrl) {
       setBridgeUrl(localHnmo.bridgeUrls[0]);
     }
-  }, [prefilledBridgeUrl, selectedLink, selectedInstance, discovery, localHnmo, bridgeUrl]);
+  }, [prefilledBridgeUrl, selectedLink, discovery, localHnmo, bridgeUrl]);
 
   const handleDecodeQrFile = async (file: File | undefined) => {
     if (!file) return;
@@ -1774,8 +1772,8 @@ export function SimpleHnmoView({
             </div>
             <p className="sm-page-desc" style={{ marginTop: 0 }}>
               {bi(
-                'Mở Trang quản trị HNMO → Thiết bị quản lý (Management devices) → Tạo mã ghép nối, rồi dán mã hoặc chọn ảnh mã QR tại đây.',
-                'In HNMO Admin Panel → Management devices → Generate pairing code, then paste or scan the QR here.',
+                'Lấy mã ghép nối trong Trang quản trị HNMO, mục Thiết bị quản lý, rồi dán mã hoặc chọn ảnh QR tại đây.',
+                'Get a pairing code from HNMO Admin Panel under Management devices, then paste or scan the QR here.',
               )}
             </p>
 
