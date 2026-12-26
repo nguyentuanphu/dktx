@@ -28,6 +28,7 @@ import {
   type HvrThemeId,
 } from '../utils/themes';
 import {
+  formatHnmoConnectionState,
   formatHnmoUpdateAvailabilityLabel,
   formatHnmoUpdateStateLabel,
   getCrashRecoveryDisplay,
@@ -400,10 +401,13 @@ export function SimpleHnmoView({
             `Paired with "${res.serverName}". It is now in your list of machines.`,
           ),
         );
-        await onRefreshLinks();
         if (res.instance?.id) {
+          await api.pollHnmo(res.instance.id).catch(() => {});
+          await onRefreshLinks();
           onSelectInstance(res.instance.id);
           await onMachineAdded?.(res.instance.id);
+        } else {
+          await onRefreshLinks();
         }
       } catch (err) {
         const apiErr = err instanceof ApiError ? err : null;
@@ -452,6 +456,7 @@ export function SimpleHnmoView({
             'Paired successfully with HNMO! Manage or revoke this device anytime in HNMO Admin Panel.',
           ),
         );
+        await api.pollHnmo(selectedInstance.id).catch(() => {});
         await onRefreshLinks();
       } else if (pendingAction.kind === 'command') {
         const res = await api.controlHnmo(
@@ -764,7 +769,7 @@ export function SimpleHnmoView({
               state: 'done',
               runningVersion: runningVer,
               message: bi(
-                `Hoàn tất! HNMO ${runningVer} đang chạy và các cụm game đã hoạt động lại.`,
+                `Hoàn tất! HNMO ${runningVer} đang chạy và các season đã hoạt động lại.`,
                 `Done! HNMO ${runningVer} is running and seasons are online again.`,
               ),
             }
@@ -975,7 +980,7 @@ export function SimpleHnmoView({
           <h1 className="sm-page-title">{bi('Khu vực HNMO', 'HNMO Game Console')}</h1>
           <p className="sm-page-desc">
             {bi(
-              'Theo dõi đủ 4 cụm game (S6.3, S9, Arena, Classic), sao lưu và ghép nối an toàn.',
+              'Theo dõi đủ 4 season (S6.3, S9, Arena, Classic), sao lưu và ghép nối an toàn.',
               'Monitor all 4 realms (S6.3, S9, Arena, Classic), backups, and device pairing.',
             )}
           </p>
@@ -1127,26 +1132,26 @@ export function SimpleHnmoView({
                       {selectedLink.pairedRole ?? 'Operator'})
                     </div>
                   </div>
-                  <span className={`dktx-badge ${selectedLink.rePairRequired || selectedLink.lastError ? 'dktx-badge-warn' : status?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
-                    {selectedLink.rePairRequired
-                      ? bi('⚠ Cần ghép lại', '⚠ Re-pair')
-                      : selectedLink.lastError
-                        ? bi('⚠ Không phản hồi', '⚠ No answer')
-                        : status?.healthy
+                  {(() => {
+                    const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                    return (
+                      <span className={`dktx-badge ${connState.kind === 'ok' ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
+                        {connState.kind === 'ok'
                           ? bi('🟢 Bình thường', '🟢 Online')
-                          : bi('Cần xem', 'Check')}
-                  </span>
+                          : connState.kind === 'stopped'
+                            ? bi('⏸ HNMO đang tắt', '⏸ HNMO is off')
+                            : connState.kind === 'unreachable'
+                              ? bi('⚠ Không kết nối được', '⚠ Cannot connect')
+                              : bi('Chờ đồng bộ', 'Not synced')}
+                      </span>
+                    );
+                  })()}
                 </div>
-                {selectedLink.lastError && !selectedLink.rePairRequired && (
-                  <div className="dktx-hint">
-                    {selectedLink.lastPolledAt
-                      ? bi(
-                          `Không có phản hồi từ ${formatShortTimestamp(selectedLink.lastPolledAt)}.`,
-                          `No answer since ${formatShortTimestamp(selectedLink.lastPolledAt)}.`,
-                        )
-                      : bi('Chưa nhận được phản hồi từ máy chủ HNMO.', 'No answer from HNMO host.')}
-                  </div>
-                )}
+                {(() => {
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                  if (connState.kind !== 'stopped' && connState.kind !== 'unreachable') return null;
+                  return <div className="dktx-hint">{connState.detailReason}</div>;
+                })()}
 
                 {selectedLink.rePairRequired && (
                   <div className="dktx-alert-banner dktx-alert-warning" role="alert">
@@ -1165,13 +1170,24 @@ export function SimpleHnmoView({
 
                 {(() => {
                   const crashDisplay = getCrashRecoveryDisplay(selectedLink);
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang);
                   if (crashDisplay.bridgeOffline) {
                     return (
                       <div className="dktx-alert-banner dktx-alert-danger" role="alert">
                         <div>
-                          <strong>⚠ {bi('HNMO đang tắt trên máy chủ', 'HNMO is offline')}</strong>
+                          <strong>
+                            ⚠{' '}
+                            {connState.kind === 'stopped'
+                              ? bi('HNMO đang tắt trên máy chủ', 'HNMO is off on the host')
+                              : bi('Không kết nối được tới HNMO', 'Cannot connect to HNMO')}
+                          </strong>
                           <div style={{ marginTop: 4 }}>
-                            {lang === 'vi' ? crashDisplay.messageVi : crashDisplay.messageEn}
+                            {connState.kind === 'stopped'
+                              ? bi(
+                                  'HVR vẫn kết nối được tới máy chủ nhưng cổng HNMO chưa mở. Hãy mở HNMO trực tiếp trên máy chủ.',
+                                  'HVR reached the host, but the HNMO port is closed. Start HNMO directly on the host machine.',
+                                )
+                              : connState.detailReason}
                           </div>
                         </div>
                       </div>
@@ -1276,45 +1292,48 @@ export function SimpleHnmoView({
                   </div>
                 )}
 
-                <div className="sm-stat-strip">
-                  <div className="sm-stat-box">
-                    <div className="sm-stat-label">{bi('Người chơi online', 'Players online')}</div>
-                    <div
-                      className="sm-stat-val"
-                      style={typeof status?.totalOnlinePlayers === 'number' ? undefined : { fontSize: 13.5 }}
-                    >
-                      {typeof status?.totalOnlinePlayers === 'number'
-                        ? status.totalOnlinePlayers
-                        : selectedLink.lastError || status?.healthy === false
-                          ? bi('HNMO đang tắt', 'HNMO is off')
-                          : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
+                {(() => {
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                  return (
+                    <div className="sm-stat-strip">
+                      <div className="sm-stat-box">
+                        <div className="sm-stat-label">{bi('Người chơi online', 'Players online')}</div>
+                        <div
+                          className="sm-stat-val"
+                          style={typeof status?.totalOnlinePlayers === 'number' ? undefined : { fontSize: 13.5 }}
+                        >
+                          {typeof status?.totalOnlinePlayers === 'number'
+                            ? status.totalOnlinePlayers
+                            : connState.shortLabel}
+                        </div>
+                      </div>
+                      <div className="sm-stat-box">
+                        <div className="sm-stat-label">{bi('Phiên bản & Sao lưu', 'Version & Backup')}</div>
+                        <div className="sm-stat-val" style={{ fontSize: 13.5 }}>
+                          {status?.version || status?.lastBackupUtc
+                            ? `${status?.version ? `v${status.version}` : bi('Chưa rõ bản', 'Version unknown')} · ${
+                                status?.lastBackupUtc
+                                  ? formatShortTimestamp(status.lastBackupUtc)
+                                  : bi('Chưa có sao lưu', 'No backup yet')
+                              }`
+                            : connState.shortLabel}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                  <div className="sm-stat-box">
-                    <div className="sm-stat-label">{bi('Phiên bản & Sao lưu', 'Version & Backup')}</div>
-                    <div className="sm-stat-val" style={{ fontSize: 13.5 }}>
-                      {status?.version || status?.lastBackupUtc
-                        ? `${status?.version ? `v${status.version}` : bi('Chưa rõ bản', 'Version unknown')} · ${
-                            status?.lastBackupUtc
-                              ? formatShortTimestamp(status.lastBackupUtc)
-                              : bi('Chưa có sao lưu', 'No backup yet')
-                          }`
-                        : selectedLink.lastError || status?.healthy === false
-                          ? bi('HNMO đang tắt', 'HNMO is off')
-                          : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
-                    </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* 4 Canonical Realms */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <strong style={{ fontSize: 13.5 }}>
-                    {bi('4 Cụm Game HNMO:', '4 HNMO Realms:')}
+                    {bi('4 season của HNMO:', '4 HNMO Seasons:')}
                   </strong>
                   {CANONICAL_REALMS.map((realm) => {
                     const info = realmsByKey.get(realm.key);
-                    const bridgeOffline = Boolean(selectedLink.lastError);
-                    const running = !bridgeOffline && Boolean(info?.running);
+                    const connState = formatHnmoConnectionState(selectedLink, status, lang);
+                    const isUnknown = connState.kind === 'unknown' && !info;
+                    const isOfflineOrStopped = connState.kind === 'stopped' || connState.kind === 'unreachable';
+                    const running = !isOfflineOrStopped && !isUnknown && Boolean(info?.running);
                     const enabled = info ? info.enabled : true;
                     return (
                       <div
@@ -1324,16 +1343,20 @@ export function SimpleHnmoView({
                         <div className="sm-realm-info">
                           <div style={{ fontWeight: 700, fontSize: 14 }}>{info?.name ?? realm.label}</div>
                           <div className="dktx-hint">
-                            {bridgeOffline
-                              ? bi('⚠ Không có phản hồi', '⚠ No answer')
-                              : enabled
-                                ? running
-                                  ? bi(`🟢 Đang chạy · ${info?.onlinePlayers ?? 0} người chơi`, `🟢 Running · ${info?.onlinePlayers ?? 0} online`)
-                                  : bi('⏸ Đang tắt', '⏸ Stopped')
-                                : bi('Đang tắt cấu hình', 'Disabled')}
+                            {isUnknown
+                              ? bi('Chưa biết', 'Unknown')
+                              : connState.kind === 'unreachable'
+                                ? bi('⚠ Không kết nối được', '⚠ Cannot connect')
+                                : connState.kind === 'stopped'
+                                  ? bi('⏸ HNMO đang tắt', '⏸ HNMO is off')
+                                  : enabled
+                                    ? running
+                                      ? bi(`🟢 Đang chạy · ${info?.onlinePlayers ?? 0} người chơi`, `🟢 Running · ${info?.onlinePlayers ?? 0} online`)
+                                      : bi('⏸ Đang tắt', '⏸ Stopped')
+                                    : bi('Đang tắt cấu hình', 'Disabled')}
                           </div>
                         </div>
-                        {canSafe && !bridgeOffline && (
+                        {canSafe && !isOfflineOrStopped && !isUnknown && (
                           <div className="sm-realm-actions">
                             <button
                               type="button"
@@ -1349,13 +1372,13 @@ export function SimpleHnmoView({
                                   season: realm.key,
                                   payload: { visible: nextVisible },
                                   title: nextVisible
-                                    ? `${bi('Hiện cụm', 'Show season')} ${realm.label}`
-                                    : `${bi('Ẩn cụm', 'Hide season')} ${realm.label}`,
+                                    ? `${bi('Hiện season', 'Show season')} ${realm.label}`
+                                    : `${bi('Ẩn season', 'Hide season')} ${realm.label}`,
                                   description: bi(
-                                    'Thay đổi hiển thị cụm game này trên launcher HNMO.',
+                                    'Thay đổi hiển thị season này trên launcher HNMO.',
                                     'Toggle whether this season appears in the HNMO launcher.',
                                   ),
-                                  confirmLabel: nextVisible ? bi('Hiện cụm', 'Show') : bi('Ẩn cụm', 'Hide'),
+                                  confirmLabel: nextVisible ? bi('Hiện season', 'Show') : bi('Ẩn season', 'Hide'),
                                 });
                               }}
                             >
@@ -1374,19 +1397,19 @@ export function SimpleHnmoView({
                                     kind: 'command',
                                     action: running ? 'restart' : 'start',
                                     season: realm.key,
-                                    title: `${running ? bi('Khởi động lại cụm', 'Restart realm') : bi('Mở cụm', 'Start realm')} ${realm.label}`,
+                                    title: `${running ? bi('Khởi động lại season', 'Restart season') : bi('Mở season', 'Start season')} ${realm.label}`,
                                     description: bi(
-                                      'Xác nhận để điều khiển riêng cụm game này.',
-                                      'Confirm to control this game realm.',
+                                      'Xác nhận để điều khiển riêng season này.',
+                                      'Confirm to control this game season.',
                                     ),
                                     impactWarning: running
                                       ? bi(`Người chơi đang trong ${realm.label} sẽ bị ngắt kết nối tạm thời.`, `Players in ${realm.label} will reconnect briefly.`)
                                       : null,
-                                    confirmLabel: running ? bi('Khởi động lại cụm', 'Restart') : bi('Mở cụm', 'Start'),
+                                    confirmLabel: running ? bi('Khởi động lại season', 'Restart') : bi('Mở season', 'Start'),
                                   });
                                 }}
                               >
-                                {running ? bi('🔄 Khởi động lại', '🔄 Restart') : bi('▶ Mở cụm', '▶ Start')}
+                                {running ? bi('🔄 Khởi động lại', '🔄 Restart') : bi('▶ Mở season', '▶ Start')}
                               </button>
                             )}
                           </div>
@@ -1589,11 +1612,11 @@ export function SimpleHnmoView({
                             action: 'host:restart',
                             title: bi('Khởi động lại toàn bộ HNMO', 'Restart whole HNMO'),
                             description: bi(
-                              'Khởi động lại cả 4 cụm và dịch vụ HNMO. Cần gõ đúng tên máy để xác nhận.',
+                              'Khởi động lại cả 4 season và dịch vụ HNMO. Cần gõ đúng tên máy để xác nhận.',
                               'Restarts all HNMO processes cleanly. Requires typing the machine name.',
                             ),
                             impactWarning: bi(
-                              'Tất cả người chơi ở cả 4 cụm game sẽ bị ngắt kết nối tạm thời!',
+                              'Tất cả người chơi ở cả 4 season sẽ bị ngắt kết nối tạm thời!',
                               'All online players across all 4 realms will be disconnected temporarily!',
                             ),
                             requiredTargetName: selectedInstance.displayName,
@@ -1696,7 +1719,7 @@ export function SimpleHnmoView({
                         action: 'emergency-lock',
                         title: bi('Khóa khẩn cấp HNMO', 'Emergency Lock HNMO'),
                         description: bi(
-                          'Bật chế độ bảo trì và dừng toàn bộ cụm game ngay (giữ database an toàn).',
+                          'Bật chế độ bảo trì và dừng toàn bộ season ngay (giữ database an toàn).',
                           'Turns on maintenance mode and stops all game realms while keeping the database safe.',
                         ),
                         impactWarning: bi(
@@ -1708,7 +1731,7 @@ export function SimpleHnmoView({
                       });
                     }}
                   >
-                    🔒 {bi('Khóa khẩn cấp (Dừng toàn bộ cụm game)', 'Emergency Lock')}
+                    🔒 {bi('Khóa khẩn cấp (dừng tất cả season)', 'Emergency Lock')}
                   </button>
                 )}
 
@@ -1934,7 +1957,7 @@ export function SimpleHnmoView({
                       <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         <select
-                          aria-label={bi('Chọn cụm để kick', 'Realm for kick')}
+                          aria-label={bi('Chọn season để kick', 'Realm for kick')}
                           className="dktx-input"
                           style={{ width: 130 }}
                           value={kickRealm}
@@ -1965,7 +1988,7 @@ export function SimpleHnmoView({
                               payload: { realm: kickRealm, playerName: charName },
                               title: bi(`Kick nhân vật "${charName}"?`, `Kick character "${charName}"?`),
                               description: bi(
-                                `Ngắt kết nối nhân vật ${charName} khỏi cụm ${kickRealm}.`,
+                                `Ngắt kết nối nhân vật ${charName} khỏi season ${kickRealm}.`,
                                 `Disconnect character ${charName} from ${kickRealm}.`,
                               ),
                               confirmLabel: bi('Kick ngay', 'Kick player'),

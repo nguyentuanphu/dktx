@@ -18,6 +18,7 @@ import {
   formatPercent,
   formatShortTimestamp,
 } from '../utils/dashboardFilters';
+import { formatHnmoConnectionState } from '../utils/hnmoHelpers';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
 
@@ -577,30 +578,43 @@ export function SimpleDashboardView({
                     gap: 8,
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <strong>⚔ {bi('Máy chủ game HNMO', 'HNMO Game Server')}</strong>
-                    <span className={`dktx-badge ${hnmo?.lastStatus?.healthy ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
-                      {hnmo?.lastStatus?.healthy
-                        ? bi('🟢 Đang chạy', '🟢 Online')
-                        : bi('Chờ kiểm tra', 'Check status')}
-                    </span>
-                  </div>
-                  <div className="dktx-hint">
-                    {bi('Người chơi online:', 'Online players:')}{' '}
-                    <strong>{hnmo?.lastStatus?.totalOnlinePlayers ?? 0}</strong> ·{' '}
-                    {bi('Sao lưu gần nhất:', 'Last backup:')}{' '}
-                    {hnmo?.lastStatus?.lastBackupUtc
-                      ? formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)
-                      : bi('Chưa rõ', 'Unknown')}
-                  </div>
-                  <button
-                    type="button"
-                    className="sm-btn"
-                    style={{ minHeight: 40, fontSize: 13 }}
-                    onClick={() => onNavigate('hnmo')}
-                  >
-                    {bi('Mở khu vực HNMO (4 cụm) →', 'Open HNMO Console →')}
-                  </button>
+                  {(() => {
+                    const hnmoConn = formatHnmoConnectionState(hnmo, hnmo?.lastStatus ?? null, lang);
+                    return (
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <strong>⚔ {bi('Máy chủ game HNMO', 'HNMO Game Server')}</strong>
+                          <span className={`dktx-badge ${hnmoConn.kind === 'ok' ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
+                            {hnmoConn.kind === 'ok'
+                              ? bi('🟢 Đang chạy', '🟢 Online')
+                              : hnmoConn.shortLabel}
+                          </span>
+                        </div>
+                        <div className="dktx-hint">
+                          {bi('Người chơi online:', 'Online players:')}{' '}
+                          <strong>
+                            {typeof hnmo?.lastStatus?.totalOnlinePlayers === 'number'
+                              ? hnmo.lastStatus.totalOnlinePlayers
+                              : hnmoConn.shortLabel}
+                          </strong> ·{' '}
+                          {bi('Sao lưu gần nhất:', 'Last backup:')}{' '}
+                          {hnmo?.lastStatus?.lastBackupUtc
+                            ? formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)
+                            : hnmoConn.kind === 'ok'
+                              ? bi('Chưa rõ', 'Unknown')
+                              : hnmoConn.shortLabel}
+                        </div>
+                        <button
+                          type="button"
+                          className="sm-btn"
+                          style={{ minHeight: 40, fontSize: 13 }}
+                          onClick={() => onNavigate('hnmo')}
+                        >
+                          {bi('Mở khu vực HNMO (4 season) →', 'Open HNMO Console →')}
+                        </button>
+                      </>
+                    );
+                  })()}
                 </div>
               )}
             </section>

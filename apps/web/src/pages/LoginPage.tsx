@@ -39,6 +39,7 @@ const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
 
 export interface LoginPageProps {
   bootstrapRequired?: boolean;
+  sessionExpired?: boolean;
   onAuthenticated: (user: UserProfile) => void;
 }
 
@@ -56,7 +57,7 @@ function defaultDeviceLabel(): string {
  * Authentication entry page supporting first-run admin bootstrap, password + TOTP login,
  * and passwordless / 2FA WebAuthn Passkey login.
  */
-export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginPageProps) {
+export function LoginPage({ bootstrapRequired = false, sessionExpired = false, onAuthenticated }: LoginPageProps) {
   const { lang, toggleLang, bi } = useSimpleMode();
   const [setupToken, setSetupToken] = useState('');
   const [setupCodeFilled, setSetupCodeFilled] = useState(false);
@@ -472,6 +473,15 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
             {lang === 'vi' ? 'VI' : 'EN'}
           </button>
         </div>
+
+        {sessionExpired && !bootstrapRequired && !error && (
+          <div className="dktx-alert-banner dktx-alert-warn" style={{ marginBottom: 0 }}>
+            {bi(
+              'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
+              'Your sign-in session expired. Please sign in again.',
+            )}
+          </div>
+        )}
 
         {bootstrapRequired && (
           <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 0 }}>

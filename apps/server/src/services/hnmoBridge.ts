@@ -145,9 +145,9 @@ function resolveBearerToken(target: HnmoBridgeTarget, path: string): string {
   return token;
 }
 
-function mapV2RealmState(rawState: string, running: boolean, enabled: boolean): HnmoRealmStatus['state'] {
+function mapV2RealmState(rawState: string | undefined | null, running: boolean, enabled: boolean): HnmoRealmStatus['state'] {
   if (!enabled) return 'off';
-  const lower = rawState.trim().toLowerCase();
+  const lower = String(rawState ?? '').trim().toLowerCase();
   if (lower === 'ready' || lower === 'running') return 'ready';
   if (lower === 'starting') return 'starting';
   if (lower === 'restarting') return 'restarting';
@@ -554,11 +554,21 @@ export class HnmoBridgeClient {
         signal: controller.signal,
       });
     } catch (err) {
+      const causeCode =
+        err instanceof Error &&
+        err.cause &&
+        typeof err.cause === 'object' &&
+        'code' in err.cause &&
+        typeof (err.cause as { code?: unknown }).code === 'string'
+          ? (err.cause as { code: string }).code
+          : null;
       const reason =
         err instanceof Error && err.name === 'AbortError'
           ? `request timed out after ${this.timeoutMs}ms`
           : err instanceof Error
-            ? err.message
+            ? causeCode
+              ? `${err.message} (${causeCode})`
+              : err.message
             : String(err);
       throw new HnmoBridgeError(
         'BRIDGE_UNREACHABLE',
