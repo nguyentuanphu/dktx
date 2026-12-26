@@ -103,6 +103,7 @@ function handleBridgeError(res: Response, err: unknown): void {
   if (err instanceof HnmoBridgeError) {
     let status = 502;
     let code: string = err.code;
+    let errorMessage = err.message;
     let rePairRequired = false;
     let messageVi = err.messageVi;
     if (err.bridgeErrorCode === 'needs_google') {
@@ -111,10 +112,21 @@ function handleBridgeError(res: Response, err: unknown): void {
       messageVi = 'Đăng nhập Google trên máy chủ để dùng điều khiển từ xa';
     } else if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
       status = 400;
+    } else if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) {
+      status = err.statusCode;
+      code = 'NEEDS_HNMO_109';
+      errorMessage = 'This button needs HNMO 1.0.9 or later on the server.';
+      messageVi = 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.';
+    } else if (err.statusCode === 409) {
+      status = 409;
+      if (/failed with http 409/i.test(errorMessage)) {
+        errorMessage = 'HNMO is busy right now. Wait a moment and try again.';
+      }
+      messageVi =
+        messageVi ??
+        'HNMO đang bận xử lý việc khác. Vui lòng đợi một chút rồi thử lại.';
     } else if (
       err.statusCode === 400 ||
-      err.statusCode === 404 ||
-      err.statusCode === 409 ||
       err.statusCode === 413 ||
       err.statusCode === 429 ||
       err.statusCode === 504
@@ -126,10 +138,20 @@ function handleBridgeError(res: Response, err: unknown): void {
       rePairRequired = true;
       messageVi =
         messageVi ??
-        'Thiết bị HVR bị từ chối hoặc đã bị thu hồi trên HNMO Bridge — vui lòng ghép nối lại bằng mã 1 lần mới.';
+        'Máy chủ HNMO từ chối mã ghép nối này. Hãy ghép nối lại bằng mã 1 lần mới.';
+    } else if (err.code === 'BRIDGE_UNREACHABLE' && /timed out/i.test(err.message)) {
+      status = 504;
+      code = 'HNMO_TIMEOUT';
+      errorMessage = 'The HNMO server took too long to answer. Check the private network and try again.';
+      messageVi = 'Máy chủ HNMO trả lời quá chậm. Hãy kiểm tra mạng riêng rồi thử lại.';
+    } else if (err.code === 'INVALID_RESPONSE') {
+      status = 502;
+      code = 'INVALID_RESPONSE';
+      errorMessage = 'The HNMO server sent unreadable data (needs HNMO 1.0.9 or later).';
+      messageVi = 'Máy chủ HNMO gửi về dữ liệu không đọc được (cần HNMO bản 1.0.9 trở lên).';
     }
     res.status(status).json({
-      error: err.message,
+      error: errorMessage,
       code,
       ...(rePairRequired ? { rePairRequired: true } : {}),
       ...(err.bridgeErrorCode ? { bridgeErrorCode: err.bridgeErrorCode } : {}),
@@ -138,8 +160,11 @@ function handleBridgeError(res: Response, err: unknown): void {
     });
     return;
   }
-  const msg = err instanceof Error ? err.message : 'HNMO Bridge request failed.';
-  res.status(502).json({ error: msg });
+  const msg = err instanceof Error ? err.message : 'HNMO is not responding right now.';
+  res.status(502).json({
+    error: msg,
+    messageVi: 'Máy chủ HNMO hiện không phản hồi.',
+  });
 }
 
 /**

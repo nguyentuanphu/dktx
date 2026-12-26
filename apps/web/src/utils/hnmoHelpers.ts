@@ -127,6 +127,108 @@ export function translateHnmoUpdateRefusal(
   };
 }
 
+/**
+ * Translates any HNMO button/command error (404/405/501 on HNMO 1.0.8, 409 conflict, 401/403 rejected,
+ * slow timeout, or broken JSON) into plain Vietnamese or English without "failed" or raw HTTP errors.
+ */
+export function translateHnmoActionError(
+  input: {
+    status?: number | null;
+    code?: string | null;
+    bridgeErrorCode?: string | null;
+    message?: string | null;
+    messageVi?: string | null;
+  },
+  lang: 'vi' | 'en',
+): string {
+  const code = (input.code ?? '').toUpperCase();
+  const bridgeCode = (input.bridgeErrorCode ?? '').toLowerCase();
+  const msg = (input.message ?? '').toLowerCase();
+
+  if (
+    code === 'NEEDS_HNMO_109' ||
+    input.status === 404 ||
+    input.status === 405 ||
+    input.status === 501 ||
+    msg.includes('http 404') ||
+    msg.includes('http 405') ||
+    msg.includes('http 501') ||
+    msg.includes('1.0.9')
+  ) {
+    return lang === 'vi'
+      ? 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.'
+      : 'This button needs HNMO 1.0.9 or later on the server.';
+  }
+
+  if (
+    code === 'REPAIR_REQUIRED' ||
+    input.status === 401 ||
+    input.status === 403 ||
+    msg.includes('http 401') ||
+    msg.includes('http 403')
+  ) {
+    return lang === 'vi'
+      ? 'Máy chủ HNMO từ chối mã ghép nối này. Hãy ghép nối lại bằng mã 1 lần mới.'
+      : 'The HNMO server rejected this pairing code. Please pair again with a new one-time code.';
+  }
+
+  if (
+    code === 'HNMO_TIMEOUT' ||
+    input.status === 504 ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted')
+  ) {
+    return lang === 'vi'
+      ? 'Máy chủ HNMO trả lời quá chậm. Hãy kiểm tra mạng riêng rồi thử lại.'
+      : 'The HNMO server took too long to answer. Check the private network and try again.';
+  }
+
+  if (
+    code === 'INVALID_RESPONSE' ||
+    msg.includes('non-json') ||
+    msg.includes('unreadable data') ||
+    msg.includes('unexpected token') ||
+    msg.includes('json')
+  ) {
+    return lang === 'vi'
+      ? 'Máy chủ HNMO gửi về dữ liệu không đọc được (cần HNMO bản 1.0.9 trở lên).'
+      : 'The HNMO server sent unreadable data (needs HNMO 1.0.9 or later).';
+  }
+
+  if (input.status === 409 || msg.includes('http 409')) {
+    if (bridgeCode === 'needs_google' || code === 'NEEDS_GOOGLE') {
+      return lang === 'vi'
+        ? 'Đăng nhập Google trên máy chủ HNMO để dùng điều khiển từ xa.'
+        : 'Sign in with Google on the HNMO server to use remote control.';
+    }
+    const refusal = translateHnmoUpdateRefusal(input, lang).message;
+    if (
+      refusal.includes('từ chối') ||
+      refusal.includes('refused') ||
+      /\bfailed\b/i.test(refusal) ||
+      /HTTP [45]\d\d/i.test(refusal)
+    ) {
+      return lang === 'vi'
+        ? 'HNMO đang bận xử lý việc khác. Vui lòng đợi một chút rồi thử lại.'
+        : 'HNMO is busy right now. Wait a moment and try again.';
+    }
+    return refusal;
+  }
+
+  if (lang === 'vi') {
+    if (input.messageVi && !/failed/i.test(input.messageVi)) {
+      return input.messageVi;
+    }
+    return 'Máy chủ HNMO chưa thực hiện được thao tác này. Hãy kiểm tra kết nối và phiên bản HNMO (1.0.9 trở lên).';
+  }
+
+  if (input.message && !/\bfailed\b/i.test(input.message) && !/HTTP [45]\d\d/i.test(input.message)) {
+    return input.message;
+  }
+  return 'The HNMO server could not complete this action right now.';
+}
+
 export function isHnmoUpdateDone(
   link: HnmoLinkSummary | null,
   targetVersion: string | null,

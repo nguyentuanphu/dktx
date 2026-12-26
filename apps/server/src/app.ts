@@ -76,6 +76,7 @@ function findWebDistDir(): string | null {
 export interface CreateAppOptions {
   onLocalDataErased?: () => void;
   desktopGoogleTxTtlMs?: number;
+  hnmoBridgeTimeoutMs?: number;
 }
 
 /**
@@ -97,6 +98,9 @@ export function createApp(
     maxBackupDownloadBytes: config.hnmoBackupMaxBytes,
     backupBodyTimeoutMs: config.hnmoBackupBodyTimeoutMs,
     backupTotalTimeoutMs: config.hnmoBackupTotalTimeoutMs,
+    ...(typeof appOptions.hnmoBridgeTimeoutMs === 'number'
+      ? { timeoutMs: appOptions.hnmoBridgeTimeoutMs }
+      : {}),
   });
   const syncWorker = new SyncWorker(
     repos,

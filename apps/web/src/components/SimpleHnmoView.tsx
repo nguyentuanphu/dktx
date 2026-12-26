@@ -35,6 +35,7 @@ import {
   isHnmoUpdateDone,
   isHnmoUpdateFailedState,
   shouldApplyUpdateCheckResponse,
+  translateHnmoActionError,
   translateHnmoUpdateRefusal,
   describePairNewHnmoError,
   pickHnmoServerNameHint,
@@ -527,7 +528,25 @@ export function SimpleHnmoView({
         setPendingAction(null);
         setStepUpErr(null);
       } else {
-        setStepUpErr(err instanceof Error ? err.message : 'Action failed.');
+        const apiErr = err instanceof ApiError ? err : null;
+        const apiDetails =
+          apiErr?.details && typeof apiErr.details === 'object'
+            ? (apiErr.details as { messageVi?: unknown; bridgeErrorCode?: unknown })
+            : null;
+        setStepUpErr(
+          translateHnmoActionError(
+            {
+              status: apiErr?.status ?? null,
+              code: apiErr?.code ?? null,
+              bridgeErrorCode:
+                apiErr?.bridgeErrorCode ??
+                (typeof apiDetails?.bridgeErrorCode === 'string' ? apiDetails.bridgeErrorCode : null),
+              message: err instanceof Error ? err.message : null,
+              messageVi: typeof apiDetails?.messageVi === 'string' ? apiDetails.messageVi : null,
+            },
+            lang,
+          ),
+        );
       }
     } finally {
       setStepUpBusy(false);
@@ -572,10 +591,24 @@ export function SimpleHnmoView({
         return;
       }
       if (force) {
+        const apiErr = err instanceof ApiError ? err : null;
+        const apiDetails =
+          apiErr?.details && typeof apiErr.details === 'object'
+            ? (apiErr.details as { messageVi?: unknown; bridgeErrorCode?: unknown })
+            : null;
         setHnmoUpdateCheckError(
-          err instanceof Error
-            ? err.message
-            : bi('Không kiểm tra được bản cập nhật HNMO.', 'Could not check for HNMO updates.'),
+          translateHnmoActionError(
+            {
+              status: apiErr?.status ?? null,
+              code: apiErr?.code ?? null,
+              bridgeErrorCode:
+                apiErr?.bridgeErrorCode ??
+                (typeof apiDetails?.bridgeErrorCode === 'string' ? apiDetails.bridgeErrorCode : null),
+              message: err instanceof Error ? err.message : null,
+              messageVi: typeof apiDetails?.messageVi === 'string' ? apiDetails.messageVi : null,
+            },
+            lang,
+          ),
         );
       }
     } finally {
