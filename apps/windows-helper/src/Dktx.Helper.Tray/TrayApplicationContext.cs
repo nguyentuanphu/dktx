@@ -147,6 +147,37 @@ public sealed class TrayApplicationContext : ApplicationContext
         return $"HVR.Remote.Pipe.{hash}";
     }
 
+    /// <summary>
+    /// Reads the one-time setup code that our own local Control Plane wrote into its user-only data folder,
+    /// so the HVR window can fill it in for a new user (they cannot see that hidden file).
+    /// </summary>
+    internal static string? ReadLocalSetupCode(string serverDataDirectory)
+    {
+        try
+        {
+            var path = Path.Combine(serverDataDirectory, "bootstrap.token");
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var info = new FileInfo(path);
+            if (info.Length is <= 0 or > 512 || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                return null;
+            }
+
+            var code = File.ReadAllText(path).Trim();
+            return code.Length is >= 16 and <= 256 && code.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
+                ? code
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal static PipeSecurity? BuildActivationPipeSecurity()
     {
         using var identity = WindowsIdentity.GetCurrent();
@@ -451,9 +482,11 @@ public sealed class TrayApplicationContext : ApplicationContext
             if (openWindowOnReady || bootstrapRequired)
             {
                 var target = bootstrapRequired ? $"{url.TrimEnd('/')}/#/guide" : url;
+                var setupCode = bootstrapRequired ? ReadLocalSetupCode(_config.ManagedServerDataDirectory) : null;
                 _uiContext.Post(_ =>
                 {
                     var win = EnsureMainWindowCreated();
+                    win.SetPendingSetupCode(setupCode);
                     win.ShowAndFocus();
                     _ = win.NavigateToDashboardAsync(target, url);
                 }, null);

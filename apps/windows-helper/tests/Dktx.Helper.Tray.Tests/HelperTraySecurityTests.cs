@@ -835,6 +835,43 @@ public sealed class HelperTraySecurityTests : IDisposable
     }
 
     [Fact]
+    public void ReadLocalSetupCode_ReadsOnlyAPlainCodeFromTheLocalDataFolder()
+    {
+        var dir = Path.Combine(_tempRoot, "HVR-SetupCode");
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "bootstrap.token");
+
+        Assert.Null(TrayApplicationContext.ReadLocalSetupCode(dir));
+
+        File.WriteAllText(file, "wDJhry9oJO_fHyJdXkFdCthjrH67-0YH\r\n");
+        Assert.Equal("wDJhry9oJO_fHyJdXkFdCthjrH67-0YH", TrayApplicationContext.ReadLocalSetupCode(dir));
+
+        File.WriteAllText(file, "abc'); alert(1); //xxxxxxxxxxxx");
+        Assert.Null(TrayApplicationContext.ReadLocalSetupCode(dir));
+
+        File.WriteAllText(file, "short");
+        Assert.Null(TrayApplicationContext.ReadLocalSetupCode(dir));
+
+        File.WriteAllText(file, new string('a', 600));
+        Assert.Null(TrayApplicationContext.ReadLocalSetupCode(dir));
+    }
+
+    [Fact]
+    public void HvrMainWindow_SetupCodeScriptAndPageLanguageParsing_AreSafe()
+    {
+        var script = HvrMainWindow.BuildSetupCodeScript("ab\"c'</script>");
+        Assert.Contains("sessionStorage.setItem('hvr.setupCode',", script);
+        Assert.Contains("\\u0022", script);
+        Assert.DoesNotContain("</script>", script);
+
+        Assert.Equal(HvrUiLanguage.Vi, HvrMainWindow.ParsePageLanguage("\"vi\""));
+        Assert.Equal(HvrUiLanguage.En, HvrMainWindow.ParsePageLanguage("\"en\""));
+        Assert.Null(HvrMainWindow.ParsePageLanguage("null"));
+        Assert.Null(HvrMainWindow.ParsePageLanguage("\"fr\""));
+        Assert.Null(HvrMainWindow.ParsePageLanguage(null));
+    }
+
+    [Fact]
     public async Task TrayApplicationContext_ActivationPipe_WorksWithTheRealUserOnlyPipeSecurity()
     {
         // The running app passes a PipeSecurity for the current user (not null). A second start must reach it.

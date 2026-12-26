@@ -59,6 +59,7 @@ function defaultDeviceLabel(): string {
 export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginPageProps) {
   const { lang, toggleLang, bi } = useSimpleMode();
   const [setupToken, setSetupToken] = useState('');
+  const [setupCodeFilled, setSetupCodeFilled] = useState(false);
   const [loginName, setLoginName] = useState(bootstrapRequired ? 'admin' : '');
   const [bootstrapGoogleEmail, setBootstrapGoogleEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -160,22 +161,45 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     };
   }, [bootstrapRequired]);
 
+  useEffect(() => {
+    if (!bootstrapRequired || typeof window === 'undefined') return undefined;
+    // The HVR window on this computer hands over the one-time code from its own data folder.
+    const takeCode = () => {
+      try {
+        const code = window.sessionStorage.getItem('hvr.setupCode');
+        if (code) {
+          window.sessionStorage.removeItem('hvr.setupCode');
+          setSetupToken(code);
+          setSetupCodeFilled(true);
+        }
+      } catch {
+        // Storage blocked: the user can still paste the code.
+      }
+    };
+    takeCode();
+    window.addEventListener('hvr-setup-code', takeCode);
+    return () => window.removeEventListener('hvr-setup-code', takeCode);
+  }, [bootstrapRequired]);
+
   const handleBootstrap = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
 
     const trimmedToken = setupToken.trim();
     if (!trimmedToken) {
-      setError('One-time setup token is required (check the local startup console or bootstrap.token file).');
+      setError(bi(
+        'Cần mã cài đặt một lần. Trong cửa sổ HVR trên máy tính mã được điền sẵn; nếu ô trống, bấm Tải lại.',
+        'The one-time setup code is needed. In the HVR window on your computer it is filled in for you; if the box is empty, press Reload.',
+      ));
       return;
     }
     const trimmedName = loginName.trim();
     if (trimmedName.length < 3) {
-      setError('Admin login name must be at least 3 characters.');
+      setError(bi('Tên đăng nhập cần ít nhất 3 ký tự.', 'The login name needs at least 3 characters.'));
       return;
     }
     if (password.length < 12) {
-      setError('Admin password must be at least 12 characters.');
+      setError(bi('Mật khẩu cần ít nhất 12 ký tự.', 'The password needs at least 12 characters.'));
       return;
     }
     let classes = 0;
@@ -184,11 +208,14 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     if (/[0-9]/.test(password)) classes += 1;
     if (/[^A-Za-z0-9]/.test(password)) classes += 1;
     if (classes < 3) {
-      setError('Password must include at least 3 of: lowercase, uppercase, digits, symbols.');
+      setError(bi(
+        'Mật khẩu cần có ít nhất 3 trong 4 loại: chữ thường, chữ hoa, số, ký tự đặc biệt.',
+        'The password needs at least 3 of: lowercase, uppercase, numbers, symbols.',
+      ));
       return;
     }
     if (password !== confirmPassword) {
-      setError('Password confirmation does not match.');
+      setError(bi('Hai mật khẩu chưa giống nhau.', 'The two passwords are not the same.'));
       return;
     }
 
@@ -209,7 +236,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
         onAuthenticated(result.user);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to initialize admin account.');
+      setError(err instanceof Error ? err.message : bi('Không tạo được tài khoản quản trị.', 'Could not create the administrator account.'));
     } finally {
       setBusy(false);
     }
@@ -220,7 +247,10 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     if (!pendingBootstrapUser) return;
     const code = bootstrapVerifyCode.replace(/\D/g, '').slice(0, 6);
     if (code.length !== 6) {
-      setError('Enter the 6-digit code from your authenticator app or skip to Security settings.');
+      setError(bi(
+        'Nhập mã 6 số từ ứng dụng xác thực, hoặc bấm "Để sau".',
+        'Enter the 6-digit code from your authenticator app, or press "Later".',
+      ));
       return;
     }
 
@@ -465,10 +495,12 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                 {bi('Mã cài đặt một lần', 'One-time setup code')}
               </label>
               <div className="dktx-hint" style={{ fontSize: 12, marginTop: -2, marginBottom: 2 }}>
-                {bi(
-                  'Xem trong cửa sổ khởi động HVR hoặc file bootstrap.token trên máy chủ.',
-                  'Found in the HVR startup window or bootstrap.token file on the server.',
-                )}
+                {setupCodeFilled
+                  ? bi('HVR trên máy này đã tự điền mã.', 'HVR on this computer has filled in the code for you.')
+                  : bi(
+                      'Trong cửa sổ HVR trên máy tính, mã được điền sẵn. Nếu mở bằng trình duyệt: lấy mã trong file bootstrap.token ở thư mục dữ liệu HVR.',
+                      'In the HVR window on your computer the code is filled in for you. In a browser: copy it from the bootstrap.token file in the HVR data folder.',
+                    )}
               </div>
               <input
                 id="boot-setup-token"

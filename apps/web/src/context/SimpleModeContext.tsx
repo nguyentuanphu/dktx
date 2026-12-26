@@ -87,8 +87,26 @@ export function SimpleModeProvider({ children }: { children: ReactNode }) {
       } catch {
         // Ignore storage quota errors cleanly.
       }
+      // Inside the HVR desktop window, tell the window so its top bar uses the same language.
+      try {
+        const host = (window as unknown as { chrome?: { webview?: { postMessage?: (m: string) => void } } }).chrome?.webview;
+        host?.postMessage?.(`hvr-lang:${next}`);
+      } catch {
+        // Not inside the HVR window.
+      }
     }
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    // The HVR window's own language button asks the page to follow.
+    const onSetLang = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      if (detail === 'vi' || detail === 'en') setLang(detail);
+    };
+    window.addEventListener('hvr-set-lang', onSetLang);
+    return () => window.removeEventListener('hvr-set-lang', onSetLang);
+  }, [setLang]);
 
   const toggleLang = useCallback(() => {
     setLang(lang === 'vi' ? 'en' : 'vi');

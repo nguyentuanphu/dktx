@@ -1367,7 +1367,7 @@ export function AuditSecurityPage({
                     </td>
                     <td>
                       <span className={u.totpEnabled || u.passkeyCount > 0 ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-warn'}>
-                        {u.totpEnabled ? 'TOTP' : 'No TOTP'} · {u.passkeyCount} passkey(s)
+                        {u.totpEnabled ? bi('Có mã 6 số', '6-digit code on') : bi('Chưa có mã 6 số', 'No 6-digit code')} · {bi(`${u.passkeyCount} passkey`, `${u.passkeyCount} passkey${u.passkeyCount === 1 ? '' : 's'}`)}
                       </span>
                     </td>
                     <td>
@@ -1828,7 +1828,7 @@ export function AuditSecurityPage({
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                      <strong>{folder.label}</strong>
+                      <strong>{folder.label === 'Control Plane Data Directory' ? bi('Thư mục dữ liệu HVR', 'HVR data folder') : folder.label}</strong>
                       <span className={folder.userOnly ? 'dktx-badge dktx-badge-ok' : 'dktx-badge dktx-badge-danger'}>
                         {folder.userOnly ? bi('Chỉ user này', 'User-Only') : bi('Bị lộ quyền', 'Exposed')}
                       </span>
