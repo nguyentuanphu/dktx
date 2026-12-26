@@ -321,7 +321,22 @@ export function SimpleHnmoView({
       const res = await api.listHnmoPlayers(selectedInstance.id);
       setPlayers(res.players);
     } catch (err) {
-      setError(err);
+      const apiErr = err instanceof ApiError ? err : null;
+      setError(
+        translateHnmoActionError(
+          {
+            status: apiErr?.status ?? null,
+            code: apiErr?.code ?? null,
+            bridgeErrorCode: apiErr?.bridgeErrorCode ?? null,
+            message: err instanceof Error ? err.message : null,
+            messageVi:
+              apiErr?.details && typeof apiErr.details === 'object' && typeof (apiErr.details as { messageVi?: unknown }).messageVi === 'string'
+                ? ((apiErr.details as { messageVi: string }).messageVi)
+                : null,
+          },
+          lang,
+        ),
+      );
     } finally {
       setLoadingPlayers(false);
     }
@@ -337,7 +352,22 @@ export function SimpleHnmoView({
       const res = await api.listHnmoBackups(selectedInstance.id);
       setV2Backups(res.backups);
     } catch (err) {
-      setError(err);
+      const apiErr = err instanceof ApiError ? err : null;
+      setError(
+        translateHnmoActionError(
+          {
+            status: apiErr?.status ?? null,
+            code: apiErr?.code ?? null,
+            bridgeErrorCode: apiErr?.bridgeErrorCode ?? null,
+            message: err instanceof Error ? err.message : null,
+            messageVi:
+              apiErr?.details && typeof apiErr.details === 'object' && typeof (apiErr.details as { messageVi?: unknown }).messageVi === 'string'
+                ? ((apiErr.details as { messageVi: string }).messageVi)
+                : null,
+          },
+          lang,
+        ),
+      );
     } finally {
       setLoadingBackups(false);
     }
@@ -1249,13 +1279,25 @@ export function SimpleHnmoView({
                 <div className="sm-stat-strip">
                   <div className="sm-stat-box">
                     <div className="sm-stat-label">{bi('Người chơi online', 'Players online')}</div>
-                    <div className="sm-stat-val">{status?.totalOnlinePlayers ?? 0}</div>
+                    <div
+                      className="sm-stat-val"
+                      style={typeof status?.totalOnlinePlayers === 'number' ? undefined : { fontSize: 13.5 }}
+                    >
+                      {typeof status?.totalOnlinePlayers === 'number'
+                        ? status.totalOnlinePlayers
+                        : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
+                    </div>
                   </div>
                   <div className="sm-stat-box">
                     <div className="sm-stat-label">{bi('Phiên bản & Sao lưu', 'Version & Backup')}</div>
                     <div className="sm-stat-val" style={{ fontSize: 13.5 }}>
-                      v{status?.version ?? '—'} ·{' '}
-                      {status?.lastBackupUtc ? formatShortTimestamp(status.lastBackupUtc) : '—'}
+                      {status?.version || status?.lastBackupUtc
+                        ? `${status?.version ? `v${status.version}` : bi('Chưa rõ bản', 'Version unknown')} · ${
+                            status?.lastBackupUtc
+                              ? formatShortTimestamp(status.lastBackupUtc)
+                              : bi('Chưa có sao lưu', 'No backup yet')
+                          }`
+                        : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
                     </div>
                   </div>
                 </div>
@@ -1405,8 +1447,8 @@ export function SimpleHnmoView({
                     ) : (
                       <ul className="sm-checklist">
                         {players.slice(0, 30).map((p, idx) => (
-                          <li key={`${p.realm}-${p.name}-${idx}`}>
-                            <strong>{p.name}</strong> ({p.realm.toUpperCase()} · {p.map})
+                          <li key={`${p.realm ?? 'realm'}-${p.name}-${idx}`}>
+                            <strong>{p.name}</strong> ({(p.realm ?? (p as { season?: string }).season ?? '—').toUpperCase()} · {p.map || '—'})
                           </li>
                         ))}
                       </ul>

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { HnmoControlStatus, HnmoLinkSummary } from '@dktx/shared';
 import {
   formatHnmoUpdateAvailabilityLabel,
+  formatFriendlyUserAgent,
   getCrashRecoveryDisplay,
   hasHnmoUpdateTimedOut,
   isHnmoUpdateDone,
@@ -220,4 +221,12 @@ test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken J
         : 'This peer address is not allowed by HNMO.',
     );
   }
+});
+
+test('formatFriendlyUserAgent shortens Mozilla strings and keeps readable browser+OS', () => {
+  const chromeWin =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  assert.equal(formatFriendlyUserAgent(chromeWin, 'vi'), 'Chrome trên Windows');
+  assert.equal(formatFriendlyUserAgent(chromeWin, 'en'), 'Chrome on Windows');
+  assert.equal(formatFriendlyUserAgent(`${chromeWin} DktxHvrDesktop/1`, 'vi'), 'Ứng dụng HVR trên Windows');
 });

@@ -255,6 +255,37 @@ export function translateHnmoActionError(
   return 'The HNMO server could not complete this action right now.';
 }
 
+/** Shortens a raw browser User-Agent string (e.g. "Mozilla/5.0 ...") into "Chrome trên Windows" / "Chrome on Windows". */
+export function formatFriendlyUserAgent(ua: string | null | undefined, lang: 'vi' | 'en'): string {
+  const raw = (ua ?? '').trim();
+  if (!raw) {
+    return lang === 'vi' ? 'Thiết bị không rõ' : 'Unknown device';
+  }
+  let browser = lang === 'vi' ? 'Trình duyệt' : 'Browser';
+  if (/DktxHvrDesktop/i.test(raw)) {
+    browser = lang === 'vi' ? 'Ứng dụng HVR' : 'HVR App';
+  } else if (/Edg\//i.test(raw)) {
+    browser = 'Edge';
+  } else if (/OPR\/|Opera/i.test(raw)) {
+    browser = 'Opera';
+  } else if (/Firefox\//i.test(raw)) {
+    browser = 'Firefox';
+  } else if (/Chrome\/|CriOS\//i.test(raw)) {
+    browser = 'Chrome';
+  } else if (/Safari\//i.test(raw)) {
+    browser = 'Safari';
+  }
+
+  let os: string | null = null;
+  if (/Windows/i.test(raw)) os = 'Windows';
+  else if (/Android/i.test(raw)) os = 'Android';
+  else if (/iPhone|iPad|iOS/i.test(raw)) os = 'iPhone/iPad';
+  else if (/Macintosh|Mac OS X/i.test(raw)) os = 'Mac';
+  else if (/Linux/i.test(raw)) os = 'Linux';
+
+  return os ? (lang === 'vi' ? `${browser} trên ${os}` : `${browser} on ${os}`) : browser;
+}
+
 export function isHnmoUpdateDone(
   link: HnmoLinkSummary | null,
   targetVersion: string | null,
