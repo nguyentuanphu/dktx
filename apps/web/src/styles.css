@@ -287,7 +287,7 @@ pre,
   }
 
   .dktx-main {
-    padding: 14px 14px calc(var(--bottom-nav-height) + 24px + env(safe-area-inset-bottom));
+    padding: 14px 14px calc(var(--bottom-nav-height) + 56px + env(safe-area-inset-bottom));
   }
 
   .dktx-bottom-nav {
@@ -1567,4 +1567,53 @@ pre,
   .dktx-table-stack select {
     width: 100% !important;
   }
+}
+
+.sm-fold-box {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+}
+
+.sm-fold-box > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.sm-fold-box[open] > summary {
+  margin-bottom: 10px;
+  color: var(--text-primary);
+}
+
+.sm-danger-zone {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(239, 68, 68, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-realm-row-compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+.sm-realm-row-compact .sm-realm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sm-realm-row-compact .sm-realm-action-btn {
+  min-width: 112px;
+  justify-content: center;
 }
