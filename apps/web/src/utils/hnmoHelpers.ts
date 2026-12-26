@@ -267,8 +267,16 @@ export function translateHnmoActionError(
   if (input.status === 409 || msg.includes('http 409')) {
     if (bridgeCode === 'needs_google' || code === 'NEEDS_GOOGLE') {
       return lang === 'vi'
-        ? 'Đăng nhập Google trên máy chủ HNMO để dùng điều khiển từ xa.'
+        ? 'Đăng nhập Google trên server HNMO để dùng điều khiển từ xa.'
         : 'Sign in with Google on the HNMO server to use remote control.';
+    }
+    if (bridgeCode === 'last_visible_season') {
+      if (lang === 'vi' && input.messageVi && !/\bfailed\b/i.test(input.messageVi)) {
+        return input.messageVi;
+      }
+      if (input.message && !/\bfailed\b/i.test(input.message) && !/HTTP 409/i.test(input.message)) {
+        return input.message.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
+      }
     }
     const refusal = translateHnmoUpdateRefusal(input, lang).message;
     if (
@@ -336,7 +344,7 @@ export function formatHnmoConnectionState(
     return {
       kind: 'stopped',
       shortLabel: vi ? 'HNMO đang tắt' : 'HNMO is off',
-      detailReason: vi ? 'Máy chủ báo HNMO đang dừng.' : 'The host reported HNMO is stopped.',
+      detailReason: vi ? 'Server báo HNMO đang dừng.' : 'The host reported HNMO is stopped.',
     };
   }
 
@@ -380,7 +388,7 @@ export function formatHnmoConnectionState(
         kind: 'stopped',
         shortLabel: vi ? 'HNMO đang tắt' : 'HNMO is off',
         detailReason: vi
-          ? 'Máy chủ vẫn bật nhưng cổng HNMO từ chối kết nối.'
+          ? 'Server vẫn bật nhưng cổng HNMO từ chối kết nối.'
           : 'The host is reachable, but the HNMO port refused the connection.',
       };
     }
@@ -397,7 +405,7 @@ export function formatHnmoConnectionState(
         kind: 'unreachable',
         shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
         detailReason: vi
-          ? 'Không kết nối được — chứng chỉ bảo mật máy chủ đã đổi.'
+          ? 'Không kết nối được — chứng chỉ bảo mật server đã đổi.'
           : 'Cannot connect — the server certificate changed.',
       };
     }
@@ -414,8 +422,24 @@ export function formatHnmoConnectionState(
         kind: 'unreachable',
         shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
         detailReason: vi
-          ? 'Không kết nối được — HVR chưa có mạng hoặc không tìm thấy máy chủ.'
+          ? 'Không kết nối được — HVR chưa có mạng hoặc không tìm thấy server.'
           : 'Cannot connect — HVR is offline or could not reach the host.',
+      };
+    }
+
+    if (
+      err.includes('404') ||
+      err.includes('405') ||
+      err.includes('501') ||
+      err.includes('needs_hnmo_109') ||
+      err.includes('1.0.9')
+    ) {
+      return {
+        kind: 'unreachable',
+        shortLabel: vi ? 'Cần HNMO 1.0.9' : 'Needs HNMO 1.0.9',
+        detailReason: vi
+          ? 'Server đang chạy HNMO cũ (cần HNMO 1.0.9 trở lên).'
+          : 'This server runs an older HNMO (needs HNMO 1.0.9 or later).',
       };
     }
 
@@ -439,7 +463,7 @@ export function formatHnmoConnectionState(
       kind: 'unreachable',
       shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
       detailReason: vi
-        ? 'Không kết nối được — máy chủ không phản hồi.'
+        ? 'Không kết nối được — server không phản hồi.'
         : 'Cannot connect — the server did not respond.',
     };
   }
@@ -447,7 +471,7 @@ export function formatHnmoConnectionState(
   return {
     kind: 'unknown',
     shortLabel: vi ? 'Chưa biết (chưa đồng bộ)' : 'Unknown (not synced yet)',
-    detailReason: vi ? 'Chưa đồng bộ trạng thái từ máy chủ.' : 'Status has not been synced yet.',
+    detailReason: vi ? 'Chưa đồng bộ trạng thái từ server.' : 'Status has not been synced yet.',
   };
 }
 

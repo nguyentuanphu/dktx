@@ -161,6 +161,22 @@ test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken J
     assert.doesNotMatch(m409, /\bfailed\b/i);
     assert.doesNotMatch(m409, /HTTP 409/i);
 
+    const mLastVisible = translateHnmoActionError(
+      {
+        status: 409,
+        bridgeErrorCode: 'last_visible_season',
+        message: 'At least one season must stay visible in the launcher.',
+        messageVi: 'Cần giữ ít nhất một season hiển thị trên launcher.',
+      },
+      lang,
+    );
+    assert.equal(
+      mLastVisible,
+      lang === 'vi'
+        ? 'Cần giữ ít nhất một season hiển thị trên launcher.'
+        : 'At least one season must stay visible in the launcher.',
+    );
+
     const m401 = translateHnmoActionError({ status: 403, code: 'REPAIR_REQUIRED', message: 'HTTP 401' }, lang);
     assert.match(m401, lang === 'vi' ? /ghép nối lại/i : /pair again/i);
     assert.doesNotMatch(m401, /\bfailed\b/i);
@@ -278,7 +294,30 @@ test('formatHnmoConnectionState reports Không kết nối được with specifi
   const timeout = formatHnmoConnectionState(makeLink({ lastError: 'request timed out after 5000ms' }), null, 'vi');
   assert.equal(timeout.kind, 'unreachable');
   assert.equal(timeout.shortLabel, 'Không kết nối được');
-  assert.match(timeout.detailReason, /không phản hồi/i);
+  assert.match(timeout.detailReason, /server không phản hồi/i);
+
+  const older108Vi = formatHnmoConnectionState(
+    makeLink({ lastError: 'HNMO Bridge HTTP 404 on /api/control/v2/status' }),
+    null,
+    'vi',
+  );
+  assert.equal(older108Vi.kind, 'unreachable');
+  assert.equal(older108Vi.shortLabel, 'Cần HNMO 1.0.9');
+  assert.match(older108Vi.detailReason, /1\.0\.9/);
+
+  const older108En = formatHnmoConnectionState(
+    makeLink({ lastError: 'NEEDS_HNMO_109' }),
+    null,
+    'en',
+  );
+  assert.equal(older108En.kind, 'unreachable');
+  assert.equal(older108En.shortLabel, 'Needs HNMO 1.0.9');
+  assert.match(older108En.detailReason, /1\.0\.9/);
+
+  const refused403 = formatHnmoConnectionState(makeLink({ lastError: 'HTTP 403 forbidden' }), null, 'vi');
+  assert.equal(refused403.kind, 'unreachable');
+  assert.equal(refused403.shortLabel, 'Không kết nối được');
+  assert.match(refused403.detailReason, /hết hạn/i);
 
   const unknown = formatHnmoConnectionState(makeLink({ lastError: null, rePairRequired: false }), null, 'vi');
   assert.equal(unknown.kind, 'unknown');
