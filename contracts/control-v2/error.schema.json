@@ -37,7 +37,18 @@
         "restore_failed",
         "operation_failed",
         "payload_too_large",
-        "rate_limited"
+        "rate_limited",
+        "needs_google",
+        "last_visible_season",
+        "invalid_visibility",
+        "invalid_player",
+        "player_not_online",
+        "season_not_on",
+        "season_no_answer",
+        "invalid_message",
+        "autostart_failed",
+        "invalid_theme",
+        "settings_not_saved"
       ]
     },
     "message": { "type": "string" },

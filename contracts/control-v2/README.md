@@ -45,5 +45,12 @@ Auth errors:
 - `emergency-lock.schema.json` / `emergency-lock.fixture.json` — `POST /api/control/v2/emergency-lock` (`Operator`, requires typing machine name or configured host label)
 - `restore.schema.json` / `restore.fixture.json` — `POST /api/control/v2/restore` (`Administrator`, requires typing machine name or configured host label)
 - `host-window.schema.json` / `host-window.fixture.json` — `POST /api/control/v2/host-window/{maintenance|weekend-boost|restart-countdown|restart-countdown/cancel}` (`Operator`)
+- Additional 1.0.9 routes:
+  - `POST /api/control/v2/realms/{realm}/visibility` (`Operator`) — toggle launcher season visibility (`{ visible }`; refuses hiding last visible season with `409 last_visible_season`)
+  - `POST /api/control/v2/kick-player` (`Operator`) — disconnect an online character
+  - `POST /api/control/v2/broadcast` (`Operator`) — send an in-game notice (`1..160` chars)
+  - `POST /api/control/v2/autostart` (`Administrator`) — toggle Start with Windows
+  - `POST /api/control/v2/theme` (`Operator`) — sync UI color theme
+  - `POST /api/control/v2/connection-check` (`Viewer`) — run local/external port checks
 
 Both `HNMO` and external fleet managers validate serialized payloads against these schemas and fixtures to catch API shape drift automatically.
