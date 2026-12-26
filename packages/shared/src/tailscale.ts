@@ -222,3 +222,39 @@ export function extractHnmoPairingCode(rawInput: string | null | undefined): str
   }
   return trimmed;
 }
+
+const MAX_HNMO_SERVER_NAME_LENGTH = 64;
+
+function cleanHnmoServerName(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > MAX_HNMO_SERVER_NAME_LENGTH
+    ? cleaned.slice(0, MAX_HNMO_SERVER_NAME_LENGTH).trim()
+    : cleaned;
+}
+
+/**
+ * Picks the name for a machine created by pairing straight with HNMO:
+ * the HNMO server's own name first, then a name the user's screen already knew
+ * (e.g. the private-network peer name), and finally "HNMO <address>" — never a bare id.
+ */
+export function resolveHnmoServerName(input: {
+  serverName?: string | null;
+  hint?: string | null;
+  bridgeBaseUrl: string;
+}): string {
+  const fromServer = cleanHnmoServerName(input.serverName);
+  if (fromServer) return fromServer;
+  const fromHint = cleanHnmoServerName(input.hint);
+  if (fromHint) return fromHint;
+  let host = '';
+  try {
+    host = new URL(input.bridgeBaseUrl.trim()).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    host = '';
+  }
+  return host ? `HNMO ${host}` : 'HNMO';
+}

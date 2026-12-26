@@ -147,14 +147,58 @@ public sealed class TrayApplicationContext : ApplicationContext
         return $"HVR.Remote.Pipe.{hash}";
     }
 
+    /// <summary>
+    /// Reads the one-time setup code that our own local Control Plane wrote into its user-only data folder,
+    /// so the HVR window can fill it in for a new user (they cannot see that hidden file).
+    /// </summary>
+    internal static string? ReadLocalSetupCode(string serverDataDirectory)
+    {
+        try
+        {
+            var path = Path.Combine(serverDataDirectory, "bootstrap.token");
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var info = new FileInfo(path);
+            if (info.Length is <= 0 or > 512 || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                return null;
+            }
+
+            var code = File.ReadAllText(path).Trim();
+            return code.Length is >= 16 and <= 256 && code.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
+                ? code
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static PipeSecurity? BuildActivationPipeSecurity()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var userSid = identity.User;
+        if (userSid is null)
+        {
+            return null;
+        }
+
+        var pipeSecurity = new PipeSecurity();
+        pipeSecurity.AddAccessRule(new PipeAccessRule(userSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return pipeSecurity;
+    }
+
     internal static NamedPipeServerStream CreateActivationPipeServer(
         string pipeName,
         PipeSecurity? pipeSecurity)
     {
-        const PipeOptions serverOptions =
-            PipeOptions.Asynchronous |
-            PipeOptions.CurrentUserOnly |
-            PipeOptions.FirstPipeInstance;
+        // .NET refuses a PipeSecurity together with PipeOptions.CurrentUserOnly, so use exactly one of them:
+        // the explicit user-only ACL when we have one, otherwise CurrentUserOnly.
+        const PipeOptions baseOptions = PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance;
 
         return pipeSecurity is not null
             ? NamedPipeServerStreamAcl.Create(
@@ -162,7 +206,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 PipeDirection.In,
                 1,
                 PipeTransmissionMode.Byte,
-                serverOptions,
+                baseOptions,
                 0,
                 0,
                 pipeSecurity)
@@ -171,7 +215,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 PipeDirection.In,
                 1,
                 PipeTransmissionMode.Byte,
-                serverOptions);
+                baseOptions | PipeOptions.CurrentUserOnly);
     }
 
     public static bool TrySignalExistingInstanceToShow(string? scopeDirectory = null)
@@ -270,13 +314,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             Enabled = false,
         };
-        var openWindowItem = new ToolStripMenuItem("Show HVR App Window", null, (_, _) => _ = OpenAppWindowAsync(null, interactiveErrors: true));
-        var openDashItem = new ToolStripMenuItem("Open Web Console in Browser", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
-        var openSetupItem = new ToolStripMenuItem("Open Built-In Setup && Auto-Discovery", null, (_, _) => _ = OpenAppWindowAsync("/#/guide", interactiveErrors: true));
-        var openHnmoItem = new ToolStripMenuItem("Open Local HNMO Admin Panel (Auto-Detect)", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
-        var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
-        var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
-        var checkUpdatesItem = new ToolStripMenuItem("Check for HVR Updates...", null, (_, _) => _ = CheckAndPromptUpdateAsync());
+        var openWindowItem = new ToolStripMenuItem("Mở cửa sổ HVR / Show HVR window", null, (_, _) => _ = OpenAppWindowAsync(null, interactiveErrors: true));
+        var openDashItem = new ToolStripMenuItem("Mở trong trình duyệt / Open in browser", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
+        var openSetupItem = new ToolStripMenuItem("Thiết lập / Setup", null, (_, _) => _ = OpenAppWindowAsync("/#/guide", interactiveErrors: true));
+        var openHnmoItem = new ToolStripMenuItem("Mở Trang Quản Trị HNMO trên máy này / Open HNMO Admin Panel on this PC", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
+        var manageKeysItem = new ToolStripMenuItem("Khóa SSH… / SSH keys…", null, (_, _) => ShowManageKeysDialog());
+        var pairingItem = new ToolStripMenuItem("Cài đặt kết nối… / Connection settings…", null, (_, _) => ShowPairingSettingsDialog());
+        var checkUpdatesItem = new ToolStripMenuItem("Kiểm tra bản mới… / Check for updates…", null, (_, _) => _ = CheckAndPromptUpdateAsync());
         var fixAclMenuItem = new ToolStripMenuItem("Fix Folder Permissions / Sửa quyền thư mục...", null, (_, _) =>
         {
             var report = _config.EnforceUserOnlyDirectoryPermissions();
@@ -298,7 +342,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
         });
 
-        _startupMenuItem = new ToolStripMenuItem("Start With Windows")
+        _startupMenuItem = new ToolStripMenuItem("Bật cùng Windows / Start with Windows")
         {
             Checked = HelperConfigStore.IsStartWithWindowsEnabled(),
             CheckOnClick = true,
@@ -309,7 +353,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _startupMenuItem.Checked = HelperConfigStore.IsStartWithWindowsEnabled();
         };
 
-        var quitItem = new ToolStripMenuItem("Quit (Stop Local Server && Tray)", null, (_, _) => QuitApplication());
+        var quitItem = new ToolStripMenuItem("Thoát HVR / Quit HVR", null, (_, _) => QuitApplication());
 
         menu.Items.AddRange([
             statusItem,
@@ -345,7 +389,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             ShowPairingSettingsDialog,
             () => ShowTrayBalloon(
                 "HNMO VPS Remote (HVR)",
-                "HVR is still running in the system tray. Double-click the tray icon anytime to re-open.",
+                "HVR vẫn chạy ở góc dưới bên phải. Bấm đúp vào biểu tượng để mở lại. / HVR is still running at the bottom right. Double-click its icon to open it again.",
                 ToolTipIcon.Info),
             configStore: _config);
         return _mainWindow;
@@ -354,14 +398,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private async Task RunActivationPipeListenerAsync(CancellationToken ct)
     {
         var pipeName = BuildSingleInstancePipeName();
-        using var identity = WindowsIdentity.GetCurrent();
-        var userSid = identity.User;
-        PipeSecurity? pipeSecurity = null;
-        if (userSid is not null)
-        {
-            pipeSecurity = new PipeSecurity();
-            pipeSecurity.AddAccessRule(new PipeAccessRule(userSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-        }
+        var pipeSecurity = BuildActivationPipeSecurity();
 
         while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
         {
@@ -445,9 +482,11 @@ public sealed class TrayApplicationContext : ApplicationContext
             if (openWindowOnReady || bootstrapRequired)
             {
                 var target = bootstrapRequired ? $"{url.TrimEnd('/')}/#/guide" : url;
+                var setupCode = bootstrapRequired ? ReadLocalSetupCode(_config.ManagedServerDataDirectory) : null;
                 _uiContext.Post(_ =>
                 {
                     var win = EnsureMainWindowCreated();
+                    win.SetPendingSetupCode(setupCode);
                     win.ShowAndFocus();
                     _ = win.NavigateToDashboardAsync(target, url);
                 }, null);
@@ -1127,7 +1166,34 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private int _applyingUpdate;
+
     private async Task<(bool Ok, string Message, string? RestartVersion)> ApplyUpdateInternalAsync(
+        string origin,
+        CancellationToken ct)
+    {
+        if (Interlocked.Exchange(ref _applyingUpdate, 1) == 1)
+        {
+            return (false, HvrUpdater.AlreadyUpdatingMessage, null);
+        }
+
+        var keepFlag = false;
+        try
+        {
+            var result = await ApplyUpdateCoreAsync(origin, ct).ConfigureAwait(false);
+            keepFlag = result.Ok; // HVR is about to quit and restart; keep refusing further clicks.
+            return result;
+        }
+        finally
+        {
+            if (!keepFlag)
+            {
+                Volatile.Write(ref _applyingUpdate, 0);
+            }
+        }
+    }
+
+    private async Task<(bool Ok, string Message, string? RestartVersion)> ApplyUpdateCoreAsync(
         string origin,
         CancellationToken ct)
     {
@@ -1190,13 +1256,30 @@ public sealed class TrayApplicationContext : ApplicationContext
             CreateNoWindow = true,
         };
 
-        // Stop the managed backend first so node.exe releases files inside apps/server/dist cleanly.
-        _localServer.Dispose();
-
-        if (Process.Start(psi) is null)
+        // Start the applier FIRST. If it cannot start, nothing has been stopped and the old version keeps working.
+        // The applier waits for this HVR process to exit, and we stop the local backend before exiting, so
+        // node.exe has released files inside apps/server/dist before anything is replaced.
+        Process? applier;
+        try
         {
-            return (false, "Failed to start background update applier.", null);
+            applier = Process.Start(psi);
         }
+        catch (Exception ex)
+        {
+            applier = null;
+            TryDeleteFile(scriptPath);
+            SetTrayTooltip(DefaultTrayTooltip());
+            return (false, $"Could not start the update. HVR keeps running the current version. / Không bắt đầu cập nhật được, HVR vẫn chạy bản hiện tại. ({ex.Message})", null);
+        }
+
+        if (applier is null)
+        {
+            TryDeleteFile(scriptPath);
+            SetTrayTooltip(DefaultTrayTooltip());
+            return (false, "Could not start the update. HVR keeps running the current version. / Không bắt đầu cập nhật được, HVR vẫn chạy bản hiện tại.", null);
+        }
+
+        _localServer.Dispose();
 
         _ = Task.Run(async () =>
         {

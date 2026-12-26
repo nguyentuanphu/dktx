@@ -186,6 +186,7 @@ internal sealed class HvrMainWindow : Form
         _languageButton.Click += (_, _) =>
         {
             SetLanguage(_language == HvrUiLanguage.En ? HvrUiLanguage.Vi : HvrUiLanguage.En);
+            _ = PushToolbarLanguageToPageAsync();
         };
 
         _topBar.Controls.Add(_backButton);
@@ -316,6 +317,110 @@ internal sealed class HvrMainWindow : Form
         _language = language;
         ApplyLocalization();
         ApplyToolbarScaleForDpi(_appliedDpi);
+    }
+
+    private string? _pendingSetupCode;
+
+    /// <summary>
+    /// One-time setup code read from our own local Control Plane. It is handed only to the local
+    /// HVR page (loopback, same origin as the configured dashboard) and forgotten once handed over.
+    /// </summary>
+    public void SetPendingSetupCode(string? code)
+    {
+        _pendingSetupCode = string.IsNullOrWhiteSpace(code) ? null : code;
+    }
+
+    internal static string BuildSetupCodeScript(string code)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(code);
+        return "try{sessionStorage.setItem('hvr.setupCode'," + json + ");window.dispatchEvent(new Event('hvr-setup-code'));}catch(e){}";
+    }
+
+    internal static HvrUiLanguage? ParsePageLanguage(string? scriptResult)
+    {
+        var value = scriptResult?.Trim().Trim('"');
+        return value switch
+        {
+            "vi" => HvrUiLanguage.Vi,
+            "en" => HvrUiLanguage.En,
+            _ => null,
+        };
+    }
+
+    private bool IsLocalAppPage()
+    {
+        return _configuredDashboardUri is not null &&
+               _webView.Source is not null &&
+               TailscaleGuard.IsLoopbackHost(_webView.Source.Host) &&
+               IsSameAppOrigin(_webView.Source, _configuredDashboardUri);
+    }
+
+    private async Task SyncWithLocalPageAsync()
+    {
+        var core = _webView.CoreWebView2;
+        if (core is null || IsDisposed || !IsLocalAppPage())
+        {
+            return;
+        }
+
+        try
+        {
+            if (_pendingSetupCode is { } code)
+            {
+                _pendingSetupCode = null;
+                await core.ExecuteScriptAsync(BuildSetupCodeScript(code)).ConfigureAwait(true);
+            }
+
+            // The toolbar follows the language chosen on the page.
+            var lang = ParsePageLanguage(await core.ExecuteScriptAsync(
+                "(function(){try{return localStorage.getItem('dktx.ui.lang')||'vi';}catch(e){return null;}})()").ConfigureAwait(true));
+            if (lang is { } l && l != _language)
+            {
+                SetLanguage(l);
+            }
+        }
+        catch
+        {
+            // Page sync is best-effort; the page itself still works.
+        }
+    }
+
+    private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        if (IsDisposed || !IsLocalAppPage()) return;
+        if (!Uri.TryCreate(e.Source, UriKind.Absolute, out var src) || _configuredDashboardUri is null ||
+            !IsSameAppOrigin(src, _configuredDashboardUri))
+        {
+            return;
+        }
+
+        string? message;
+        try { message = e.TryGetWebMessageAsString(); } catch { return; }
+        var lang = message switch
+        {
+            "hvr-lang:vi" => HvrUiLanguage.Vi,
+            "hvr-lang:en" => HvrUiLanguage.En,
+            _ => (HvrUiLanguage?)null,
+        };
+        if (lang is { } l && l != _language)
+        {
+            SetLanguage(l);
+        }
+    }
+
+    private async Task PushToolbarLanguageToPageAsync()
+    {
+        var core = _webView.CoreWebView2;
+        if (core is null || IsDisposed || !IsLocalAppPage()) return;
+        var code = _language == HvrUiLanguage.Vi ? "vi" : "en";
+        try
+        {
+            await core.ExecuteScriptAsync(
+                "try{window.dispatchEvent(new CustomEvent('hvr-set-lang',{detail:'" + code + "'}));}catch(e){}").ConfigureAwait(true);
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>
@@ -718,6 +823,7 @@ internal sealed class HvrMainWindow : Form
         core.NewWindowRequested += OnNewWindowRequested;
         core.DownloadStarting += OnDownloadStarting;
         core.PermissionRequested += OnPermissionRequested;
+        core.WebMessageReceived += OnWebMessageReceived;
         core.NavigationCompleted += (_, args) =>
         {
             if (IsDisposed) return;
@@ -755,6 +861,7 @@ internal sealed class HvrMainWindow : Form
             {
                 _statusKind = StatusDisplayKind.Connected;
                 ApplyStatusText();
+                _ = SyncWithLocalPageAsync();
             }
         };
 

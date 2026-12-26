@@ -9,6 +9,7 @@ import {
   extractHnmoPairingCode,
   isLoopbackHost,
   isPrivateMeshHost,
+  resolveHnmoServerName,
   validatePrivateBridgeUrl,
   type HnmoConnectionCheckPortResult,
   type HnmoConnectionCheckResult,
@@ -102,6 +103,7 @@ function handleBridgeError(res: Response, err: unknown): void {
   if (err instanceof HnmoBridgeError) {
     let status = 502;
     let code: string = err.code;
+    let errorMessage = err.message;
     let rePairRequired = false;
     let messageVi = err.messageVi;
     if (err.bridgeErrorCode === 'needs_google') {
@@ -110,10 +112,30 @@ function handleBridgeError(res: Response, err: unknown): void {
       messageVi = 'Đăng nhập Google trên máy chủ để dùng điều khiển từ xa';
     } else if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
       status = 400;
+    } else if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) {
+      if (
+        err.statusCode === 404 &&
+        err.bridgeErrorCode &&
+        err.bridgeErrorCode !== 'not_found'
+      ) {
+        status = 404;
+        errorMessage = errorMessage.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
+      } else {
+        status = err.statusCode;
+        code = 'NEEDS_HNMO_109';
+        errorMessage = 'This button needs HNMO 1.0.9 or later on the server.';
+        messageVi = 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.';
+      }
+    } else if (err.statusCode === 409) {
+      status = 409;
+      if (/failed with http 409/i.test(errorMessage)) {
+        errorMessage = 'HNMO is busy right now. Wait a moment and try again.';
+      }
+      messageVi =
+        messageVi ??
+        'HNMO đang bận xử lý việc khác. Vui lòng đợi một chút rồi thử lại.';
     } else if (
       err.statusCode === 400 ||
-      err.statusCode === 404 ||
-      err.statusCode === 409 ||
       err.statusCode === 413 ||
       err.statusCode === 429 ||
       err.statusCode === 504
@@ -125,10 +147,20 @@ function handleBridgeError(res: Response, err: unknown): void {
       rePairRequired = true;
       messageVi =
         messageVi ??
-        'Thiết bị HVR bị từ chối hoặc đã bị thu hồi trên HNMO Bridge — vui lòng ghép nối lại bằng mã 1 lần mới.';
+        'Máy chủ HNMO từ chối mã ghép nối này. Hãy ghép nối lại bằng mã 1 lần mới.';
+    } else if (err.code === 'BRIDGE_UNREACHABLE' && /timed out/i.test(err.message)) {
+      status = 504;
+      code = 'HNMO_TIMEOUT';
+      errorMessage = 'The HNMO server took too long to answer. Check the private network and try again.';
+      messageVi = 'Máy chủ HNMO trả lời quá chậm. Hãy kiểm tra mạng riêng rồi thử lại.';
+    } else if (err.code === 'INVALID_RESPONSE') {
+      status = 502;
+      code = 'INVALID_RESPONSE';
+      errorMessage = 'The HNMO server sent unreadable data (needs HNMO 1.0.9 or later).';
+      messageVi = 'Máy chủ HNMO gửi về dữ liệu không đọc được (cần HNMO bản 1.0.9 trở lên).';
     }
     res.status(status).json({
-      error: err.message,
+      error: errorMessage,
       code,
       ...(rePairRequired ? { rePairRequired: true } : {}),
       ...(err.bridgeErrorCode ? { bridgeErrorCode: err.bridgeErrorCode } : {}),
@@ -137,8 +169,70 @@ function handleBridgeError(res: Response, err: unknown): void {
     });
     return;
   }
-  const msg = err instanceof Error ? err.message : 'HNMO Bridge request failed.';
-  res.status(502).json({ error: msg });
+  const msg = err instanceof Error ? err.message : 'HNMO is not responding right now.';
+  res.status(502).json({
+    error: msg,
+    messageVi: 'Máy chủ HNMO hiện không phản hồi.',
+  });
+}
+
+/**
+ * Plain bilingual reason for a failed "pair with a new HNMO server" attempt.
+ */
+function describePairNewFailure(err: unknown): {
+  status: number;
+  code: string;
+  en: string;
+  vi: string;
+} {
+  if (err instanceof HnmoBridgeError) {
+    if (err.code === 'BRIDGE_UNREACHABLE') {
+      return {
+        status: 504,
+        code: 'HNMO_UNREACHABLE',
+        en: 'No answer from an HNMO server at this address. Check the address and that HNMO is running, then try again.',
+        vi: 'Không có máy chủ HNMO nào trả lời ở địa chỉ này. Hãy kiểm tra lại địa chỉ và chắc rằng HNMO đang chạy, rồi thử lại.',
+      };
+    }
+    if (err.code === 'INVALID_BRIDGE_URL') {
+      return {
+        status: 400,
+        code: 'INVALID_BRIDGE_URL',
+        en: 'This address is not on your private network. Use the Tailscale or home-network address of the HNMO server.',
+        vi: 'Địa chỉ này không thuộc mạng riêng. Hãy dùng địa chỉ Tailscale hoặc mạng nội bộ của máy chủ HNMO.',
+      };
+    }
+    if (err.bridgeErrorCode === 'needs_google') {
+      return {
+        status: 409,
+        code: 'NEEDS_GOOGLE',
+        en: 'Sign in with Google on the HNMO server first, then try again.',
+        vi: 'Hãy đăng nhập Google trên máy chủ HNMO trước, rồi thử lại.',
+      };
+    }
+    if (err.statusCode === 429) {
+      return {
+        status: 429,
+        code: 'TOO_MANY_ATTEMPTS',
+        en: 'Too many tries. Wait a minute, get a new code in the HNMO admin page and try again.',
+        vi: 'Thử quá nhiều lần. Hãy đợi một phút, lấy mã mới trong trang quản trị HNMO rồi thử lại.',
+      };
+    }
+    if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+      return {
+        status: 400,
+        code: 'PAIRING_CODE_REJECTED',
+        en: 'HNMO did not accept this code. It may be wrong, already used or expired. Get a new code in the HNMO admin page.',
+        vi: 'HNMO không nhận mã này. Mã có thể sai, đã dùng rồi hoặc đã hết hạn. Hãy lấy mã mới trong trang quản trị HNMO.',
+      };
+    }
+  }
+  return {
+    status: 502,
+    code: 'HNMO_PAIRING_FAILED',
+    en: 'The HNMO server at this address answered in a way HVR does not understand. Check that it is HNMO and up to date.',
+    vi: 'Máy ở địa chỉ này trả lời không giống máy chủ HNMO. Hãy kiểm tra đúng là HNMO và đã cập nhật bản mới.',
+  };
 }
 
 function resolveReadyBridgeTarget(
@@ -453,6 +547,183 @@ export function createHnmoRouter(services: AppServices): Router {
       handleBridgeError(res, err);
     }
   });
+
+  /**
+   * Pairs with an HNMO server when HVR has no machine for it yet (no Oracle account needed).
+   * The machine is created from the pairing result, named after the HNMO server, and is
+   * stored only after HNMO accepted the code: a wrong code or a silent address stores nothing.
+   */
+  router.post(
+    '/pair-new',
+    requireAuth(services),
+    requireRole(services, 'oci:account_write'),
+    asyncRoute(async (req: Request, res: Response) => {
+      const auth = (req as RequestWithAuth).auth!;
+      const body = (req.body ?? {}) as {
+        bridgeBaseUrl?: unknown;
+        pairingCode?: unknown;
+        code?: unknown;
+        deviceName?: unknown;
+        serverNameHint?: unknown;
+      };
+
+      const bridgeBaseUrl =
+        typeof body.bridgeBaseUrl === 'string' ? body.bridgeBaseUrl.trim() : '';
+      const validation = validatePrivateBridgeUrl(bridgeBaseUrl, {
+        allowLoopback: true,
+        allowedTailnetSuffix: services.config.tailnetSuffix,
+      });
+      if (!validation.valid) {
+        res.status(400).json({
+          error:
+            'This address is not on your private network. Use the Tailscale or home-network address of the HNMO server.',
+          code: 'INVALID_BRIDGE_URL',
+          messageVi:
+            'Địa chỉ này không thuộc mạng riêng. Hãy dùng địa chỉ Tailscale hoặc mạng nội bộ của máy chủ HNMO.',
+          reason: validation.reason ?? null,
+        });
+        return;
+      }
+
+      const rawCode =
+        typeof body.pairingCode === 'string'
+          ? body.pairingCode
+          : typeof body.code === 'string'
+            ? body.code
+            : '';
+      const pairingCode = extractHnmoPairingCode(rawCode);
+      if (!pairingCode) {
+        res.status(400).json({
+          error: 'Enter the pairing code shown in the HNMO admin page.',
+          code: 'PAIRING_CODE_REQUIRED',
+          messageVi: 'Hãy nhập mã ghép nối hiện trong trang quản trị HNMO.',
+        });
+        return;
+      }
+
+      const deviceNameRaw = typeof body.deviceName === 'string' ? body.deviceName.trim() : '';
+      const deviceName = (deviceNameRaw || 'HVR').slice(0, 80);
+
+      const ok = await verifyStepUp(services, req, res, {
+        action: 'oci:account_write',
+        targetType: 'hnmo_link',
+        targetId: bridgeBaseUrl,
+      });
+      if (!ok) return;
+
+      const auditFailure = (error: string) => {
+        services.repos.audit.log({
+          actorUserId: auth.user.id,
+          actorLoginName: auth.user.loginName,
+          actorRole: auth.user.role,
+          sourceIp: auth.sourceIp,
+          operation: 'hnmo.device_paired',
+          targetType: 'hnmo_link',
+          targetId: bridgeBaseUrl,
+          outcome: 'failed',
+          details: { bridgeBaseUrl, newMachine: true, error },
+        });
+      };
+
+      let redeemed: Awaited<ReturnType<typeof services.hnmoBridge.redeemPairing>>;
+      try {
+        redeemed = await services.hnmoBridge.redeemPairing(
+          bridgeBaseUrl,
+          { code: pairingCode, name: deviceName },
+          false,
+        );
+      } catch (err) {
+        auditFailure(err instanceof Error ? err.message : String(err));
+        const plain = describePairNewFailure(err);
+        res.status(plain.status).json({
+          error: plain.en,
+          code: plain.code,
+          messageVi: plain.vi,
+          ...(err instanceof HnmoBridgeError && err.bridgeErrorCode
+            ? { bridgeErrorCode: err.bridgeErrorCode }
+            : {}),
+        });
+        return;
+      }
+
+      const serverName = resolveHnmoServerName({
+        serverName: redeemed.serverName ?? null,
+        hint: typeof body.serverNameHint === 'string' ? body.serverNameHint : null,
+        bridgeBaseUrl,
+      });
+
+      let created: ReturnType<typeof services.repos.createHnmoPairedMachine>;
+      try {
+        created = services.repos.createHnmoPairedMachine({
+          serverName,
+          bridgeBaseUrl,
+          bearerToken: redeemed.token,
+          pairedDeviceId: redeemed.deviceId,
+          pairedDeviceName: redeemed.name,
+          pairedRole: redeemed.role,
+          backupKeyId: redeemed.backupKeyId ?? null,
+          backupKeySaved: redeemed.backupKeySaved,
+          allowedTailnetSuffix: services.config.tailnetSuffix,
+        });
+      } catch (err) {
+        auditFailure(err instanceof Error ? err.message : String(err));
+        res.status(500).json({
+          error: 'HNMO accepted the code but HVR could not save the machine. Please try again with a new code.',
+          code: 'SAVE_FAILED',
+          messageVi:
+            'HNMO đã nhận mã nhưng HVR chưa lưu được máy. Hãy thử lại với mã mới.',
+        });
+        return;
+      }
+
+      services.repos.audit.log({
+        actorUserId: auth.user.id,
+        actorLoginName: auth.user.loginName,
+        actorRole: auth.user.role,
+        sourceIp: auth.sourceIp,
+        operation: 'hnmo.device_paired',
+        targetType: 'hnmo_link',
+        targetId: created.instance.id,
+        outcome: 'success',
+        details: {
+          bridgeBaseUrl: created.link.bridgeBaseUrl,
+          deviceId: redeemed.deviceId,
+          deviceName: redeemed.name,
+          role: redeemed.role,
+          newMachine: true,
+          serverName,
+        },
+      });
+
+      res.status(201).json({
+        instance: created.instance,
+        link: created.link,
+        serverName,
+        device: {
+          deviceId: redeemed.deviceId,
+          name: redeemed.name,
+          role: redeemed.role,
+          createdUtc: redeemed.createdUtc,
+        },
+      });
+
+      const dataDir = services.config.dataDir;
+      if (dataDir && dataDir !== 'memory' && created.link.enabled && created.link.encryptedBackup?.nightlyEnabled) {
+        void exportAndStoreEncryptedBackup({
+          instanceId: created.instance.id,
+          instanceLabel: created.instance.displayName,
+          target: {
+            bridgeBaseUrl: created.link.bridgeBaseUrl,
+            bearerToken: redeemed.token,
+            mockMode: false,
+          },
+          hnmoBridge: services.hnmoBridge,
+          hnmoLinks: services.repos.hnmoLinks,
+          backupsRootDir: path.join(dataDir, 'hnmo-backups'),
+        }).catch(() => {});
+      }
+    }),
+  );
 
   router.post(
     '/pair',

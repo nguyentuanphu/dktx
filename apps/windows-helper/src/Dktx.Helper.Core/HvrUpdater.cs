@@ -504,11 +504,26 @@ public static partial class HvrUpdater
                 : $"Already running the latest HVR release (v{currentVersion}).");
     }
 
-    public static async Task<HvrStagedBundleResult> DownloadAndStageBundleAsync(
+    public static Task<HvrStagedBundleResult> DownloadAndStageBundleAsync(
         HvrUpdateCheckResult check,
         string stageRootDirectory,
         HttpClient httpClient,
         bool allowLoopbackForTests = false,
+        CancellationToken ct = default) =>
+        DownloadAndStageBundleAsync(check, stageRootDirectory, httpClient, allowLoopbackForTests, createArchiveStream: null, ct);
+
+    /// <summary>
+    /// Downloads, verifies and unpacks a release into <c>stageRoot/version/staged</c>. It never touches the
+    /// running install: on ANY failure (broken connection, timeout/cancel, disk full, wrong size or checksum,
+    /// unsafe zip) the half-written folder is removed and the old version keeps working. Only one stage can run
+    /// per stage root at a time (also across two HVR processes); a second one is refused without deleting anything.
+    /// </summary>
+    internal static async Task<HvrStagedBundleResult> DownloadAndStageBundleAsync(
+        HvrUpdateCheckResult check,
+        string stageRootDirectory,
+        HttpClient httpClient,
+        bool allowLoopbackForTests,
+        Func<string, Stream>? createArchiveStream,
         CancellationToken ct = default)
     {
         if (!check.Ok || !check.ManifestVerified || string.IsNullOrWhiteSpace(check.LatestVersion) ||
@@ -523,8 +538,41 @@ public static partial class HvrUpdater
             return new HvrStagedBundleResult(false, null, null, "Refusing non-HTTPS package download URL.");
         }
 
-        var versionDir = Path.Combine(Path.GetFullPath(stageRootDirectory), check.LatestVersion);
-        var zipPath = Path.Combine(versionDir, ResolveArchiveFileName(check.DownloadZipUrl, check.TargetArchitecture));
+        var stageRoot = Path.GetFullPath(stageRootDirectory);
+        Directory.CreateDirectory(stageRoot);
+        FileStream stageLock;
+        try
+        {
+            stageLock = new FileStream(
+                Path.Combine(stageRoot, ".stage.lock"),
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                1,
+                FileOptions.DeleteOnClose);
+        }
+        catch (IOException)
+        {
+            return new HvrStagedBundleResult(false, null, null, AlreadyUpdatingMessage);
+        }
+
+        await using (stageLock.ConfigureAwait(false))
+        {
+            return await StageLockedAsync(check, stageRoot, httpClient, createArchiveStream, ct).ConfigureAwait(false);
+        }
+    }
+
+    public const string AlreadyUpdatingMessage = "Another HVR update is already running. / Một lần cập nhật HVR khác đang chạy.";
+
+    private static async Task<HvrStagedBundleResult> StageLockedAsync(
+        HvrUpdateCheckResult check,
+        string stageRoot,
+        HttpClient httpClient,
+        Func<string, Stream>? createArchiveStream,
+        CancellationToken ct)
+    {
+        var versionDir = Path.Combine(stageRoot, check.LatestVersion!);
+        var zipPath = Path.Combine(versionDir, ResolveArchiveFileName(check.DownloadZipUrl!, check.TargetArchitecture));
         var stagedDir = Path.Combine(versionDir, "staged");
         if (Directory.Exists(versionDir))
         {
@@ -532,6 +580,7 @@ public static partial class HvrUpdater
         }
 
         Directory.CreateDirectory(versionDir);
+        var succeeded = false;
 
         try
         {
@@ -547,7 +596,7 @@ public static partial class HvrUpdater
             }
 
             await using (var remoteStream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-            await using (var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            await using (var fileStream = createArchiveStream?.Invoke(zipPath) ?? new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 var buffer = new byte[65536];
                 long total = 0;
@@ -640,12 +689,19 @@ public static partial class HvrUpdater
                 }
             }
 
+            succeeded = true;
             return new HvrStagedBundleResult(true, stagedRoot, stagedExe, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            TryDeleteDir(versionDir);
             return new HvrStagedBundleResult(false, null, null, $"Failed to stage update bundle: {ex.Message}");
+        }
+        finally
+        {
+            if (!succeeded)
+            {
+                TryDeleteDir(versionDir);
+            }
         }
     }
 

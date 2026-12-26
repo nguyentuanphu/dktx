@@ -48,7 +48,8 @@ internal static class Program
                 var config = new HelperConfigStore(HelperConfigStore.GetDefaultDataDirectory(), new DpapiSecretProtector());
                 var url = config.GetDashboardUrl();
                 var answer = MessageBox.Show(
-                    "HNMO VPS Remote (HVR) is already running in the system tray.\r\n\r\nOpen the Web Console now?",
+                    "HVR đang chạy (biểu tượng ở góc dưới bên phải màn hình). Mở bảng điều khiển trong trình duyệt?\r\n\r\n" +
+                    "HVR is already running (icon at the bottom right of the screen). Open the console in your browser?",
                     "HNMO VPS Remote (HVR)",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Information);

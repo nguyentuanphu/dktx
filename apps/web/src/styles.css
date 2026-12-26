@@ -1508,3 +1508,38 @@ pre,
     line-height: 1.35;
   }
 }
+
+/* Tables that turn into one card per row on phones (no sideways scrolling). */
+@media (max-width: 640px) {
+  .dktx-table-stack,
+  .dktx-table-stack tbody,
+  .dktx-table-stack tr,
+  .dktx-table-stack td {
+    display: block;
+    width: 100%;
+  }
+  .dktx-table-stack thead {
+    display: none;
+  }
+  .dktx-table-stack tr {
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+  }
+  .dktx-table-stack td {
+    border: none;
+    padding: 5px 0;
+    white-space: normal;
+  }
+  .dktx-table-stack td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted, #94a3b8);
+    margin-bottom: 2px;
+  }
+  .dktx-table-stack select {
+    width: 100% !important;
+  }
+}

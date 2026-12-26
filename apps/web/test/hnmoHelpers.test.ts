@@ -8,6 +8,7 @@ import {
   isHnmoUpdateDone,
   isHnmoUpdateFailedState,
   shouldApplyUpdateCheckResponse,
+  translateHnmoActionError,
   translateHnmoUpdateRefusal,
 } from '../src/utils/hnmoHelpers.js';
 
@@ -146,4 +147,43 @@ test('isHnmoUpdateFailedState and hasHnmoUpdateTimedOut detect failed state and 
   const start = 1_000_000;
   assert.equal(hasHnmoUpdateTimedOut(start, start + 9 * 60_000), false);
   assert.equal(hasHnmoUpdateTimedOut(start, start + 10 * 60_000), true);
+});
+
+test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken JSON in VI and EN without "failed"', () => {
+  for (const lang of ['vi', 'en'] as const) {
+    const m404 = translateHnmoActionError({ status: 404, code: 'NEEDS_HNMO_109', message: 'HTTP 404' }, lang);
+    assert.match(m404, /1\.0\.9/);
+    assert.doesNotMatch(m404, /\bfailed\b/i);
+
+    const m409 = translateHnmoActionError({ status: 409, message: 'HNMO Bridge failed with HTTP 409.' }, lang);
+    assert.doesNotMatch(m409, /\bfailed\b/i);
+    assert.doesNotMatch(m409, /HTTP 409/i);
+
+    const m401 = translateHnmoActionError({ status: 403, code: 'REPAIR_REQUIRED', message: 'HTTP 401' }, lang);
+    assert.match(m401, lang === 'vi' ? /ghép nối lại/i : /pair again/i);
+    assert.doesNotMatch(m401, /\bfailed\b/i);
+
+    const mSlow = translateHnmoActionError({ status: 504, code: 'HNMO_TIMEOUT', message: 'request timed out' }, lang);
+    assert.match(mSlow, lang === 'vi' ? /quá chậm/i : /too long/i);
+    assert.doesNotMatch(mSlow, /\bfailed\b/i);
+
+    const mJson = translateHnmoActionError({ status: 502, code: 'INVALID_RESPONSE', message: 'non-JSON payload' }, lang);
+    assert.match(mJson, /1\.0\.9/);
+    assert.doesNotMatch(mJson, /\bfailed\b/i);
+
+    const m109Backup = translateHnmoActionError(
+      {
+        status: 404,
+        code: 'HTTP_ERROR',
+        bridgeErrorCode: 'backup_not_found',
+        message: 'Backup file no longer exists on HNMO.',
+        messageVi: 'Bản sao lưu không còn trên máy chủ HNMO.',
+      },
+      lang,
+    );
+    assert.equal(
+      m109Backup,
+      lang === 'vi' ? 'Bản sao lưu không còn trên máy chủ HNMO.' : 'Backup file no longer exists on HNMO.',
+    );
+  }
 });

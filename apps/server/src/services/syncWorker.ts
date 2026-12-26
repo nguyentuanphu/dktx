@@ -145,6 +145,19 @@ export class SyncWorker {
     if (!account) {
       throw new Error(`Oracle account "${accountId}" not found.`);
     }
+    if (account.accountKind === 'hnmo_direct') {
+      // Machines paired straight with HNMO have no Oracle side to sync.
+      return {
+        accountId: account.id,
+        accountLabel: account.label,
+        ok: true,
+        instanceCount: account.instanceCount,
+        runningCount: account.runningCount,
+        alertsTriggered: 0,
+        hnmoPolledCount: 0,
+        error: null,
+      };
+    }
 
     const nowIso = new Date().toISOString();
     let alertsTriggered = 0;
