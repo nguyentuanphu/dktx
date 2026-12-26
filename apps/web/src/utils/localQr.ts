@@ -235,8 +235,8 @@ export function generateQrMatrix(text: string): boolean[][] {
   grid[8][8] = ((fmtBits >>> 7) & 1) === 1;
   grid[7][8] = ((fmtBits >>> 6) & 1) === 1;
   for (let i = 9; i < 15; i += 1) grid[14 - i][8] = ((fmtBits >>> (14 - i)) & 1) === 1;
-  for (let i = 0; i < 8; i += 1) grid[size - 1 - i][8] = ((fmtBits >>> i) & 1) === 1;
-  for (let i = 8; i < 15; i += 1) grid[8][size - 15 + i] = ((fmtBits >>> i) & 1) === 1;
+  for (let i = 0; i < 8; i += 1) grid[8][size - 1 - i] = ((fmtBits >>> i) & 1) === 1;
+  for (let i = 8; i < 15; i += 1) grid[size - 15 + i][8] = ((fmtBits >>> i) & 1) === 1;
 
   if (version >= 7) {
     // Version info BCH(18,6)
@@ -260,7 +260,7 @@ export function generateQrMatrix(text: string): boolean[][] {
 export function qrMatrixToSvgDataUrl(text: string): string {
   const matrix = generateQrMatrix(text);
   const n = matrix.length;
-  const quiet = 2;
+  const quiet = 4;
   const total = n + quiet * 2;
   const rects: string[] = [];
   for (let r = 0; r < n; r += 1) {
