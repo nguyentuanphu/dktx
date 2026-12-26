@@ -986,6 +986,16 @@ public sealed class HelperTraySecurityTests : IDisposable
                 Assert.Equal("exe-0.2.0", File.ReadAllText(Path.Combine(otherDir, "HVR.exe")));
                 Assert.Equal("0.2.0", File.ReadAllText(Path.Combine(otherDir, "VERSION")).Trim());
             }
+
+            // Startup resolution: running complete folder wins over saved settings.workspacePath and corrects it
+            var startupResolved = TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, runningDir);
+            Assert.Equal(runningDir, startupResolved);
+            Assert.Equal(runningDir, configStore.GetWorkspacePath());
+
+            // Source checkout guard: .git beside HVR.exe is refused
+            Assert.False(TrayApplicationContext.IsSourceCheckoutDirectory(runningDir));
+            Directory.CreateDirectory(Path.Combine(runningDir, ".git"));
+            Assert.True(TrayApplicationContext.IsSourceCheckoutDirectory(runningDir));
         }
         finally
         {

@@ -47,11 +47,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _vault = new LocalKeyVault(_config.VaultFilePath, protector);
         _localServer = new LocalServerManager();
 
-        var discoveredWorkspace = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
-        if (!string.IsNullOrWhiteSpace(discoveredWorkspace) && string.IsNullOrWhiteSpace(_config.GetWorkspacePath()))
-        {
-            _config.SetWorkspacePath(discoveredWorkspace);
-        }
+        var discoveredWorkspace = ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory);
 
         HelperConfigStore.EnsureDktxUriProtocolRegistered();
 
@@ -1125,6 +1121,15 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         var installDir = Path.GetDirectoryName(currentExe);
+        if (IsSourceCheckoutDirectory(installDir))
+        {
+            SetTrayTooltip(DefaultTrayTooltip());
+            return (
+                false,
+                "Auto-update is disabled when running from a git source folder (.git detected). Update with git or run from a packaged HVR folder. / Tự động cập nhật bị tắt khi chạy từ thư mục mã nguồn (.git). Hãy cập nhật bằng git hoặc chạy từ thư mục HVR đã đóng gói.",
+                null);
+        }
+
         var workspaceRoot = ResolveUpdateWorkspaceRoot(currentExe);
         var scriptDir = ResolveWritableApplyScriptDirectory(installDir, updatesRoot);
         var scriptPath = Path.Combine(scriptDir, $".hvr-apply-{Guid.NewGuid():N}.ps1");
@@ -1231,6 +1236,42 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         base.Dispose(disposing);
+    }
+
+    internal static string? ResolveStartupWorkspaceRoot(HelperConfigStore config, string? baseDirectory = null)
+    {
+        var candidateBase = string.IsNullOrWhiteSpace(baseDirectory)
+            ? AppContext.BaseDirectory
+            : baseDirectory;
+        var normalizedBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidateBase));
+        if (File.Exists(Path.Combine(normalizedBase, "apps", "server", "package.json")))
+        {
+            if (!string.Equals(config.GetWorkspacePath(), normalizedBase, StringComparison.OrdinalIgnoreCase))
+            {
+                config.SetWorkspacePath(normalizedBase);
+            }
+
+            return normalizedBase;
+        }
+
+        var discovered = LocalServerManager.DiscoverWorkspaceRoot(config.GetWorkspacePath());
+        if (!string.IsNullOrWhiteSpace(discovered) && string.IsNullOrWhiteSpace(config.GetWorkspacePath()))
+        {
+            config.SetWorkspacePath(discovered);
+        }
+
+        return discovered;
+    }
+
+    internal static bool IsSourceCheckoutDirectory(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return false;
+        }
+
+        var gitPath = Path.Combine(directory, ".git");
+        return Directory.Exists(gitPath) || File.Exists(gitPath);
     }
 
     internal static string? ResolveUpdateWorkspaceRoot(string currentExe)
