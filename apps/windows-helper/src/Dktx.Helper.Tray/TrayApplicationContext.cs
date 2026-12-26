@@ -314,13 +314,13 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             Enabled = false,
         };
-        var openWindowItem = new ToolStripMenuItem("Show HVR App Window", null, (_, _) => _ = OpenAppWindowAsync(null, interactiveErrors: true));
-        var openDashItem = new ToolStripMenuItem("Open Web Console in Browser", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
-        var openSetupItem = new ToolStripMenuItem("Open Built-In Setup && Auto-Discovery", null, (_, _) => _ = OpenAppWindowAsync("/#/guide", interactiveErrors: true));
-        var openHnmoItem = new ToolStripMenuItem("Open Local HNMO Admin Panel (Auto-Detect)", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
-        var manageKeysItem = new ToolStripMenuItem("Manage Local SSH Keys...", null, (_, _) => ShowManageKeysDialog());
-        var pairingItem = new ToolStripMenuItem("Connection && Pairing Settings...", null, (_, _) => ShowPairingSettingsDialog());
-        var checkUpdatesItem = new ToolStripMenuItem("Check for HVR Updates...", null, (_, _) => _ = CheckAndPromptUpdateAsync());
+        var openWindowItem = new ToolStripMenuItem("Mở cửa sổ HVR / Show HVR window", null, (_, _) => _ = OpenAppWindowAsync(null, interactiveErrors: true));
+        var openDashItem = new ToolStripMenuItem("Mở trong trình duyệt / Open in browser", null, (_, _) => _ = OpenDashboardAsync(null, interactiveErrors: true));
+        var openSetupItem = new ToolStripMenuItem("Thiết lập / Setup", null, (_, _) => _ = OpenAppWindowAsync("/#/guide", interactiveErrors: true));
+        var openHnmoItem = new ToolStripMenuItem("Mở Trang Quản Trị HNMO trên máy này / Open HNMO Admin Panel on this PC", null, (_, _) => _ = OpenLocalHnmoAdminAsync());
+        var manageKeysItem = new ToolStripMenuItem("Khóa SSH… / SSH keys…", null, (_, _) => ShowManageKeysDialog());
+        var pairingItem = new ToolStripMenuItem("Cài đặt kết nối… / Connection settings…", null, (_, _) => ShowPairingSettingsDialog());
+        var checkUpdatesItem = new ToolStripMenuItem("Kiểm tra bản mới… / Check for updates…", null, (_, _) => _ = CheckAndPromptUpdateAsync());
         var fixAclMenuItem = new ToolStripMenuItem("Fix Folder Permissions / Sửa quyền thư mục...", null, (_, _) =>
         {
             var report = _config.EnforceUserOnlyDirectoryPermissions();
@@ -342,7 +342,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
         });
 
-        _startupMenuItem = new ToolStripMenuItem("Start With Windows")
+        _startupMenuItem = new ToolStripMenuItem("Bật cùng Windows / Start with Windows")
         {
             Checked = HelperConfigStore.IsStartWithWindowsEnabled(),
             CheckOnClick = true,
@@ -353,7 +353,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _startupMenuItem.Checked = HelperConfigStore.IsStartWithWindowsEnabled();
         };
 
-        var quitItem = new ToolStripMenuItem("Quit (Stop Local Server && Tray)", null, (_, _) => QuitApplication());
+        var quitItem = new ToolStripMenuItem("Thoát HVR / Quit HVR", null, (_, _) => QuitApplication());
 
         menu.Items.AddRange([
             statusItem,
@@ -389,7 +389,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             ShowPairingSettingsDialog,
             () => ShowTrayBalloon(
                 "HNMO VPS Remote (HVR)",
-                "HVR is still running in the system tray. Double-click the tray icon anytime to re-open.",
+                "HVR vẫn chạy ở góc dưới bên phải. Bấm đúp vào biểu tượng để mở lại. / HVR is still running at the bottom right. Double-click its icon to open it again.",
                 ToolTipIcon.Info),
             configStore: _config);
         return _mainWindow;
