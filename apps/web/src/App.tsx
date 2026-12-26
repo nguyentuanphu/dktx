@@ -360,7 +360,7 @@ function AppShell() {
           <div className="dktx-brand">
             <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
             <div>
-              <div className="dktx-brand-title">{bi('Quản lý Máy chủ', 'HNMO VPS Remote')}</div>
+              <div className="dktx-brand-title">{bi('Quản lý server', 'HNMO VPS Remote')}</div>
               <div className="dktx-brand-sub">
                 {simpleMode
                   ? bi('Chế độ Dễ dùng · HVR', 'Simple Mode · HVR')
@@ -472,7 +472,7 @@ function AppShell() {
             <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" style={{ width: 28, height: 28, borderRadius: 8 }} />
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 14, fontWeight: 800, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {bi('Quản lý Máy chủ', 'Server Manager')}
+                {bi('Quản lý server', 'Server Manager')}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                 {simpleMode ? bi('Chế độ Dễ dùng', 'Simple Mode') : bi('Đang bật Nâng cao', 'Advanced')}

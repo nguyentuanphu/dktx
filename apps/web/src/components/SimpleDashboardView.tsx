@@ -415,21 +415,21 @@ export function SimpleDashboardView({
           </h2>
           <p className="sm-page-desc" style={{ marginTop: 0 }}>
             {bi(
-              'Chọn một trong hai cách: ghép nối thẳng với máy chủ HNMO của bạn, hoặc thêm tài khoản Oracle để HVR tự tìm máy.',
+              'Chọn một trong hai cách: ghép nối thẳng với server HNMO của bạn, hoặc thêm tài khoản Oracle để HVR tự tìm máy.',
               'Pick one of two ways: pair straight with your HNMO server, or add an Oracle account so HVR finds your machines.',
             )}
           </p>
           <div className="sm-btn-grid-2">
             <button
               type="button"
-              className="sm-btn sm-btn-success"
+              className="sm-btn sm-btn-primary"
               onClick={() => onNavigate('hnmo')}
             >
               {bi('Ghép nối với HNMO', 'Pair with HNMO')}
             </button>
             <button
               type="button"
-              className="sm-btn sm-btn-secondary"
+              className="sm-btn"
               onClick={() => onNavigate('accounts', 'add')}
             >
               {bi('Thêm tài khoản Oracle', 'Add an Oracle account')}
