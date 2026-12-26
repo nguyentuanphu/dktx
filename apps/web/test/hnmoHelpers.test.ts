@@ -185,5 +185,39 @@ test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken J
       m109Backup,
       lang === 'vi' ? 'Bản sao lưu không còn trên máy chủ HNMO.' : 'Backup file no longer exists on HNMO.',
     );
+
+    const mInsufficient = translateHnmoActionError(
+      {
+        status: 403,
+        code: 'HTTP_ERROR',
+        bridgeErrorCode: 'insufficient_role',
+        message: 'This device may only view; this button needs a higher role.',
+        messageVi: 'Thiết bị này chỉ được xem, nút này cần quyền cao hơn.',
+      },
+      lang,
+    );
+    assert.equal(
+      mInsufficient,
+      lang === 'vi'
+        ? 'Thiết bị này chỉ được xem, nút này cần quyền cao hơn.'
+        : 'This device may only view; this button needs a higher role.',
+    );
+
+    const mForbiddenPeer = translateHnmoActionError(
+      {
+        status: 403,
+        code: 'HTTP_ERROR',
+        bridgeErrorCode: 'forbidden_peer',
+        message: 'This peer address is not allowed by HNMO.',
+        messageVi: 'Địa chỉ máy này không nằm trong danh sách cho phép của HNMO.',
+      },
+      lang,
+    );
+    assert.equal(
+      mForbiddenPeer,
+      lang === 'vi'
+        ? 'Địa chỉ máy này không nằm trong danh sách cho phép của HNMO.'
+        : 'This peer address is not allowed by HNMO.',
+    );
   }
 });

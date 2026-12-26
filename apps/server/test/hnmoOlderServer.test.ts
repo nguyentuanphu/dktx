@@ -58,7 +58,7 @@ async function call<T = unknown>(
   return { status: res.status, data: data as T, rawText };
 }
 
-type AnswerMode = 'ok' | '404' | '404-backup-not-found' | '404-operation-not-found' | '409' | '401' | 'slow' | 'broken-json';
+type AnswerMode = 'ok' | '404' | '404-backup-not-found' | '404-operation-not-found' | '403-insufficient-role' | '403-forbidden-peer' | '409' | '401' | 'slow' | 'broken-json';
 
 function startOlderHnmoStandIn(): Promise<{
   server: Server;
@@ -128,6 +128,30 @@ function startOlderHnmoStandIn(): Promise<{
             error: 'operation_not_found',
             message: 'Operation ID was not found on HNMO.',
             messageVi: 'Không tìm thấy thao tác này trên máy chủ HNMO.',
+          }),
+        );
+        return;
+      }
+
+      if (mode === '403-insufficient-role') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'insufficient_role',
+            message: 'This device may only view; this button needs a higher role.',
+            messageVi: 'Thiết bị này chỉ được xem, nút này cần quyền cao hơn.',
+          }),
+        );
+        return;
+      }
+
+      if (mode === '403-forbidden-peer') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'forbidden_peer',
+            message: 'This peer address is not allowed by HNMO.',
+            messageVi: 'Địa chỉ máy này không nằm trong danh sách cho phép của HNMO.',
           }),
         );
         return;
@@ -352,5 +376,45 @@ describe('Older HNMO (1.0.8) stand-in server responses: 404, 409, 401, slow, bro
     assert.equal(res.data.bridgeErrorCode, 'operation_not_found');
     assert.equal(res.data.error, 'Operation ID was not found on HNMO.');
     assert.equal(res.data.messageVi, 'Không tìm thấy thao tác này trên máy chủ HNMO.');
+  });
+
+  it('403 insufficient_role keeps 403, keeps pairing (no rePairRequired), and shows HNMO message/messageVi', async () => {
+    standIn.setMode('403-insufficient-role');
+    const res = await call<{
+      code: string;
+      rePairRequired?: boolean;
+      bridgeErrorCode: string;
+      error: string;
+      messageVi: string;
+    }>(baseUrl, `/api/hnmo/${instanceId}/action`, jar, {
+      method: 'POST',
+      body: { action: 'broadcast', payload: { message: 'hello' }, stepUp: stepUp() },
+    });
+    assert.equal(res.status, 403, res.rawText);
+    assert.notEqual(res.data.code, 'REPAIR_REQUIRED');
+    assert.equal(Boolean(res.data.rePairRequired), false);
+    assert.equal(res.data.bridgeErrorCode, 'insufficient_role');
+    assert.equal(res.data.error, 'This device may only view; this button needs a higher role.');
+    assert.equal(res.data.messageVi, 'Thiết bị này chỉ được xem, nút này cần quyền cao hơn.');
+  });
+
+  it('403 forbidden_peer keeps 403, keeps pairing (no rePairRequired), and shows HNMO message/messageVi', async () => {
+    standIn.setMode('403-forbidden-peer');
+    const res = await call<{
+      code: string;
+      rePairRequired?: boolean;
+      bridgeErrorCode: string;
+      error: string;
+      messageVi: string;
+    }>(baseUrl, `/api/hnmo/${instanceId}/action`, jar, {
+      method: 'POST',
+      body: { action: 'logs', stepUp: stepUp() },
+    });
+    assert.equal(res.status, 403, res.rawText);
+    assert.notEqual(res.data.code, 'REPAIR_REQUIRED');
+    assert.equal(Boolean(res.data.rePairRequired), false);
+    assert.equal(res.data.bridgeErrorCode, 'forbidden_peer');
+    assert.equal(res.data.error, 'This peer address is not allowed by HNMO.');
+    assert.equal(res.data.messageVi, 'Địa chỉ máy này không nằm trong danh sách cho phép của HNMO.');
   });
 });

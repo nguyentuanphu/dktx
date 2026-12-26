@@ -18,8 +18,27 @@ interface ReleaseEntry {
 
 const RELEASE_ENTRIES: readonly ReleaseEntry[] = [
   {
-    // The number is only known when the release is built, so there is none here. Fill it in with the next entry.
     version: null,
+    date: '27 Dec 2026',
+    titleVi: 'Ghép nối HNMO khi chưa có máy, tự điền mã cài đặt và thông báo dễ hiểu hơn',
+    titleEn: 'Pair with HNMO from an empty start, auto-filled setup code, and clearer messages',
+    itemsVi: [
+      'Có thể ghép nối thẳng với HNMO ngay cả khi chưa thêm tài khoản Oracle hoặc máy nào; trang bắt đầu hiển thị rõ hai lựa chọn: Ghép nối với HNMO và Thêm tài khoản Oracle.',
+      'Mở lại HVR khi ứng dụng đang chạy ở khay hệ thống sẽ đưa cửa sổ HVR lên lại ngay.',
+      'Trên máy tính cài đặt, HVR tự điền mã cài đặt một lần và tự đồng bộ ngôn ngữ thanh trên cùng theo ngôn ngữ của trang.',
+      'Trang Bảo mật & Nhật ký viết lại bằng ngôn ngữ dễ hiểu, tự tạo mã QR khi bật mã 6 số sau này, và hiển thị danh sách người dùng dạng thẻ gọn trên điện thoại.',
+      'Thông báo rõ ràng bằng Tiếng Việt và Tiếng Anh khi máy chủ HNMO dùng bản cũ (1.0.8) hoặc trả về lỗi 404/403/409/chậm, đồng thời giữ nguyên bản HVR đang chạy nếu quá trình tự cập nhật bị gián đoạn.',
+    ],
+    itemsEn: [
+      'Pair with an HNMO server directly even when HVR has no machines yet; the empty start page shows both Pair with HNMO and Add an Oracle account.',
+      'Launching HVR again while it is running in the system tray now brings its window back to the front.',
+      'On your computer, the HVR window fills in the one-time setup code automatically and keeps its top bar in the same language as the page.',
+      'Rewrote the Security page in plain language, added a local QR code when turning on the 6-digit code later, and stacked the users table into cards on phones.',
+      'Clearer Vietnamese and English messages when an HNMO server is older (1.0.8) or answers with 404/403/409/timeout, plus safer HVR self-updates that keep the running version working if a download fails.',
+    ],
+  },
+  {
+    version: 'v0.2.116',
     date: '26 Dec 2026',
     titleVi: 'Nút cập nhật HNMO, mã QR khi thiết lập và cập nhật vào đúng thư mục',
     titleEn: 'Update button for HNMO, QR code at setup, and updates in the right folder',

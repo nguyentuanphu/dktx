@@ -141,6 +141,12 @@ function handleBridgeError(res: Response, err: unknown): void {
       err.statusCode === 504
     ) {
       status = err.statusCode;
+    } else if (
+      err.statusCode === 403 &&
+      (err.bridgeErrorCode === 'insufficient_role' || err.bridgeErrorCode === 'forbidden_peer')
+    ) {
+      status = 403;
+      errorMessage = errorMessage.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
     } else if (err.statusCode === 401 || err.statusCode === 403) {
       status = 403;
       code = 'REPAIR_REQUIRED';
