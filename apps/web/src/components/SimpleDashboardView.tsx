@@ -444,7 +444,16 @@ export function SimpleDashboardView({
         visibleInstances.map((inst) => {
           const acct = accountsById.get(inst.oracleAccountId);
           const hnmo = hnmoLinksByInstanceId.get(inst.id);
-          const badge = simpleStateBadge(inst.lifecycleState, vi);
+          const hnmoConn = hnmo ? formatHnmoConnectionState(hnmo, hnmo.lastStatus ?? null, lang, browserOffline) : null;
+          const isStandaloneHnmo = inst.ociInstanceId.startsWith('hnmo-') || (!acct && inst.shape === 'HNMO');
+          const badge =
+            isStandaloneHnmo && hnmoConn && hnmoConn.kind !== 'ok'
+              ? hnmoConn.kind === 'unreachable'
+                ? { text: bi('⚠ Không kết nối được', '⚠ Cannot connect'), cls: 'dktx-badge dktx-badge-warn' }
+                : hnmoConn.kind === 'stopped'
+                  ? { text: bi('⏸ HNMO đang tắt', '⏸ HNMO is off'), cls: 'dktx-badge dktx-badge-muted' }
+                  : { text: bi('Chưa rõ', 'Unknown'), cls: 'dktx-badge dktx-badge-muted' }
+              : simpleStateBadge(inst.lifecycleState, vi);
           const outsideHome = isOutsideHomeRegion(inst.region, acct?.homeRegion);
           const canOperateAcct = acct?.privilegeMode === 'operator' && canPower;
           const isRunning = inst.lifecycleState === 'RUNNING';

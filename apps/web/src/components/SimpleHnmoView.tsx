@@ -9,6 +9,7 @@ import {
   type HnmoConnectionCheckResult,
   type HnmoEncryptedBackupEntry,
   type HnmoLinkSummary,
+  type OrphanEncryptedBackupEntry,
   type StepUpProof,
   type UserProfile,
   type VpsInstance,
@@ -126,6 +127,71 @@ function formatRelativeAge(isoUtc: string | null | undefined, lang: 'vi' | 'en')
  * Simple Mode HNMO Game Fleet ("Khu vực HNMO" / Screen 3): displays all 4 canonical realms,
  * live player list, backup list/download, host-window state, and one-time Code/QR pairing.
  */
+function formatEncryptedBackupSize(sizeBytes: number): string {
+  if (sizeBytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(sizeBytes / 1024))} KB`;
+  }
+  return `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function EncryptedBackupList({
+  backups,
+  lang,
+  isAdmin,
+  emptyLabel,
+}: {
+  backups: Array<HnmoEncryptedBackupEntry | OrphanEncryptedBackupEntry>;
+  lang: 'vi' | 'en';
+  isAdmin: boolean;
+  emptyLabel?: string;
+}) {
+  if (backups.length === 0) {
+    return emptyLabel ? <div className="dktx-hint">{emptyLabel}</div> : null;
+  }
+  return (
+    <>
+      {backups.map((b) => {
+        const instanceLabel = 'instanceLabel' in b ? b.instanceLabel : null;
+        return (
+          <div
+            key={b.id}
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              padding: '6px 8px',
+              borderRadius: 8,
+              border: '1px solid var(--dktx-border)',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="dktx-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 12 }}>
+                {b.fileName}
+              </div>
+              <div className="dktx-hint">
+                {instanceLabel ? `${instanceLabel} · ` : ''}
+                {formatShortTimestamp(b.createdUtc, lang)} · {formatEncryptedBackupSize(b.sizeBytes)}
+                {b.keyId ? ` · ${lang === 'vi' ? 'Khóa' : 'Key'}: ${b.keyId}` : ''}
+              </div>
+            </div>
+            {isAdmin && (
+              <a
+                href={api.getEncryptedHnmoBackupDownloadUrl(b.instanceId, b.id)}
+                download={b.fileName}
+                className="sm-chip-btn"
+              >
+                ⬇ {lang === 'vi' ? 'Tải về' : 'Download'}
+              </a>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 export function SimpleHnmoView({
   user,
   instances,
@@ -196,6 +262,7 @@ export function SimpleHnmoView({
     };
   }, []);
   const [encBackups, setEncBackups] = useState<HnmoEncryptedBackupEntry[] | null>(null);
+  const [orphanBackups, setOrphanBackups] = useState<OrphanEncryptedBackupEntry[]>([]);
   const [encBackupBusy, setEncBackupBusy] = useState(false);
 
   const [pendingAction, setPendingAction] = useState<PendingHnmoAction | null>(null);
@@ -668,7 +735,18 @@ export function SimpleHnmoView({
     }
   };
 
-  // Clear previous machine's version immediately on machine switch, then ask update-check (cached 15 min)
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listOrphanEncryptedBackups()
+      .then((res) => {
+        if (!cancelled) setOrphanBackups(res.backups ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [instances.length]);
   useEffect(() => {
     setHnmoUpdateInfo(null);
     setHnmoUpdateRefusal(null);
@@ -1036,6 +1114,21 @@ export function SimpleHnmoView({
       ) : error ? (
         <PlainErrorAlert error={error} onRetry={() => void onRefreshLinks()} />
       ) : null}
+
+      {!selectedLink && orphanBackups.length > 0 && (
+        <section className="sm-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <strong style={{ fontSize: 15 }}>
+            🗂 {bi('Bản sao lưu mã hóa từ máy cũ đã gỡ khỏi HVR', 'Encrypted copies from removed HNMO computers')}
+          </strong>
+          <div className="dktx-hint">
+            {bi(
+              'Khóa cần dùng: khóa khôi phục mà bạn đã cất riêng khi bật sao lưu mã hóa. Không có khóa này thì không ai mở được bản sao, kể cả HVR.',
+              'Key needed: the recovery key you saved separately when enabling encrypted backup. Without this key nobody can open the copy, not even HVR.',
+            )}
+          </div>
+          <EncryptedBackupList backups={orphanBackups} lang={lang} isAdmin={isAdmin} />
+        </section>
+      )}
 
       {/* Auto-detected HNMO on This PC or Tailscale Mesh */}
       {(localHnmo?.found || (discovery?.hnmoEndpoints?.length ?? 0) > 0) && (
@@ -1818,6 +1911,21 @@ export function SimpleHnmoView({
                   summary={`🔐 ${bi('Sao lưu mã hóa hằng đêm (giữ 7 bản)', 'Nightly Encrypted Backup (keep 7)')}`}
                 >
                   <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {(() => {
+                      const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
+                      if (c.kind === 'ok' && !selectedLink.encryptedBackup?.recoveryKeyConfirmedAt) {
+                        return (
+                          <div className="dktx-alert-banner dktx-alert-warning" style={{ marginBottom: 0 }}>
+                            ⚠{' '}
+                            {bi(
+                              'Hãy lưu khóa khôi phục trong HNMO trên máy chủ đó trước khi cần dùng.',
+                              'Save the recovery key in HNMO on that host before you ever need it.',
+                            )}
+                          </div>
+                        );
+                      }
+                      return null;
+                    })()}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <strong style={{ fontSize: 13.5 }}>
                         {bi('Trạng thái mỗi đêm', 'Nightly status')}
@@ -1868,6 +1976,14 @@ export function SimpleHnmoView({
                           )}
                         </div>
                       )}
+                      <details style={{ fontSize: 11.5 }}>
+                        <summary className="dktx-hint" style={{ cursor: 'pointer' }}>
+                          {bi('Chi tiết', 'Details')}
+                        </summary>
+                        <div className="dktx-hint dktx-mono" style={{ marginTop: 2, wordBreak: 'break-word' }}>
+                          {selectedLink.encryptedBackup.lastError}
+                        </div>
+                      </details>
                     </div>
                   )}
                   <div className="sm-btn-grid-2">
@@ -1902,16 +2018,54 @@ export function SimpleHnmoView({
                     </button>
                   </div>
                   {encBackups && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                      {encBackups.length === 0 ? (
-                        <div className="dktx-hint">{bi('Chưa có bản sao lưu mã hóa nào.', 'No encrypted copies yet.')}</div>
-                      ) : (
-                        encBackups.map((b) => (
-                          <div key={b.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                            <span className="dktx-mono">{b.fileName}</span>
-                            <span className="dktx-hint">{formatShortTimestamp(b.createdUtc, lang)}</span>
-                          </div>
-                        ))
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--dktx-border)',
+                          background: 'rgba(15, 23, 42, 0.35)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <strong style={{ fontSize: 12.5 }}>
+                          🔑 {bi('Khôi phục khi mất máy HNMO', 'Restore if the HNMO computer is lost')}
+                        </strong>
+                        <div className="dktx-hint">
+                          {bi('Khóa cần dùng:', 'Key needed:')}{' '}
+                          <span className="dktx-mono">
+                            {selectedLink.encryptedBackup?.keyId ||
+                              encBackups[0]?.keyId ||
+                              bi('Khóa khôi phục HNMO', 'HNMO recovery key')}
+                          </span>{' '}
+                          —{' '}
+                          {bi(
+                            'Khóa khôi phục mà bạn đã cất riêng khi bật sao lưu mã hóa. Không có khóa này thì không ai mở được bản sao, kể cả HVR.',
+                            'The recovery key you saved separately when enabling encrypted backup. Without this key nobody can open the copy, not even HVR.',
+                          )}
+                        </div>
+                        <div className="dktx-hint">
+                          {bi(
+                            'Cách làm: tải file .enc bên dưới về máy mới → cài HNMO → chọn "Khôi phục từ bản sao lưu mã hóa" và nhập khóa.',
+                            'Steps: download an .enc file below to your new PC → install HNMO → choose "Restore from encrypted backup" and enter the key.',
+                          )}
+                        </div>
+                      </div>
+                      <EncryptedBackupList
+                        backups={encBackups}
+                        lang={lang}
+                        isAdmin={isAdmin}
+                        emptyLabel={bi('Chưa có bản sao lưu mã hóa nào.', 'No encrypted copies yet.')}
+                      />
+                      {orphanBackups.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                          <strong style={{ fontSize: 12.5 }}>
+                            🗂 {bi('Bản sao lưu từ máy cũ đã gỡ khỏi HVR', 'Copies from removed HNMO computers')}
+                          </strong>
+                          <EncryptedBackupList backups={orphanBackups} lang={lang} isAdmin={isAdmin} />
+                        </div>
                       )}
                     </div>
                   )}

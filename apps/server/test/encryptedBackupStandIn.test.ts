@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { OrphanEncryptedBackupEntry } from '@dktx/shared';
+import { createApp } from '../src/app.js';
 import { openDatabase } from '../src/db/database.js';
 import { DktxRepositories } from '../src/db/repositories.js';
 import { CryptoVault } from '../src/security/cryptoVault.js';
@@ -216,6 +219,137 @@ test('Encrypted nightly backup against HTTP stand-in: bad hash discarded keeping
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Orphan encrypted backups route: remove computer, list orphans with instanceLabel, and download copy', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dktx-orphan-route-'));
+  const standIn = createServer((req, res) => {
+    const url = (req.url || '').split('?')[0];
+    if (req.method === 'POST' && url === '/api/control/pairing/redeem') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          deviceId: 'dev-orphan-1',
+          name: 'HVR App',
+          role: 'Administrator',
+          token: 'tok-orphan-1',
+          createdUtc: new Date().toISOString(),
+          serverName: 'HNMO Removed Host 99',
+          backupKeyId: 'rec-key-99',
+          backupKeySaved: true,
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/control/v2/backups/encrypted-export') {
+      const { buf, sha256 } = makeEncryptedPayload('orphan-copy-1');
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('x-backup-filename', 'orphan-1.enc');
+      res.setHeader('x-backup-sha256', sha256);
+      res.setHeader('x-backup-size-bytes', String(buf.byteLength));
+      res.setHeader('x-backup-created-utc', new Date().toISOString());
+      res.setHeader('x-backup-key-id', 'rec-key-99');
+      res.end(buf);
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => standIn.listen(0, '127.0.0.1', () => resolve()));
+  const standInAddr = standIn.address();
+  assert.ok(standInAddr && typeof standInAddr !== 'string');
+  const standInUrl = `http://127.0.0.1:${standInAddr.port}`;
+
+  const appCtx = createApp({
+    dataDir: workDir,
+    dbPath: join(workDir, 'dktx.sqlite'),
+    masterKeyPath: join(workDir, 'master.key'),
+    setupTokenPath: join(workDir, 'bootstrap.token'),
+    port: 0,
+  });
+  await new Promise<void>((resolve) => appCtx.server.listen(0, '127.0.0.1', () => resolve()));
+  const appAddr = appCtx.server.address();
+  assert.ok(appAddr && typeof appAddr !== 'string');
+  const baseUrl = `http://127.0.0.1:${appAddr.port}`;
+
+  try {
+    const setupToken = (await readFile(join(workDir, 'bootstrap.token'), 'utf8')).trim();
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({
+        setupToken,
+        loginName: 'admin',
+        password: 'OrphanTest-Password-2026!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const setCookies = bootRes.headers.getSetCookie?.() ?? [];
+    const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+    assert.ok(cookieHeader.length > 0);
+
+    const pairRes = await fetch(`${baseUrl}/api/hnmo/pair-new`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl, Cookie: cookieHeader },
+      body: JSON.stringify({
+        bridgeBaseUrl: standInUrl,
+        pairingCode: 'PAIR-ORPHAN-99',
+        deviceName: 'HVR App',
+      }),
+    });
+    assert.equal(pairRes.status, 201);
+    const paired = (await pairRes.json()) as { instance: { id: string } };
+    const instanceId = paired.instance.id;
+
+    // pair-new kicks off an initial background encrypted backup; wait for it to finish cleanly
+    let backupsCount = 0;
+    for (let i = 0; i < 40; i += 1) {
+      const listRes = await fetch(`${baseUrl}/api/hnmo/${instanceId}/encrypted-backups`, {
+        headers: { Cookie: cookieHeader },
+      });
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as { backups: unknown[] };
+      backupsCount = listJson.backups.length;
+      if (backupsCount >= 1) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (backupsCount === 0) {
+      const expRes = await fetch(`${baseUrl}/api/hnmo/${instanceId}/encrypted-backup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: baseUrl, Cookie: cookieHeader },
+        body: JSON.stringify({}),
+      });
+      const expText = await expRes.text();
+      assert.equal(expRes.status, 200, `Expected 200, got ${expRes.status}: ${expText}`);
+    }
+
+    // Remove the computer from instances (simulating a removed/lost computer)
+    appCtx.repos.db.prepare('DELETE FROM instances WHERE id = ?').run(instanceId);
+
+    const orphansRes = await fetch(`${baseUrl}/api/hnmo/encrypted-backups/orphans`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(orphansRes.status, 200);
+    const orphansJson = (await orphansRes.json()) as { backups: OrphanEncryptedBackupEntry[] };
+    assert.equal(orphansJson.backups.length, 1);
+    assert.equal(orphansJson.backups[0].instanceLabel, 'HNMO Removed Host 99');
+    assert.equal(orphansJson.backups[0].keyId, 'rec-key-99');
+
+    const dlRes = await fetch(
+      `${baseUrl}/api/hnmo/${encodeURIComponent(orphansJson.backups[0].instanceId)}/encrypted-backups/${encodeURIComponent(orphansJson.backups[0].id)}/download`,
+      { headers: { Cookie: cookieHeader } },
+    );
+    assert.equal(dlRes.status, 200);
+    const dlText = await dlRes.text();
+    assert.ok(dlText.startsWith('HNMO-ENC-V1\n'));
+  } finally {
+    await appCtx.close();
+    standIn.closeAllConnections?.();
+    await new Promise<void>((resolve) => standIn.close(() => resolve()));
     await rm(workDir, { recursive: true, force: true });
   }
 });

@@ -904,6 +904,10 @@ export interface HnmoEncryptedBackupEntry {
   source?: 'nightly' | 'manual';
 }
 
+export interface OrphanEncryptedBackupEntry extends HnmoEncryptedBackupEntry {
+  instanceLabel: string | null;
+}
+
 export interface HnmoEncryptedBackupStatus {
   nightlyEnabled: boolean;
   keyId?: string | null;
