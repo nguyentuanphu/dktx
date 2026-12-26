@@ -396,8 +396,8 @@ export function SimpleDashboardView({
           </h2>
           <p className="sm-page-desc" style={{ marginTop: 0 }}>
             {bi(
-              'Bạn có thể ghép nối ngay với máy chủ HNMO hoặc mở Thiết lập 3 bước.',
-              'Pair with an HNMO server right away or open the 3-step Setup.',
+              'Chọn một trong hai cách: ghép nối thẳng với máy chủ HNMO của bạn, hoặc thêm tài khoản Oracle để HVR tự tìm máy.',
+              'Pick one of two ways: pair straight with your HNMO server, or add an Oracle account so HVR finds your machines.',
             )}
           </p>
           <div className="sm-btn-grid-2">
@@ -410,12 +410,20 @@ export function SimpleDashboardView({
             </button>
             <button
               type="button"
-              className="sm-btn"
-              onClick={() => onNavigate('guide')}
+              className="sm-btn sm-btn-primary"
+              onClick={() => onNavigate('accounts', 'add')}
             >
-              {bi('✨ Thiết lập 3 bước', '✨ 3-step Setup')}
+              {bi('☁️ Thêm tài khoản Oracle', '☁️ Add an Oracle account')}
             </button>
           </div>
+          <button
+            type="button"
+            className="sm-chip-btn"
+            style={{ alignSelf: 'flex-start' }}
+            onClick={() => onNavigate('guide')}
+          >
+            {bi('Xem hướng dẫn thiết lập', 'See the setup guide')}
+          </button>
         </section>
       ) : (
         visibleInstances.map((inst) => {

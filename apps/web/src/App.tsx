@@ -581,6 +581,7 @@ function AppShell() {
               instances={instances}
               helperBridge={helperBridge}
               onNavigate={navigateToTab}
+              onFleetChanged={refreshFleet}
             />
           ) : route.tab === 'alerts' ? (
             <AlertsPage user={user} onNavigate={navigateToTab} />

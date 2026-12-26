@@ -3,6 +3,9 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   DEFAULT_ALERT_RULES,
   DEFAULT_ALWAYS_FREE_QUOTA,
+  isLoopbackHost,
+  isRfc1918Ipv4,
+  isTailscaleIpv4,
   validatePrivateBridgeUrl,
   type AccountUsageReport,
   type AlertCategory,
@@ -17,6 +20,7 @@ import {
   type IdleReclamationRisk,
   type InstanceMetricPoint,
   type OracleAccountCreateInput,
+  type OracleAccountKind,
   type OracleAccountSummary,
   type OracleAccountUpdateInput,
   type OracleCompartment,
@@ -1035,6 +1039,7 @@ export class OracleAccountsRepository {
       hasPrivateKey: Number(row.has_private_key) === 1,
       privilegeMode: String(row.privilege_mode) as OraclePrivilegeMode,
       providerMode: String(row.provider_mode) as OracleProviderMode,
+      accountKind: (row.account_kind === 'hnmo_direct' ? 'hnmo_direct' : 'oracle') as OracleAccountKind,
       enabled: Number(row.enabled) === 1,
       quota: mergeQuota(
         DEFAULT_ALWAYS_FREE_QUOTA,
@@ -1055,19 +1060,56 @@ export class OracleAccountsRepository {
 
   /**
    * Lists Oracle account summaries without decrypting private keys or raw OCIDs.
+   * The hidden holder of machines paired straight with HNMO is left out unless asked for,
+   * so account lists, setup counts and the Oracle sync never see it.
    */
-  listAccounts(): OracleAccountSummary[] {
+  listAccounts(opts: { includeHnmoDirect?: boolean } = {}): OracleAccountSummary[] {
+    const where = opts.includeHnmoDirect ? '' : "WHERE account_kind = 'oracle'";
     const rows = this.db
       .prepare(
         `SELECT id, label, tenancy_ocid_masked, user_ocid_masked, home_region,
                 regions_json, key_fingerprint, has_private_key, privilege_mode,
-                provider_mode, enabled, quota_json, last_sync_at, last_sync_status,
+                provider_mode, account_kind, enabled, quota_json, last_sync_at, last_sync_status,
                 last_error, currency, created_at, updated_at
          FROM oracle_accounts
+         ${where}
          ORDER BY created_at ASC`,
       )
       .all() as Row[];
     return rows.map((row) => this.mapAccountSummary(row));
+  }
+
+  /**
+   * Returns the id of the hidden local account that holds machines paired straight with HNMO,
+   * creating it on first use. It has no Oracle credentials and is never synced with Oracle.
+   */
+  getOrCreateHnmoDirectAccountId(): string {
+    const existing = this.db
+      .prepare("SELECT id FROM oracle_accounts WHERE account_kind = 'hnmo_direct' ORDER BY created_at ASC LIMIT 1")
+      .get() as { id: string } | undefined;
+    if (existing) return String(existing.id);
+
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO oracle_accounts (
+          id, label, tenancy_ocid_enc, tenancy_ocid_masked,
+          user_ocid_enc, user_ocid_masked, home_region, regions_json,
+          key_fingerprint, private_key_pem_enc, has_private_key,
+          privilege_mode, provider_mode, account_kind, enabled, quota_json,
+          last_sync_status, currency, created_at, updated_at
+        ) VALUES (?, 'HNMO', ?, '', ?, '', '', '[]', '', NULL, 0, 'read_only', 'oci', 'hnmo_direct', 1, ?, 'never', 'USD', ?, ?)`,
+      )
+      .run(
+        id,
+        this.vault.encrypt('hnmo-direct'),
+        this.vault.encrypt('hnmo-direct'),
+        JSON.stringify(DEFAULT_ALWAYS_FREE_QUOTA),
+        now,
+        now,
+      );
+    return id;
   }
 
   /**
@@ -1078,7 +1120,7 @@ export class OracleAccountsRepository {
       .prepare(
         `SELECT id, label, tenancy_ocid_masked, user_ocid_masked, home_region,
                 regions_json, key_fingerprint, has_private_key, privilege_mode,
-                provider_mode, enabled, quota_json, last_sync_at, last_sync_status,
+                provider_mode, account_kind, enabled, quota_json, last_sync_at, last_sync_status,
                 last_error, currency, created_at, updated_at
          FROM oracle_accounts
          WHERE id = ?`,
@@ -3015,6 +3057,76 @@ export class DktxRepositories {
     this.hnmoLinks = new HnmoLinksRepository(db, vault);
     this.kvConfig = new KvConfigRepository(db, vault);
     this.audit = new AuditLogger(db);
+  }
+
+  /**
+   * Stores a machine paired straight with HNMO (no Oracle account) together with its link,
+   * all in one transaction: either the machine and its link are both saved, or nothing is.
+   * Pairing the same address again reuses the same machine instead of adding a copy.
+   */
+  createHnmoPairedMachine(input: {
+    serverName: string;
+    bridgeBaseUrl: string;
+    bearerToken: string;
+    pairedDeviceId: string;
+    pairedDeviceName: string;
+    pairedRole: ControlV2DeviceRole;
+    backupKeyId?: string | null;
+    backupKeySaved?: boolean;
+    allowedTailnetSuffix?: string | null;
+  }): { instance: VpsInstance; link: HnmoLinkSummary } {
+    const normalizedUrl = normalizeBridgeUrlForCompare(input.bridgeBaseUrl);
+    let host = '';
+    try {
+      host = new URL(input.bridgeBaseUrl.trim()).hostname.replace(/^\[|\]$/g, '');
+    } catch {
+      host = '';
+    }
+    const isMeshIp = isTailscaleIpv4(host);
+    const isLanIp = isRfc1918Ipv4(host) || (isLoopbackHost(host) && host !== 'localhost');
+
+    return withTransaction(this.db, () => {
+      const accountId = this.oracleAccounts.getOrCreateHnmoDirectAccountId();
+      const instance = this.instances.upsertInstance({
+        oracleAccountId: accountId,
+        compartmentId: 'hnmo',
+        compartmentName: 'HNMO',
+        region: '',
+        ociInstanceId: `hnmo:${normalizedUrl}`,
+        displayName: input.serverName,
+        shape: 'HNMO',
+        ocpus: 0,
+        memoryGb: 0,
+        osType: 'unknown',
+        lifecycleState: 'RUNNING',
+        tailscaleIp: isMeshIp ? host : null,
+        tailscaleHostname: host.endsWith('.ts.net') ? host : null,
+        privateIp: isLanIp ? host : null,
+        publicIp: null,
+      });
+      this.hnmoLinks.upsertPairedLink({
+        instanceId: instance.id,
+        bridgeBaseUrl: input.bridgeBaseUrl,
+        bearerToken: input.bearerToken,
+        pairedDeviceId: input.pairedDeviceId,
+        pairedDeviceName: input.pairedDeviceName,
+        pairedRole: input.pairedRole,
+        enabled: true,
+        allowedTailnetSuffix: input.allowedTailnetSuffix ?? null,
+      });
+      const link = this.hnmoLinks.updateEncryptedBackupConfig(instance.id, {
+        nightlyEnabled: true,
+        ...(input.backupKeyId ? { keyId: input.backupKeyId } : {}),
+        recoveryKeyConfirmed: Boolean(input.backupKeySaved),
+      }) ?? this.hnmoLinks.getLinkByInstanceId(instance.id);
+      if (!link) {
+        throw new Error('HNMO link was not stored.');
+      }
+      return {
+        instance: this.instances.getInstanceById(instance.id) ?? instance,
+        link,
+      };
+    });
   }
 
   /**

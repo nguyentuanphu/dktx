@@ -183,3 +183,43 @@ export function formatHnmoUpdateStateLabel(
   if (norm === 'failed' || norm === 'error') return lang === 'vi' ? 'Thất bại' : 'Failed';
   return lang === 'vi' ? 'Đang cập nhật' : 'Updating';
 }
+
+function normalizeHnmoUrlForMatch(raw: string | null | undefined): string {
+  return String(raw ?? '').trim().toLowerCase().replace(/\/+$/, '');
+}
+
+/**
+ * Name the screen already knows for the HNMO server at `bridgeUrl` (the private-network
+ * peer name from a scan), sent along when pairing a new server in case HNMO reports none.
+ */
+export function pickHnmoServerNameHint(
+  bridgeUrl: string,
+  endpoints: ReadonlyArray<{ url: string; peerName?: string | null }> | null | undefined,
+): string | null {
+  const target = normalizeHnmoUrlForMatch(bridgeUrl);
+  if (!target || !endpoints) return null;
+  const match = endpoints.find((ep) => normalizeHnmoUrlForMatch(ep.url) === target);
+  const name = match?.peerName?.trim() ?? '';
+  return name ? name : null;
+}
+
+/**
+ * Plain message for a failed "pair with a new HNMO server" attempt, in the page language.
+ */
+export function describePairNewHnmoError(
+  err: { message?: string | null; messageVi?: string | null; status?: number | null } | null | undefined,
+  lang: 'vi' | 'en',
+): string {
+  const vi = err?.messageVi?.trim();
+  const en = err?.message?.trim();
+  if (lang === 'vi' && vi) return vi;
+  if (lang === 'en' && en && vi) return en;
+  if (err?.status === 0 || (!vi && !en)) {
+    return lang === 'vi'
+      ? 'Không ghép nối được. Hãy kiểm tra kết nối mạng rồi thử lại.'
+      : 'Pairing did not work. Check your network connection and try again.';
+  }
+  return lang === 'vi'
+    ? 'Không ghép nối được. Hãy kiểm tra địa chỉ và mã ghép nối rồi thử lại.'
+    : en || 'Pairing did not work. Check the address and the pairing code, then try again.';
+}

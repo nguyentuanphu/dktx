@@ -30,6 +30,8 @@ export interface HnmoPageProps {
   instances: VpsInstance[];
   helperBridge?: HelperBridge;
   onNavigate?: (tab: AppTab, subView?: string) => void;
+  /** Reloads the machine list after pairing added a new machine. */
+  onFleetChanged?: () => Promise<void> | void;
 }
 
 type PendingHnmoDialog =
@@ -153,7 +155,7 @@ function ServicePill({
 /**
  * HNMO Phase 3 Private Game Fleet Console aligned with Bridge `/api/control/*` endpoints.
  */
-export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPageProps) {
+export function HnmoPage({ user, instances, helperBridge, onNavigate, onFleetChanged }: HnmoPageProps) {
   const { simpleMode } = useSimpleMode();
   const [links, setLinks] = useState<HnmoLinkSummary[]>([]);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
@@ -735,6 +737,9 @@ export function HnmoPage({ user, instances, helperBridge, onNavigate }: HnmoPage
         discovering={discovering}
         onScanNetwork={handleAutoDetect}
         onRefreshLinks={loadLinks}
+        onMachineAdded={async () => {
+          await onFleetChanged?.();
+        }}
         onNavigate={onNavigate}
       />
     );

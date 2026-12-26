@@ -1103,7 +1103,11 @@ export class HnmoBridgeClient {
       throw this.buildHttpError(path, response.status, parsed);
     }
 
-    const rec = parsed as Partial<HnmoPairingRedeemResult> | null;
+    const rec = parsed as (Partial<HnmoPairingRedeemResult> & {
+      hostName?: unknown;
+      machineName?: unknown;
+      server?: unknown;
+    }) | null;
     if (
       !rec ||
       typeof rec.deviceId !== 'string' ||
@@ -1118,6 +1122,14 @@ export class HnmoBridgeClient {
         response.status,
       );
     }
+
+    const serverObj =
+      rec.server && typeof rec.server === 'object' && !Array.isArray(rec.server)
+        ? (rec.server as { name?: unknown })
+        : null;
+    const serverName = [rec.serverName, serverObj?.name, rec.hostName, rec.machineName]
+      .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      ?.trim();
 
     return {
       deviceId: rec.deviceId,
@@ -1134,6 +1146,7 @@ export class HnmoBridgeClient {
       ...(typeof rec.backupKeySaved === 'boolean'
         ? { backupKeySaved: rec.backupKeySaved }
         : {}),
+      ...(serverName ? { serverName } : {}),
     };
   }
 

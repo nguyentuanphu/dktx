@@ -400,6 +400,19 @@ export function initSchema(db: DatabaseSync): void {
       ON users(lower(google_email)) WHERE google_email IS NOT NULL;
   `);
 
+  // Machines paired straight with HNMO (no Oracle account) hang off one hidden local
+  // account of kind 'hnmo_direct'; every pre-existing account is a real Oracle/sandbox one.
+  const accountCols = new Set(
+    (
+      db.prepare('PRAGMA table_info(oracle_accounts)').all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  if (!accountCols.has('account_kind')) {
+    db.exec(
+      "ALTER TABLE oracle_accounts ADD COLUMN account_kind TEXT NOT NULL DEFAULT 'oracle' CHECK (account_kind IN ('oracle', 'hnmo_direct'));",
+    );
+  }
+
   const instanceCols = new Set(
     (
       db.prepare('PRAGMA table_info(instances)').all() as Array<{ name: string }>

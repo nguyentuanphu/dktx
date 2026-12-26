@@ -5,6 +5,11 @@ export type Role = 'Viewer' | 'Operator' | 'Administrator';
 
 export type OraclePrivilegeMode = 'read_only' | 'operator';
 export type OracleProviderMode = 'oci' | 'sandbox_mock';
+/**
+ * `oracle`: a real Oracle (or sandbox) account added by the user.
+ * `hnmo_direct`: hidden local holder for machines paired straight with HNMO (no Oracle account).
+ */
+export type OracleAccountKind = 'oracle' | 'hnmo_direct';
 
 export type VpsLifecycleState =
   | 'RUNNING'
@@ -68,6 +73,8 @@ export interface OracleAccountSummary {
   hasPrivateKey: boolean;
   privilegeMode: OraclePrivilegeMode;
   providerMode: OracleProviderMode;
+  /** Missing means `oracle` (older servers). */
+  accountKind?: OracleAccountKind;
   enabled: boolean;
   quota: OracleFreeTierQuota;
   compartments: OracleCompartment[];
@@ -786,6 +793,8 @@ export interface HnmoPairingRedeemResult {
   /** Optional non-secret key ID & saved status reported by HNMO (the key itself never leaves HNMO). */
   backupKeyId?: string | null;
   backupKeySaved?: boolean;
+  /** The HNMO server's own name, when its pairing response reports one. */
+  serverName?: string | null;
 }
 
 // Normalized HNMO control status summary persisted per link

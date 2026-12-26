@@ -1224,6 +1224,27 @@ export function createApiClient(options: ApiClientOptions = {}) {
       };
     },
 
+    /**
+     * Pairs with an HNMO server that HVR has no machine for yet; the server creates the
+     * machine (named after the HNMO server) only once HNMO accepted the code.
+     */
+    async pairNewHnmo(
+      input: { bridgeBaseUrl: string; pairingCode: string; deviceName?: string; serverNameHint?: string | null },
+      stepUp?: StepUpProof,
+    ): Promise<{ instance: VpsInstance; link: HnmoLinkSummary; serverName: string }> {
+      const { data } = await request<unknown>('/api/hnmo/pair-new', {
+        method: 'POST',
+        body: { ...input, ...(stepUp ? { stepUp } : {}) },
+      });
+      const rec = asRecord(data);
+      const instance = rec?.instance as VpsInstance;
+      return {
+        instance,
+        link: rec?.link as HnmoLinkSummary,
+        serverName: typeof rec?.serverName === 'string' ? rec.serverName : instance?.displayName ?? '',
+      };
+    },
+
     async linkHnmo(
       instanceId: string,
       input: { bridgeBaseUrl: string; pairingCode?: string; deviceName?: string; enabled?: boolean },

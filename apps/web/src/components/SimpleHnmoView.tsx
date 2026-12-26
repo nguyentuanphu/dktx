@@ -36,6 +36,8 @@ import {
   isHnmoUpdateFailedState,
   shouldApplyUpdateCheckResponse,
   translateHnmoUpdateRefusal,
+  describePairNewHnmoError,
+  pickHnmoServerNameHint,
   type HnmoUpdateCheckInfo,
 } from '../utils/hnmoHelpers';
 import { CollapsibleBlock } from './CollapsibleBlock';
@@ -55,12 +57,16 @@ export interface SimpleHnmoViewProps {
   discovering: boolean;
   onScanNetwork: () => Promise<void>;
   onRefreshLinks: () => Promise<void>;
+  /** Called after pairing created a new machine, so the machine list can be reloaded. */
+  onMachineAdded?: (instanceId: string) => Promise<void> | void;
   onNavigate?: (tab: AppTab, subView?: string) => void;
 }
 
 type PendingHnmoAction =
   | {
       kind: 'pair';
+      /** True when HVR has no machine yet: pairing creates it. */
+      newMachine?: boolean;
       bridgeBaseUrl: string;
       code: string;
       deviceName: string;
@@ -130,6 +136,7 @@ export function SimpleHnmoView({
   discovering,
   onScanNetwork,
   onRefreshLinks,
+  onMachineAdded,
   onNavigate,
 }: SimpleHnmoViewProps) {
   const { bi, lang, theme, setTheme } = useSimpleMode();
@@ -253,14 +260,21 @@ export function SimpleHnmoView({
 
   const startPairPrompt = () => {
     setError(null);
-    if (!selectedInstance) return;
+    const newMachine = !selectedInstance;
     const cleanUrl = bridgeUrl.trim();
     const check = validatePrivateBridgeUrl(cleanUrl, {
       allowLoopback: true,
       allowedTailnetSuffix: tailnetSuffix,
     });
     if (!check.valid) {
-      setError(check.reason || 'Bridge URL must be a private Tailscale or WireGuard address.');
+      setError(
+        newMachine
+          ? bi(
+              'Địa chỉ này không thuộc mạng riêng. Hãy dùng địa chỉ Tailscale hoặc mạng nội bộ của máy chủ HNMO (ví dụ http://100.64.0.10:8080).',
+              'This address is not on your private network. Use the Tailscale or home-network address of the HNMO server (for example http://100.64.0.10:8080).',
+            )
+          : check.reason || 'Bridge URL must be a private Tailscale or WireGuard address.',
+      );
       return;
     }
     const cleanCode = extractHnmoPairingCode(pairingCode);
@@ -276,14 +290,22 @@ export function SimpleHnmoView({
     setStepUpErr(null);
     setPendingAction({
       kind: 'pair',
+      newMachine,
       bridgeBaseUrl: cleanUrl,
       code: cleanCode,
       deviceName: deviceName.trim() || 'HVR App',
-      title: bi('Ghép nối máy chủ HNMO an toàn', 'Pair with HNMO Server'),
-      description: bi(
-        'Mã ghép nối dùng một lần sẽ đổi sang khóa thiết bị riêng và có thể thu hồi bất cứ lúc nào trên HNMO.',
-        'Your one-time code exchanges for a revocable per-device Bearer token.',
-      ),
+      title: newMachine
+        ? bi('Ghép nối với máy chủ HNMO', 'Pair with the HNMO server')
+        : bi('Ghép nối máy chủ HNMO an toàn', 'Pair with HNMO Server'),
+      description: newMachine
+        ? bi(
+            'HVR sẽ thêm máy chủ này vào danh sách máy với đúng tên của nó trên HNMO. Mã ghép nối chỉ dùng một lần; bạn có thể gỡ HVR khỏi HNMO bất cứ lúc nào.',
+            'HVR adds this server to your machines under its own HNMO name. The pairing code works once; you can remove HVR from HNMO at any time.',
+          )
+        : bi(
+            'Mã ghép nối dùng một lần sẽ đổi sang khóa thiết bị riêng và có thể thu hồi bất cứ lúc nào trên HNMO.',
+            'Your one-time code exchanges for a revocable per-device Bearer token.',
+          ),
       confirmLabel: bi('Xác nhận ghép nối', 'Confirm pairing'),
     });
   };
@@ -321,6 +343,59 @@ export function SimpleHnmoView({
   };
 
   const handleConfirmStepUp = async (proof: StepUpProof) => {
+    if (pendingAction?.kind === 'pair' && pendingAction.newMachine) {
+      setStepUpBusy(true);
+      setStepUpErr(null);
+      setError(null);
+      setNeedsGoogleHost(false);
+      try {
+        const res = await api.pairNewHnmo(
+          {
+            bridgeBaseUrl: pendingAction.bridgeBaseUrl,
+            pairingCode: pendingAction.code,
+            deviceName: pendingAction.deviceName,
+            serverNameHint: pickHnmoServerNameHint(
+              pendingAction.bridgeBaseUrl,
+              discovery?.hnmoEndpoints ?? null,
+            ),
+          },
+          proof,
+        );
+        setPairingCode('');
+        setPendingAction(null);
+        setBanner(
+          bi(
+            `Đã ghép nối với "${res.serverName}". Máy này đã có trong danh sách máy của bạn.`,
+            `Paired with "${res.serverName}". It is now in your list of machines.`,
+          ),
+        );
+        await onRefreshLinks();
+        if (res.instance?.id) {
+          onSelectInstance(res.instance.id);
+          await onMachineAdded?.(res.instance.id);
+        }
+      } catch (err) {
+        const apiErr = err instanceof ApiError ? err : null;
+        if (apiErr?.bridgeErrorCode === 'needs_google' || apiErr?.code === 'NEEDS_GOOGLE') {
+          setNeedsGoogleHost(true);
+          setPendingAction(null);
+        } else {
+          setStepUpErr(
+            describePairNewHnmoError(
+              {
+                message: err instanceof Error ? err.message : null,
+                messageVi: apiErr?.messageVi ?? null,
+                status: apiErr ? apiErr.status : 0,
+              },
+              lang,
+            ),
+          );
+        }
+      } finally {
+        setStepUpBusy(false);
+      }
+      return;
+    }
     if (!pendingAction || !selectedInstance) return;
     setStepUpBusy(true);
     setStepUpErr(null);
@@ -741,6 +816,95 @@ export function SimpleHnmoView({
     }
   };
 
+  const pairFormBody = (
+    <>
+      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+        <button
+          type="button"
+          className="sm-chip-btn"
+          disabled={discovering}
+          onClick={() => void onScanNetwork()}
+        >
+          {discovering ? '…' : bi('Quét mạng riêng', 'Scan private network')}
+        </button>
+      </div>
+      <p className="sm-page-desc" style={{ marginTop: 0 }}>
+        {bi(
+          'Lấy mã ghép nối trong Trang quản trị HNMO, mục Thiết bị quản lý, rồi dán mã hoặc chọn ảnh QR tại đây.',
+          'Get a pairing code from HNMO Admin Panel under Management devices, then paste or scan the QR here.',
+        )}
+      </p>
+
+      <div className="dktx-field">
+        <label className="dktx-label" htmlFor="sm-hnmo-devname">
+          {bi('Tên thiết bị (hiển thị trên HNMO):', 'Device label (shown in HNMO):')}
+        </label>
+        <input
+          id="sm-hnmo-devname"
+          className="dktx-input"
+          value={deviceName}
+          onChange={(e) => setDeviceName(e.target.value)}
+          placeholder="Dien thoai / PC"
+        />
+      </div>
+
+      <div className="dktx-field">
+        <label className="dktx-label" htmlFor="sm-hnmo-url">
+          {bi('Địa chỉ máy chủ HNMO (chỉ Tailscale/mạng riêng):', 'HNMO server address (Tailscale or private network only):')}
+        </label>
+        <input
+          id="sm-hnmo-url"
+          className="dktx-input dktx-mono"
+          value={bridgeUrl}
+          onChange={(e) => setBridgeUrl(e.target.value)}
+          placeholder="http://100.64.0.10:8080"
+        />
+      </div>
+
+      <div className="dktx-field">
+        <label className="dktx-label" htmlFor="sm-hnmo-code">
+          {bi('Mã ghép nối hoặc chuỗi QR (hnmo-pair://...):', 'One-time pairing code or QR text:')}
+        </label>
+        <input
+          id="sm-hnmo-code"
+          className="dktx-input dktx-mono"
+          value={pairingCode}
+          onChange={(e) => setPairingCode(e.target.value)}
+          placeholder="ABCD-2345"
+          autoComplete="off"
+        />
+      </div>
+
+      <input
+        ref={qrFileInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        style={{ display: 'none' }}
+        onChange={(e) => void handleDecodeQrFile(e.target.files?.[0])}
+      />
+
+      {qrStatus && <div className="dktx-hint">{qrStatus}</div>}
+
+      <div className="sm-btn-grid-2">
+        <button
+          type="button"
+          className="sm-btn"
+          onClick={() => qrFileInputRef.current?.click()}
+        >
+          📷 {bi('Quét / Chọn ảnh QR', 'Scan / Pick QR')}
+        </button>
+        <button
+          type="button"
+          className="sm-btn sm-btn-primary"
+          onClick={startPairPrompt}
+        >
+          ✓ {bi('Kết nối HNMO an toàn', 'Pair securely')}
+        </button>
+      </div>
+    </>
+  );
+
   return (
     <div className="sm-page">
       <div className="sm-page-head">
@@ -848,22 +1012,26 @@ export function SimpleHnmoView({
       {instances.length === 0 ? (
         <section className="sm-card">
           <h2 style={{ margin: 0, fontSize: 16 }}>
-            {bi('Chưa có máy chủ nào để gắn HNMO', 'No servers added yet')}
+            {bi('🔑 Ghép nối với máy chủ HNMO', '🔑 Pair with your HNMO server')}
           </h2>
           <p className="sm-page-desc" style={{ marginTop: 0 }}>
             {bi(
-              'Hãy thêm tài khoản Oracle hoặc nạp máy mẫu ở mục Thiết lập trước.',
-              'Add an Oracle account or load demo Sandbox machines in Setup first.',
+              'Chưa cần thêm máy nào trước. Nhập địa chỉ và mã ghép nối, HVR sẽ tự thêm máy chủ này với đúng tên của nó.',
+              'No machine needed first. Enter the address and the pairing code and HVR adds this server under its own name.',
             )}
           </p>
+          {pairFormBody}
           {onNavigate && (
-            <button
-              type="button"
-              className="sm-btn sm-btn-primary"
-              onClick={() => onNavigate('guide')}
-            >
-              {bi('Đi tới Thiết lập →', 'Open Setup →')}
-            </button>
+            <div className="dktx-hint" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <span>{bi('Máy chủ nằm trên Oracle?', 'Server runs on Oracle?')}</span>
+              <button
+                type="button"
+                className="sm-chip-btn"
+                onClick={() => onNavigate('accounts', 'add')}
+              >
+                {bi('Thêm tài khoản Oracle', 'Add an Oracle account')}
+              </button>
+            </div>
           )}
         </section>
       ) : (
@@ -1760,90 +1928,7 @@ export function SimpleHnmoView({
             }
             defaultExpanded={!selectedLink || Boolean(selectedLink.rePairRequired)}
           >
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="sm-chip-btn"
-                disabled={discovering}
-                onClick={() => void onScanNetwork()}
-              >
-                {discovering ? '…' : bi('Quét mạng riêng', 'Scan mesh')}
-              </button>
-            </div>
-            <p className="sm-page-desc" style={{ marginTop: 0 }}>
-              {bi(
-                'Lấy mã ghép nối trong Trang quản trị HNMO, mục Thiết bị quản lý, rồi dán mã hoặc chọn ảnh QR tại đây.',
-                'Get a pairing code from HNMO Admin Panel under Management devices, then paste or scan the QR here.',
-              )}
-            </p>
-
-            <div className="dktx-field">
-              <label className="dktx-label" htmlFor="sm-hnmo-devname">
-                {bi('Tên thiết bị (hiển thị trên HNMO):', 'Device label (shown in HNMO):')}
-              </label>
-              <input
-                id="sm-hnmo-devname"
-                className="dktx-input"
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-                placeholder="Dien thoai / PC"
-              />
-            </div>
-
-            <div className="dktx-field">
-              <label className="dktx-label" htmlFor="sm-hnmo-url">
-                {bi('Địa chỉ máy chủ HNMO (chỉ Tailscale/mạng riêng):', 'HNMO Bridge Address (Tailscale private mesh only):')}
-              </label>
-              <input
-                id="sm-hnmo-url"
-                className="dktx-input dktx-mono"
-                value={bridgeUrl}
-                onChange={(e) => setBridgeUrl(e.target.value)}
-                placeholder="http://100.64.0.10:8080"
-              />
-            </div>
-
-            <div className="dktx-field">
-              <label className="dktx-label" htmlFor="sm-hnmo-code">
-                {bi('Mã ghép nối hoặc chuỗi QR (hnmo-pair://...):', 'One-time pairing code or QR text:')}
-              </label>
-              <input
-                id="sm-hnmo-code"
-                className="dktx-input dktx-mono"
-                value={pairingCode}
-                onChange={(e) => setPairingCode(e.target.value)}
-                placeholder="ABCD-2345"
-                autoComplete="off"
-              />
-            </div>
-
-            <input
-              ref={qrFileInputRef}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              style={{ display: 'none' }}
-              onChange={(e) => void handleDecodeQrFile(e.target.files?.[0])}
-            />
-
-            {qrStatus && <div className="dktx-hint">{qrStatus}</div>}
-
-            <div className="sm-btn-grid-2">
-              <button
-                type="button"
-                className="sm-btn"
-                onClick={() => qrFileInputRef.current?.click()}
-              >
-                📷 {bi('Quét / Chọn ảnh QR', 'Scan / Pick QR')}
-              </button>
-              <button
-                type="button"
-                className="sm-btn sm-btn-primary"
-                onClick={startPairPrompt}
-              >
-                ✓ {bi('Kết nối HNMO an toàn', 'Pair securely')}
-              </button>
-            </div>
+            {pairFormBody}
           </CollapsibleBlock>
         </>
       )}
