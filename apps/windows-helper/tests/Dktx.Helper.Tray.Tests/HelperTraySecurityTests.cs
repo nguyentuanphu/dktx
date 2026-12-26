@@ -1132,4 +1132,143 @@ public sealed class HelperTraySecurityTests : IDisposable
             }
         }
     }
+
+    [Fact]
+    public void FormatLegacyCopyFailureMessage_ClassifiesAllFourReasonsWithFilenameOnly()
+    {
+        var inUse = TrayApplicationContext.FormatLegacyCopyFailureMessage(
+            new IOException("The process cannot access the file because it is being used by another process.", unchecked((int)0x80070020)),
+            @"C:\Secret\Path\dktx.sqlite");
+        Assert.Contains("dktx.sqlite", inUse);
+        Assert.DoesNotContain(@"C:\Secret\Path", inUse);
+        Assert.Contains("đang được chương trình khác sử dụng", inUse);
+        Assert.Contains("in use", inUse);
+
+        var diskFull = TrayApplicationContext.FormatLegacyCopyFailureMessage(
+            new IOException("There is not enough space on the disk.", unchecked((int)0x80070070)),
+            @"C:\Secret\Path\master.key");
+        Assert.Contains("master.key", diskFull);
+        Assert.DoesNotContain(@"C:\Secret\Path", diskFull);
+        Assert.Contains("không đủ dung lượng", diskFull);
+        Assert.Contains("not enough free disk space", diskFull);
+
+        var noRight = TrayApplicationContext.FormatLegacyCopyFailureMessage(
+            new UnauthorizedAccessException("Access to the path is denied."),
+            @"C:\Secret\Path\dktx.sqlite-wal");
+        Assert.Contains("dktx.sqlite-wal", noRight);
+        Assert.DoesNotContain(@"C:\Secret\Path", noRight);
+        Assert.Contains("thiếu quyền truy cập", noRight);
+        Assert.Contains("access permission is missing", noRight);
+
+        var other = TrayApplicationContext.FormatLegacyCopyFailureMessage(
+            new InvalidOperationException("Unexpected I/O failure."),
+            @"C:\Secret\Path\bootstrap.token");
+        Assert.Contains("bootstrap.token", other);
+        Assert.DoesNotContain(@"C:\Secret\Path", other);
+        Assert.DoesNotContain("Unexpected I/O failure", other);
+        Assert.Contains("Thử lại", other);
+        Assert.Contains("Try again", other);
+    }
+
+    [Fact]
+    public async Task EndToEnd_LegacyCopyFails_ShowsErrorPage_TryAgainStartsServerOnceWithOldKeyAndDb()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"hvr-e2e-mig-{Guid.NewGuid():N}");
+        var oldDir = Path.Combine(tempRoot, "old-hvr");
+        var newDir = Path.Combine(tempRoot, "new-hvr");
+        var appDataDir = Path.Combine(tempRoot, "appdata");
+
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(oldDir, "apps", "server"));
+            Directory.CreateDirectory(Path.Combine(oldDir, "data"));
+            File.WriteAllText(Path.Combine(oldDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+            File.WriteAllText(Path.Combine(oldDir, "data", "dktx.sqlite"), "old-sqlite-payload");
+            var oldKeyPath = Path.Combine(oldDir, "data", "master.key");
+            File.WriteAllText(oldKeyPath, "old-master-key-payload");
+
+            Directory.CreateDirectory(Path.Combine(newDir, "apps", "server"));
+            File.WriteAllText(Path.Combine(newDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+
+            var configStore = new HelperConfigStore(appDataDir, new TestMockProtector());
+            configStore.SetWorkspacePath(oldDir);
+            var serverDataDir = Path.Combine(configStore.DataDirectory, "server-data");
+
+            var errorPagesShown = new List<string>();
+            var serverStartCount = 0;
+            string? startedDbContent = null;
+            string? startedKeyContent = null;
+
+            string? pendingWarning = null;
+            using (var lockHandle = new FileStream(oldKeyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                // 1. First start: copy fails -> error page shown, server start refused (count remains 0)
+                TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out pendingWarning);
+                Assert.NotNull(pendingWarning);
+                errorPagesShown.Add(pendingWarning!);
+
+                var (okFirst, _) = await TrayApplicationContext.EnsureLocalServerIfAllowedCoreAsync(
+                    pendingWarning,
+                    () =>
+                    {
+                        serverStartCount++;
+                        return Task.FromResult((true, "started"));
+                    });
+                Assert.False(okFirst);
+                Assert.Equal(0, serverStartCount);
+                Assert.False(File.Exists(Path.Combine(serverDataDir, "dktx.sqlite")));
+
+                // Clicking "Try again" while still locked shows error page again and still does not start server
+                var retriedWhileLocked = await TrayApplicationContext.RetryLegacyMigrationAndStartCoreAsync(
+                    () =>
+                    {
+                        TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out pendingWarning);
+                        return pendingWarning;
+                    },
+                    msg => errorPagesShown.Add(msg),
+                    () =>
+                    {
+                        serverStartCount++;
+                        return Task.CompletedTask;
+                    });
+                Assert.False(retriedWhileLocked);
+                Assert.Equal(0, serverStartCount);
+                Assert.Equal(2, errorPagesShown.Count);
+            }
+
+            // 2. Old HVR closed (unlocked); user clicks "Try again" -> copy works, server starts ONCE with OLD key + DB
+            var retriedAfterUnlock = await TrayApplicationContext.RetryLegacyMigrationAndStartCoreAsync(
+                () =>
+                {
+                    TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out pendingWarning);
+                    return pendingWarning;
+                },
+                msg => errorPagesShown.Add(msg),
+                async () =>
+                {
+                    var (ok, _) = await TrayApplicationContext.EnsureLocalServerIfAllowedCoreAsync(
+                        pendingWarning,
+                        () =>
+                        {
+                            serverStartCount++;
+                            startedDbContent = File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite"));
+                            startedKeyContent = File.ReadAllText(Path.Combine(serverDataDir, "master.key"));
+                            return Task.FromResult((true, "started"));
+                        });
+                    Assert.True(ok);
+                });
+
+            Assert.True(retriedAfterUnlock);
+            Assert.Equal(1, serverStartCount);
+            Assert.Equal("old-sqlite-payload", startedDbContent);
+            Assert.Equal("old-master-key-payload", startedKeyContent);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+    }
 }

@@ -25,7 +25,6 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly HelperConfigStore _config;
     private readonly LocalKeyVault _vault;
     private readonly LocalServerManager _localServer;
-    private readonly string? _resolvedStartupWorkspace;
     private string? _pendingLegacyCopyWarning;
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(3) };
     private readonly SynchronizationContext _uiContext;
@@ -49,7 +48,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _vault = new LocalKeyVault(_config.VaultFilePath, protector);
         _localServer = new LocalServerManager();
 
-        _resolvedStartupWorkspace = ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
+        ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
 
         HelperConfigStore.EnsureDktxUriProtocolRegistered();
 
@@ -1365,27 +1364,92 @@ public sealed class TrayApplicationContext : ApplicationContext
         return startLocalServerAsync();
     }
 
-    private async Task RetryLegacyMigrationAndStartAsync()
+    private Task RetryLegacyMigrationAndStartAsync()
     {
-        ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
-        if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
-        {
-            var url = _config.GetDashboardUrl();
-            var warningMsg = _pendingLegacyCopyWarning;
-            _uiContext.Post(_ =>
+        return RetryLegacyMigrationAndStartCoreAsync(
+            () =>
             {
-                var win = EnsureMainWindowCreated();
-                win.ShowBackendErrorState(
-                    "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
-                    warningMsg,
-                    url,
-                    onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
-                win.ShowAndFocus();
-            }, null);
-            return;
+                ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
+                return _pendingLegacyCopyWarning;
+            },
+            warningMsg =>
+            {
+                var url = _config.GetDashboardUrl();
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowBackendErrorState(
+                        "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                        warningMsg,
+                        url,
+                        onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                    win.ShowAndFocus();
+                }, null);
+            },
+            () => InitializeLocalBackendAsync(openWindowOnReady: true));
+    }
+
+    internal static async Task<bool> RetryLegacyMigrationAndStartCoreAsync(
+        Func<string?> retryMigration,
+        Action<string> showErrorPage,
+        Func<Task> startBackendAsync)
+    {
+        var warning = retryMigration();
+        if (!string.IsNullOrWhiteSpace(warning))
+        {
+            showErrorPage(warning);
+            return false;
         }
 
-        await InitializeLocalBackendAsync(openWindowOnReady: true).ConfigureAwait(false);
+        await startBackendAsync().ConfigureAwait(false);
+        return true;
+    }
+
+    internal static string FormatLegacyCopyFailureMessage(Exception ex, string? fileName)
+    {
+        var safeFile = string.IsNullOrWhiteSpace(fileName) ? "dktx.sqlite" : Path.GetFileName(fileName);
+        var hr = ex.HResult;
+        var msg = ex.Message ?? string.Empty;
+
+        // Sharing / lock violation (Windows 0x80070020 / 0x80070021)
+        if (hr == unchecked((int)0x80070020) ||
+            hr == unchecked((int)0x80070021) ||
+            msg.Contains("being used by another process", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("lock", StringComparison.OrdinalIgnoreCase))
+        {
+            return
+                $"Không thể chép dữ liệu HVR cũ vì file đang được chương trình khác sử dụng ({safeFile}). Hãy đóng cửa sổ HVR cũ rồi bấm Thử lại.\r\n" +
+                $"Could not copy previous HVR data because a file is in use ({safeFile}). Close any older HVR window and click Try again.";
+        }
+
+        // Disk full (Windows 0x80070070 / 0x80070027 / POSIX ENOSPC 28)
+        if (hr == unchecked((int)0x80070070) ||
+            hr == unchecked((int)0x80070027) ||
+            hr == 28 ||
+            msg.Contains("not enough space", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("disk full", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("no space left", StringComparison.OrdinalIgnoreCase))
+        {
+            return
+                $"Không thể chép dữ liệu HVR cũ vì ổ đĩa không đủ dung lượng trống ({safeFile}). Hãy giải phóng dung lượng rồi bấm Thử lại.\r\n" +
+                $"Could not copy previous HVR data because there is not enough free disk space ({safeFile}). Free up space and click Try again.";
+        }
+
+        // Missing access rights (UnauthorizedAccessException / SecurityException / 0x80070005)
+        if (ex is UnauthorizedAccessException ||
+            ex is System.Security.SecurityException ||
+            hr == unchecked((int)0x80070005) ||
+            msg.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
+            msg.Contains("permission", StringComparison.OrdinalIgnoreCase))
+        {
+            return
+                $"Không thể chép dữ liệu HVR cũ vì thiếu quyền truy cập ({safeFile}). Hãy kiểm tra quyền thư mục rồi bấm Thử lại.\r\n" +
+                $"Could not copy previous HVR data because access permission is missing ({safeFile}). Check folder permissions and click Try again.";
+        }
+
+        return
+            $"Không thể chép dữ liệu HVR cũ ({safeFile}). Hãy kiểm tra lại thư mục rồi bấm Thử lại.\r\n" +
+            $"Could not copy previous HVR data ({safeFile}). Check the folders and click Try again.";
     }
 
     private static string? CopyLegacyServerDataIfEmpty(string sourceDataDir, string targetServerDataDir)
@@ -1423,17 +1487,19 @@ public sealed class TrayApplicationContext : ApplicationContext
             Path.GetDirectoryName(targetServerDataDir) ?? targetServerDataDir,
             $".migrating-{Guid.NewGuid():N}");
 
+        string? currentFileName = existing[0].Name;
         try
         {
             // Verify none of the source database/key files are held open by an older running HVR process
             foreach (var item in existing)
             {
+                currentFileName = item.Name;
                 var fi = new FileInfo(item.Path);
                 if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 {
                     return
-                        "Không thể chuyển dữ liệu HVR cũ vì có liên kết không hợp lệ.\r\n" +
-                        "Could not copy previous HVR data because a symbolic link was found.";
+                        $"Không thể chuyển dữ liệu HVR cũ vì có liên kết không hợp lệ ({item.Name}).\r\n" +
+                        $"Could not copy previous HVR data because a symbolic link was found ({item.Name}).";
                 }
 
                 using var lockProbe = new FileStream(item.Path, FileMode.Open, FileAccess.Read, FileShare.None);
@@ -1443,6 +1509,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(stagingDir);
             foreach (var item in existing)
             {
+                currentFileName = item.Name;
                 File.Copy(item.Path, Path.Combine(stagingDir, item.Name), overwrite: false);
             }
 
@@ -1462,6 +1529,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(preserveDir);
                 foreach (var item in existingAtTarget)
                 {
+                    currentFileName = item.Name;
                     File.Move(item.Path, Path.Combine(preserveDir, item.Name), overwrite: false);
                 }
             }
@@ -1469,22 +1537,22 @@ public sealed class TrayApplicationContext : ApplicationContext
             // Move non-key files first, and move master.key last so target never has a key without its DB
             foreach (var item in existing.Where(x => !string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase)))
             {
+                currentFileName = item.Name;
                 File.Move(Path.Combine(stagingDir, item.Name), Path.Combine(targetServerDataDir, item.Name), overwrite: false);
             }
 
             var masterKeyItem = existing.FirstOrDefault(x => string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase));
             if (masterKeyItem is not null)
             {
+                currentFileName = masterKeyItem.Name;
                 File.Move(Path.Combine(stagingDir, masterKeyItem.Name), Path.Combine(targetServerDataDir, masterKeyItem.Name), overwrite: false);
             }
 
             return null;
         }
-        catch
+        catch (Exception ex)
         {
-            return
-                "Không thể chép dữ liệu HVR cũ vì thư mục cũ đang được sử dụng. Hãy đóng cửa sổ HVR cũ rồi bấm Thử lại.\r\n" +
-                "Could not copy previous HVR data because the old folder is in use. Close any older HVR window and click Try again.";
+            return FormatLegacyCopyFailureMessage(ex, currentFileName);
         }
         finally
         {
