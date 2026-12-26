@@ -76,15 +76,24 @@ function barColor(pct: number | null | undefined): string {
   return '#22c55e';
 }
 
-function SimpleMeter({ label, value }: { label: string; value: number | null | undefined }) {
-  const clamped = value !== null && value !== undefined && Number.isFinite(value)
-    ? Math.min(100, Math.max(0, value))
-    : 0;
+function SimpleMeter({
+  label,
+  value,
+  noDataText,
+}: {
+  label: string;
+  value: number | null | undefined;
+  noDataText: string;
+}) {
+  const hasValue = value !== null && value !== undefined && Number.isFinite(value);
+  const clamped = hasValue ? Math.min(100, Math.max(0, value)) : 0;
   return (
     <div>
       <div className="sm-meter-top">
         <span>{label}</span>
-        <strong style={{ color: 'var(--text-primary)' }}>{formatPercent(value ?? null)}</strong>
+        <strong style={{ color: hasValue ? 'var(--text-primary)' : 'var(--text-muted)', fontSize: hasValue ? undefined : 11.5 }}>
+          {hasValue ? formatPercent(value) : noDataText}
+        </strong>
       </div>
       <div className="sm-meter-track">
         <div
@@ -383,28 +392,28 @@ export function SimpleDashboardView({
       {visibleInstances.length === 0 ? (
         <section className="sm-card">
           <h2 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>
-            {bi('Chưa có máy chủ nào được kết nối', 'No machines connected yet')}
+            {bi('Chưa có máy nào', 'No machines yet')}
           </h2>
           <p className="sm-page-desc" style={{ marginTop: 0 }}>
             {bi(
-              'Bạn có thể thêm tài khoản Oracle (tự quét Singapore, Sydney và các vùng đã bật) hoặc mở Thiết lập 3 bước để làm từng bước.',
-              'Add an Oracle account (auto-detecting Singapore, Sydney, and subscribed regions) or run the 3-step Setup wizard.',
+              'Bạn có thể ghép nối ngay với máy chủ HNMO hoặc mở Thiết lập 3 bước.',
+              'Pair with an HNMO server right away or open the 3-step Setup.',
             )}
           </p>
           <div className="sm-btn-grid-2">
             <button
               type="button"
               className="sm-btn sm-btn-primary"
-              onClick={() => onNavigate('guide')}
+              onClick={() => onNavigate('hnmo')}
             >
-              {bi('✨ Thiết lập 3 bước', '✨ 3-step Setup')}
+              {bi('🔑 Ghép nối với HNMO', '🔑 Pair with HNMO')}
             </button>
             <button
               type="button"
               className="sm-btn"
-              onClick={() => onNavigate('accounts', 'add')}
+              onClick={() => onNavigate('guide')}
             >
-              {bi('+ Thêm Oracle', '+ Add Oracle')}
+              {bi('✨ Thiết lập 3 bước', '✨ 3-step Setup')}
             </button>
           </div>
         </section>
@@ -446,14 +455,20 @@ export function SimpleDashboardView({
               </div>
 
               <div className="sm-meter-group">
-                <SimpleMeter label="CPU" value={inst.latestMetric?.cpuPercent} />
+                <SimpleMeter
+                  label="CPU"
+                  value={inst.latestMetric?.cpuPercent}
+                  noDataText={bi('Chưa có số liệu', 'No data yet')}
+                />
                 <SimpleMeter
                   label={bi('Bộ nhớ (RAM)', 'Memory (RAM)')}
                   value={inst.latestMetric?.memoryPercent}
+                  noDataText={bi('Chưa có số liệu', 'No data yet')}
                 />
                 <SimpleMeter
                   label={bi('Ổ đĩa (Disk)', 'Disk')}
                   value={inst.latestMetric?.diskUsedPercent}
+                  noDataText={bi('Chưa có số liệu', 'No data yet')}
                 />
               </div>
 

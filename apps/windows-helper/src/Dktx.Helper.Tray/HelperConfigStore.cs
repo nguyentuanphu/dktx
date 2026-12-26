@@ -140,16 +140,25 @@ public sealed class HelperConfigStore
 
     public bool HasStartupAclWarning => !string.IsNullOrEmpty(StartupAclWarningEn);
 
+    private static string ResolveLocalAppDataRoot()
+    {
+        var envOverride = Environment.GetEnvironmentVariable("HVR_LOCAL_APPDATA_DIR")
+            ?? Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            return envOverride.Trim();
+        }
+        return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    }
+
     public static string GetDefaultDataDirectory()
     {
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "HVR-Remote");
+        return Path.Combine(ResolveLocalAppDataRoot(), "HVR-Remote");
     }
 
     public static string GetDefaultLegacyDataDirectory()
     {
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "dktx-helper");
+        return Path.Combine(ResolveLocalAppDataRoot(), "dktx-helper");
     }
 
     private static void MigrateLegacyDataDirectoryIfNeeded(string targetDir, string legacyDir)

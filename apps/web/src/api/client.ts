@@ -59,7 +59,7 @@ import {
   type VpsLifecycleState,
 } from '@dktx/shared';
 
-export type AppTab = 'dashboard' | 'accounts' | 'hnmo' | 'alerts' | 'security' | 'guide';
+export type AppTab = 'dashboard' | 'accounts' | 'hnmo' | 'alerts' | 'security' | 'guide' | 'whats-new';
 
 export interface DashboardPageProps {
   user: UserProfile;

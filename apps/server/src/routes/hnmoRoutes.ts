@@ -1010,7 +1010,34 @@ export function createHnmoRouter(services: AppServices): Router {
           const st = await services.hnmoBridge.getStatus(target);
           result = { apiVersion: 'v2', status: st };
         } else if (action === 'update-check') {
-          result = await services.hnmoBridge.checkUpdate(target, true);
+          const checkRemote = payload.check !== false;
+          try {
+            result = await services.hnmoBridge.checkUpdate(target, checkRemote);
+          } catch (updErr) {
+            if (
+              updErr instanceof HnmoBridgeError &&
+              (updErr.statusCode === 404 || updErr.statusCode === 405 || updErr.statusCode === 501)
+            ) {
+              result = {
+                apiVersion: 'v2',
+                unsupported: true,
+                available: false,
+                currentVersion: resolved.link.lastStatus?.version ?? '1.0.8',
+                targetVersion: null,
+                notesEn: null,
+                notesVi: null,
+                state: 'unsupported',
+                percent: 0,
+                offerSigned: false,
+                message:
+                  'HNMO 1.0.8 cannot be updated from HVR yet; remote updates start with HNMO 1.0.9.',
+                messageVi:
+                  'HNMO 1.0.8 chưa hỗ trợ cập nhật từ HVR; tính năng này bắt đầu từ HNMO 1.0.9.',
+              };
+            } else {
+              throw updErr;
+            }
+          }
         } else if (action === 'update') {
           result = await services.hnmoBridge.triggerUpdate(target);
         } else if (action === 'emergency-lock') {

@@ -25,6 +25,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly HelperConfigStore _config;
     private readonly LocalKeyVault _vault;
     private readonly LocalServerManager _localServer;
+    private string? _pendingLegacyCopyWarning;
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(3) };
     private readonly SynchronizationContext _uiContext;
     private readonly NotifyIcon _notifyIcon;
@@ -47,11 +48,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _vault = new LocalKeyVault(_config.VaultFilePath, protector);
         _localServer = new LocalServerManager();
 
-        var discoveredWorkspace = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
-        if (!string.IsNullOrWhiteSpace(discoveredWorkspace) && string.IsNullOrWhiteSpace(_config.GetWorkspacePath()))
-        {
-            _config.SetWorkspacePath(discoveredWorkspace);
-        }
+        ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
 
         HelperConfigStore.EnsureDktxUriProtocolRegistered();
 
@@ -102,6 +99,14 @@ public sealed class TrayApplicationContext : ApplicationContext
             ShowTrayBalloon(
                 "HVR Folder Security Warning / Cảnh báo quyền thư mục",
                 $"{_config.StartupAclWarningEn}\r\n{_config.StartupAclWarningVi}",
+                ToolTipIcon.Warning);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
+        {
+            ShowTrayBalloon(
+                "HVR Data Migration Notice / Thông báo dữ liệu HVR",
+                _pendingLegacyCopyWarning,
                 ToolTipIcon.Warning);
         }
 
@@ -400,10 +405,25 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var (ok, msg) = await _localServer.EnsureRunningAsync(
+        if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
+        {
+            var warningMsg = _pendingLegacyCopyWarning;
+            SetTrayTooltip("HVR — Migration paused");
+            _uiContext.Post(_ =>
+            {
+                var win = EnsureMainWindowCreated();
+                win.ShowBackendErrorState(
+                    "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                    warningMsg,
+                    url,
+                    onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                win.ShowAndFocus();
+            }, null);
+            return;
+        }
+
+        var (ok, msg) = await EnsureLocalServerIfAllowedAsync(
             port,
-            _config.GetWorkspacePath(),
-            _config.ManagedServerDataDirectory,
             progress =>
             {
                 SetTrayTooltip($"HVR — {progress}");
@@ -415,8 +435,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                     }
                 }, null);
             },
-            _server.ListeningPort,
-            _config.GetPairingToken()).ConfigureAwait(false);
+            CancellationToken.None).ConfigureAwait(false);
 
         SetTrayTooltip(DefaultTrayTooltip());
 
@@ -483,10 +502,27 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         if (LocalServerManager.TryGetLocalDashboardPort(baseUrl, out var localPort))
         {
-            var (ok, msg) = await _localServer.EnsureRunningAsync(
+            if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
+            {
+                var warningMsg = _pendingLegacyCopyWarning;
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowBackendErrorState(
+                        "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                        warningMsg,
+                        baseUrl,
+                        onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                    if (interactiveErrors)
+                    {
+                        win.ShowAndFocus();
+                    }
+                }, null);
+                return;
+            }
+
+            var (ok, msg) = await EnsureLocalServerIfAllowedAsync(
                 localPort,
-                _config.GetWorkspacePath(),
-                _config.ManagedServerDataDirectory,
                 progress =>
                 {
                     SetTrayTooltip($"HVR — {progress}");
@@ -498,8 +534,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                         }
                     }, null);
                 },
-                _server.ListeningPort,
-                _config.GetPairingToken()).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(false);
             SetTrayTooltip(DefaultTrayTooltip());
 
             if (!ok)
@@ -1124,8 +1159,17 @@ public sealed class TrayApplicationContext : ApplicationContext
             return (false, $"Staged verified update v{check.LatestVersion} at {staged.StagedDirectory}, but current process is not running from HVR.exe (likely dotnet run).", check.LatestVersion);
         }
 
-        var workspaceRoot = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
         var installDir = Path.GetDirectoryName(currentExe);
+        if (IsSourceCheckoutDirectory(installDir))
+        {
+            SetTrayTooltip(DefaultTrayTooltip());
+            return (
+                false,
+                "Auto-update is disabled when running from a git source folder (.git detected). Update with git or run from a packaged HVR folder. / Tự động cập nhật bị tắt khi chạy từ thư mục mã nguồn (.git). Hãy cập nhật bằng git hoặc chạy từ thư mục HVR đã đóng gói.",
+                null);
+        }
+
+        var workspaceRoot = ResolveUpdateWorkspaceRoot(currentExe);
         var scriptDir = ResolveWritableApplyScriptDirectory(installDir, updatesRoot);
         var scriptPath = Path.Combine(scriptDir, $".hvr-apply-{Guid.NewGuid():N}.ps1");
         var scriptContent = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
@@ -1231,6 +1275,309 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         base.Dispose(disposing);
+    }
+
+    internal static string? ResolveStartupWorkspaceRoot(HelperConfigStore config, string? baseDirectory = null)
+        => ResolveStartupWorkspaceRoot(config, baseDirectory, out _);
+
+    internal static string? ResolveStartupWorkspaceRoot(
+        HelperConfigStore config,
+        string? baseDirectory,
+        out string? warningMessage)
+    {
+        warningMessage = null;
+        var previousWorkspace = config.GetWorkspacePath();
+        var candidateBase = string.IsNullOrWhiteSpace(baseDirectory)
+            ? AppContext.BaseDirectory
+            : baseDirectory;
+        var normalizedBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidateBase));
+        string? resolvedWorkspace;
+        var shouldUpdateSavedWorkspace = false;
+        if (File.Exists(Path.Combine(normalizedBase, "apps", "server", "package.json")))
+        {
+            shouldUpdateSavedWorkspace = !string.Equals(previousWorkspace, normalizedBase, StringComparison.OrdinalIgnoreCase);
+            resolvedWorkspace = normalizedBase;
+        }
+        else
+        {
+            var discovered = LocalServerManager.DiscoverWorkspaceRoot(previousWorkspace);
+            if (!string.IsNullOrWhiteSpace(discovered) && string.IsNullOrWhiteSpace(previousWorkspace))
+            {
+                config.SetWorkspacePath(discovered);
+            }
+
+            resolvedWorkspace = discovered;
+        }
+
+        var serverDataDir = Path.Combine(config.DataDirectory, "server-data");
+        if (!string.IsNullOrWhiteSpace(resolvedWorkspace))
+        {
+            warningMessage = CopyLegacyServerDataIfEmpty(Path.Combine(resolvedWorkspace, "data"), serverDataDir);
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousWorkspace) &&
+            !string.Equals(previousWorkspace, resolvedWorkspace, StringComparison.OrdinalIgnoreCase))
+        {
+            var prevWarning = CopyLegacyServerDataIfEmpty(Path.Combine(previousWorkspace, "data"), serverDataDir);
+            if (!string.IsNullOrWhiteSpace(prevWarning))
+            {
+                warningMessage = prevWarning;
+            }
+        }
+
+        // Only update saved workspacePath once legacy data copy succeeded (or was not needed),
+        // so a failed copy due to an open old HVR can still retry on the next start.
+        if (shouldUpdateSavedWorkspace && string.IsNullOrWhiteSpace(warningMessage))
+        {
+            config.SetWorkspacePath(normalizedBase);
+        }
+
+        return resolvedWorkspace;
+    }
+
+    internal Task<(bool Ok, string Message)> EnsureLocalServerIfAllowedAsync(
+        int localPort,
+        Action<string>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        return EnsureLocalServerIfAllowedCoreAsync(
+            _pendingLegacyCopyWarning,
+            () => _localServer.EnsureRunningAsync(
+                localPort,
+                _config.GetWorkspacePath(),
+                _config.ManagedServerDataDirectory,
+                onProgress,
+                _server.ListeningPort,
+                _config.GetPairingToken(),
+                ct));
+    }
+
+    internal static Task<(bool Ok, string Message)> EnsureLocalServerIfAllowedCoreAsync(
+        string? pendingLegacyCopyWarning,
+        Func<Task<(bool Ok, string Message)>> startLocalServerAsync)
+    {
+        if (!string.IsNullOrWhiteSpace(pendingLegacyCopyWarning))
+        {
+            return Task.FromResult((false, pendingLegacyCopyWarning));
+        }
+
+        return startLocalServerAsync();
+    }
+
+    private Task RetryLegacyMigrationAndStartAsync()
+    {
+        return RetryLegacyMigrationAndStartCoreAsync(
+            () =>
+            {
+                ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
+                return _pendingLegacyCopyWarning;
+            },
+            warningMsg =>
+            {
+                var url = _config.GetDashboardUrl();
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowBackendErrorState(
+                        "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                        warningMsg,
+                        url,
+                        onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                    win.ShowAndFocus();
+                }, null);
+            },
+            () => InitializeLocalBackendAsync(openWindowOnReady: true));
+    }
+
+    internal static async Task<bool> RetryLegacyMigrationAndStartCoreAsync(
+        Func<string?> retryMigration,
+        Action<string> showErrorPage,
+        Func<Task> startBackendAsync)
+    {
+        var warning = retryMigration();
+        if (!string.IsNullOrWhiteSpace(warning))
+        {
+            showErrorPage(warning);
+            return false;
+        }
+
+        await startBackendAsync().ConfigureAwait(false);
+        return true;
+    }
+
+    internal static string FormatLegacyCopyFailureMessage(Exception ex, string? fileName)
+    {
+        var safeFile = string.IsNullOrWhiteSpace(fileName) ? "dktx.sqlite" : Path.GetFileName(fileName);
+        var hr = ex.HResult;
+
+        // Sharing / lock violation (Windows ERROR_SHARING_VIOLATION 0x80070020 / ERROR_LOCK_VIOLATION 0x80070021)
+        if (hr == unchecked((int)0x80070020) ||
+            hr == unchecked((int)0x80070021))
+        {
+            return
+                $"Không thể chép dữ liệu HVR cũ vì file đang được chương trình khác sử dụng ({safeFile}). Hãy đóng cửa sổ HVR cũ rồi bấm Thử lại.\r\n" +
+                $"Could not copy previous HVR data because a file is in use ({safeFile}). Close any older HVR window and click Try again.";
+        }
+
+        // Disk full (Windows ERROR_DISK_FULL 0x80070070 / ERROR_HANDLE_DISK_FULL 0x80070027 / POSIX ENOSPC 28)
+        if (hr == unchecked((int)0x80070070) ||
+            hr == unchecked((int)0x80070027) ||
+            hr == 28)
+        {
+            return
+                $"Không thể chép dữ liệu HVR cũ vì ổ đĩa không đủ dung lượng trống ({safeFile}). Hãy giải phóng dung lượng rồi bấm Thử lại.\r\n" +
+                $"Could not copy previous HVR data because there is not enough free disk space ({safeFile}). Free up space and click Try again.";
+        }
+
+        // Missing access rights (UnauthorizedAccessException / SecurityException / ERROR_ACCESS_DENIED 0x80070005 / POSIX EACCES 13)
+        if (ex is UnauthorizedAccessException ||
+            ex is System.Security.SecurityException ||
+            hr == unchecked((int)0x80070005) ||
+            hr == 13)
+        {
+            return
+                $"Không thể chép dữ liệu HVR cũ vì thiếu quyền truy cập ({safeFile}). Hãy kiểm tra quyền thư mục rồi bấm Thử lại.\r\n" +
+                $"Could not copy previous HVR data because access permission is missing ({safeFile}). Check folder permissions and click Try again.";
+        }
+
+        return
+            $"Không thể chép dữ liệu HVR cũ ({safeFile}). Hãy kiểm tra lại thư mục rồi bấm Thử lại.\r\n" +
+            $"Could not copy previous HVR data ({safeFile}). Check the folders and click Try again.";
+    }
+
+    private static string? CopyLegacyServerDataIfEmpty(string sourceDataDir, string targetServerDataDir)
+    {
+        if (string.IsNullOrWhiteSpace(sourceDataDir) || !Directory.Exists(sourceDataDir))
+        {
+            return null;
+        }
+
+        // Only skip if both database and master key are already present in the managed folder;
+        // an interrupted copy that left only one file must not block recovery on the next start.
+        if (File.Exists(Path.Combine(targetServerDataDir, "dktx.sqlite")) &&
+            File.Exists(Path.Combine(targetServerDataDir, "master.key")))
+        {
+            return null;
+        }
+
+        var srcInfo = new DirectoryInfo(sourceDataDir);
+        if (srcInfo.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            return null;
+        }
+
+        var candidateFiles = new[] { "dktx.sqlite", "dktx.sqlite-wal", "dktx.sqlite-shm", "master.key", "bootstrap.token" };
+        var existing = candidateFiles
+            .Select(name => new { Name = name, Path = Path.Combine(sourceDataDir, name) })
+            .Where(item => File.Exists(item.Path))
+            .ToList();
+        if (existing.Count == 0)
+        {
+            return null;
+        }
+
+        var stagingDir = Path.Combine(
+            Path.GetDirectoryName(targetServerDataDir) ?? targetServerDataDir,
+            $".migrating-{Guid.NewGuid():N}");
+
+        string? currentFileName = existing[0].Name;
+        try
+        {
+            // Verify none of the source database/key files are held open by an older running HVR process
+            foreach (var item in existing)
+            {
+                currentFileName = item.Name;
+                var fi = new FileInfo(item.Path);
+                if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    return
+                        $"Không thể chuyển dữ liệu HVR cũ vì có liên kết không hợp lệ ({item.Name}).\r\n" +
+                        $"Could not copy previous HVR data because a symbolic link was found ({item.Name}).";
+                }
+
+                using var lockProbe = new FileStream(item.Path, FileMode.Open, FileAccess.Read, FileShare.None);
+            }
+
+            Directory.CreateDirectory(stagingDir);
+            UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(stagingDir);
+            foreach (var item in existing)
+            {
+                currentFileName = item.Name;
+                File.Copy(item.Path, Path.Combine(stagingDir, item.Name), overwrite: false);
+            }
+
+            UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(targetServerDataDir, out _, out _, out _);
+
+            // Preserve any partial/existing files (including leftover -wal/-shm) before moving migrated files in
+            var existingAtTarget = candidateFiles
+                .Select(name => new { Name = name, Path = Path.Combine(targetServerDataDir, name) })
+                .Where(item => File.Exists(item.Path))
+                .ToList();
+            if (existingAtTarget.Count > 0)
+            {
+                var preserveDir = Path.Combine(
+                    targetServerDataDir,
+                    $"before-migration-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}");
+                Directory.CreateDirectory(preserveDir);
+                UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(preserveDir);
+                foreach (var item in existingAtTarget)
+                {
+                    currentFileName = item.Name;
+                    File.Move(item.Path, Path.Combine(preserveDir, item.Name), overwrite: false);
+                }
+            }
+
+            // Move non-key files first, and move master.key last so target never has a key without its DB
+            foreach (var item in existing.Where(x => !string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase)))
+            {
+                currentFileName = item.Name;
+                File.Move(Path.Combine(stagingDir, item.Name), Path.Combine(targetServerDataDir, item.Name), overwrite: false);
+            }
+
+            var masterKeyItem = existing.FirstOrDefault(x => string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase));
+            if (masterKeyItem is not null)
+            {
+                currentFileName = masterKeyItem.Name;
+                File.Move(Path.Combine(stagingDir, masterKeyItem.Name), Path.Combine(targetServerDataDir, masterKeyItem.Name), overwrite: false);
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return FormatLegacyCopyFailureMessage(ex, currentFileName);
+        }
+        finally
+        {
+            if (Directory.Exists(stagingDir))
+            {
+                try { Directory.Delete(stagingDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    internal static bool IsSourceCheckoutDirectory(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return false;
+        }
+
+        var gitPath = Path.Combine(directory, ".git");
+        return Directory.Exists(gitPath) || File.Exists(gitPath);
+    }
+
+    internal static string? ResolveUpdateWorkspaceRoot(string currentExe)
+    {
+        var installDir = Path.GetDirectoryName(currentExe);
+        if (string.IsNullOrWhiteSpace(installDir))
+        {
+            return null;
+        }
+
+        return File.Exists(Path.Combine(installDir, "apps", "server", "package.json"))
+            ? installDir
+            : null;
     }
 
     [DllImport("user32.dll", SetLastError = true)]

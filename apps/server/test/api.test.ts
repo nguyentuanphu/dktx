@@ -5453,6 +5453,25 @@ describe('Own-PC Proxy Spoofing Guard & Confirm-Only Destructive Policy', () => 
         assert.equal(refusedStart.data.error, 'Pairing ended on this computer.');
         assert.equal(refusedStart.data.code, 'REPAIR_REQUIRED');
 
+        // HNMO 1.0.8 without update door (404) -> update-check returns friendly unsupported response
+        const origCheckUpdate = ctx.hnmoBridge.checkUpdate.bind(ctx.hnmoBridge);
+        try {
+          ctx.hnmoBridge.checkUpdate = async () => {
+            throw new HnmoBridgeError('BRIDGE_HTTP_ERROR', 'Not Found', '/api/control/v2/update?check=1', 404);
+          };
+          const res108 = await apiRequest<{ unsupported?: boolean; message?: string; messageVi?: string }>(
+            baseUrl,
+            `/api/hnmo/${inst.id}/action`,
+            { method: 'POST', jar, body: { action: 'update-check', payload: { check: true } } },
+          );
+          assert.equal(res108.status, 200, res108.rawText);
+          assert.equal(res108.data.unsupported, true);
+          assert.match(res108.data.message ?? '', /1\.0\.8/);
+          assert.match(res108.data.messageVi ?? '', /1\.0\.8/);
+        } finally {
+          ctx.hnmoBridge.checkUpdate = origCheckUpdate;
+        }
+
         // Crashed -> Start goes through (200 OK)
         ctx.hnmoBridge.getStatus = async (t) => {
           const st = await origGetStatus(t);

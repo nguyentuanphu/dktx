@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 import type { GoogleAuthConfigSummary, UserProfile } from '@dktx/shared';
 import { ApiError, api, type TotpSetupResponse } from '../api/client';
+import { useSimpleMode } from '../context/SimpleModeContext';
+import { qrMatrixToSvgDataUrl } from '../utils/localQr';
 
 const GOOGLE_ERROR_MESSAGES: Record<string, string> = {
   oauth_denied: 'Google Sign-In was cancelled or rejected by hnmo.au.',
@@ -55,6 +57,7 @@ function defaultDeviceLabel(): string {
  * and passwordless / 2FA WebAuthn Passkey login.
  */
 export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginPageProps) {
+  const { lang, toggleLang, bi } = useSimpleMode();
   const [setupToken, setSetupToken] = useState('');
   const [loginName, setLoginName] = useState(bootstrapRequired ? 'admin' : '');
   const [bootstrapGoogleEmail, setBootstrapGoogleEmail] = useState('');
@@ -320,16 +323,39 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
     }
   };
 
+  const localTotpQrDataUrl = useMemo(() => {
+    if (!bootstrapTotp) return null;
+    if (bootstrapTotp.qrDataUrl) return bootstrapTotp.qrDataUrl;
+    if (!bootstrapTotp.otpauthUrl) return null;
+    try {
+      return qrMatrixToSvgDataUrl(bootstrapTotp.otpauthUrl);
+    } catch {
+      return null;
+    }
+  }, [bootstrapTotp]);
+
   if (pendingBootstrapUser && bootstrapTotp) {
     return (
       <main className="dktx-login-wrap">
-        <section className="dktx-login-card" aria-label="Enroll TOTP 2FA">
-          <div className="dktx-login-brand">
-            <img src="/icon.svg" alt="dktx" />
-            <div>
-              <div className="dktx-brand-title">Enroll Administrator TOTP</div>
-              <div className="dktx-brand-sub">Step-up 2FA required for destructive OCI/HNMO actions</div>
+        <section className="dktx-login-card" aria-label={bi('Bật bảo mật 2 lớp (2FA)', 'Enable 2FA')}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+            <div className="dktx-login-brand">
+              <img src="/icon.svg" alt="HVR" />
+              <div>
+                <div className="dktx-brand-title">{bi('Bật mã bảo mật 2 lớp (2FA)', 'Set up 2-step verification (2FA)')}</div>
+                <div className="dktx-brand-sub">
+                  {bi('Quét mã QR bằng ứng dụng xác thực trên điện thoại', 'Scan the QR code with your authenticator app')}
+                </div>
+              </div>
             </div>
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+              onClick={toggleLang}
+              aria-label="Switch language"
+            >
+              {lang === 'vi' ? 'VI' : 'EN'}
+            </button>
           </div>
 
           {error && (
@@ -338,25 +364,28 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
             </div>
           )}
 
-          {bootstrapTotp.qrDataUrl && (
-            <div style={{ display: 'flex', justifyContent: 'center' }}>
+          {localTotpQrDataUrl && (
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
               <img
-                src={bootstrapTotp.qrDataUrl}
-                alt="TOTP QR code"
+                src={localTotpQrDataUrl}
+                alt={bi('Mã QR 2FA tạo tại máy', 'Locally generated 2FA QR code')}
                 style={{ width: 180, height: 180, borderRadius: 10, background: '#fff', padding: 8 }}
               />
+              <span className="dktx-hint" style={{ fontSize: 11.5 }}>
+                {bi('Mã QR được tạo trực tiếp trên máy bạn (không gửi ra ngoài).', 'QR code generated locally on your computer.')}
+              </span>
             </div>
           )}
 
           <div className="dktx-field">
-            <span className="dktx-label">Manual TOTP Secret</span>
+            <span className="dktx-label">{bi('Mã bí mật (nhập tay nếu không quét được QR)', 'Secret key (to type manually)')}</span>
             <code className="dktx-code">{bootstrapTotp.secret}</code>
           </div>
 
           <form onSubmit={(e) => void handleFinishBootstrapTotp(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="dktx-field">
               <label htmlFor="bootstrap-totp-code" className="dktx-label">
-                6-digit verification code
+                {bi('Nhập mã 6 số từ ứng dụng xác thực', '6-digit verification code')}
               </label>
               <input
                 id="bootstrap-totp-code"
@@ -377,10 +406,10 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
                 disabled={busy}
                 onClick={() => onAuthenticated(pendingBootstrapUser)}
               >
-                Skip for now
+                {bi('Để sau', 'Skip for now')}
               </button>
               <button type="submit" className="dktx-btn dktx-btn-primary" disabled={busy}>
-                {busy ? 'Verifying…' : 'Verify & Enter'}
+                {busy ? bi('Đang xác nhận…', 'Verifying…') : bi('Xác nhận & Vào trang chủ', 'Verify & Enter')}
               </button>
             </div>
           </form>
@@ -391,22 +420,35 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
   return (
     <main className="dktx-login-wrap">
-      <section className="dktx-login-card" aria-label={bootstrapRequired ? 'Initialize dktx' : 'Sign in to dktx'}>
-        <div className="dktx-login-brand">
-          <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
-          <div>
-            <div className="dktx-brand-title">HNMO VPS Remote (HVR)</div>
-            <div className="dktx-brand-sub">
-              {bootstrapRequired
-                ? 'First-run administrator bootstrap'
-                : 'Private Oracle Cloud & HNMO Fleet Console'}
+      <section className="dktx-login-card" aria-label={bootstrapRequired ? bi('Thiết lập HVR lần đầu', 'First-time HVR setup') : bi('Đăng nhập HVR', 'Sign in to HVR')}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div className="dktx-login-brand">
+            <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
+            <div>
+              <div className="dktx-brand-title">HNMO VPS Remote (HVR)</div>
+              <div className="dktx-brand-sub">
+                {bootstrapRequired
+                  ? bi('Thiết lập tài khoản quản trị lần đầu', 'First-time administrator setup')
+                  : bi('Bảng điều khiển HNMO & Máy chủ riêng', 'Private Oracle Cloud & HNMO Console')}
+              </div>
             </div>
           </div>
+          <button
+            type="button"
+            className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+            onClick={toggleLang}
+            aria-label="Switch language"
+          >
+            {lang === 'vi' ? 'VI' : 'EN'}
+          </button>
         </div>
 
         {bootstrapRequired && (
           <div className="dktx-alert-banner dktx-alert-info" style={{ marginBottom: 0 }}>
-            Create your initial Administrator account. Store credentials in your password manager.
+            {bi(
+              'Tạo tài khoản quản trị đầu tiên cho HVR. Hãy lưu lại tên đăng nhập và mật khẩu.',
+              'Create your first administrator account for HVR and save the credentials.',
+            )}
           </div>
         )}
 
@@ -420,8 +462,14 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
           <form onSubmit={(e) => void handleBootstrap(e)} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
             <div className="dktx-field">
               <label htmlFor="boot-setup-token" className="dktx-label">
-                One-time setup token (from host startup log / 0600 bootstrap.token)
+                {bi('Mã cài đặt một lần', 'One-time setup code')}
               </label>
+              <div className="dktx-hint" style={{ fontSize: 12, marginTop: -2, marginBottom: 2 }}>
+                {bi(
+                  'Xem trong cửa sổ khởi động HVR hoặc file bootstrap.token trên máy chủ.',
+                  'Found in the HVR startup window or bootstrap.token file on the server.',
+                )}
+              </div>
               <input
                 id="boot-setup-token"
                 type="password"
@@ -436,7 +484,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
             <div className="dktx-field">
               <label htmlFor="boot-login" className="dktx-label">
-                Administrator login name
+                {bi('Tên đăng nhập quản trị', 'Administrator login name')}
               </label>
               <input
                 id="boot-login"
@@ -452,8 +500,14 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
             <div className="dktx-field">
               <label htmlFor="boot-password" className="dktx-label">
-                Password (min 12 chars, 3 character classes)
+                {bi('Mật khẩu', 'Password')}
               </label>
+              <div className="dktx-hint" style={{ fontSize: 12, marginTop: -2, marginBottom: 2 }}>
+                {bi(
+                  'Dài ít nhất 12 ký tự, gồm chữ hoa, chữ thường và số (hoặc ký tự đặc biệt).',
+                  'Use at least 12 characters with uppercase, lowercase, and a number or symbol.',
+                )}
+              </div>
               <input
                 id="boot-password"
                 type="password"
@@ -468,7 +522,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
             <div className="dktx-field">
               <label htmlFor="boot-confirm" className="dktx-label">
-                Confirm password
+                {bi('Nhập lại mật khẩu', 'Confirm password')}
               </label>
               <input
                 id="boot-confirm"
@@ -484,7 +538,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
             <div className="dktx-field">
               <label htmlFor="boot-device" className="dktx-label">
-                Session device label
+                {bi('Tên thiết bị đang dùng', 'Session device label')}
               </label>
               <input
                 id="boot-device"
@@ -498,7 +552,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
 
             <div className="dktx-field">
               <label htmlFor="boot-google-email" className="dktx-label">
-                Host Google email (optional — links this admin to hnmo.au Sign-In)
+                {bi('Email Google của bạn (tùy chọn — để đăng nhập nhanh)', 'Host Google email (optional — links this admin to Google Sign-In)')}
               </label>
               <input
                 id="boot-google-email"
@@ -513,7 +567,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
             </div>
 
             <button type="submit" className="dktx-btn dktx-btn-primary" disabled={busy}>
-              {busy ? 'Creating Administrator…' : 'Initialize Control Plane'}
+              {busy ? bi('Đang tạo tài khoản…', 'Creating Administrator…') : bi('Tạo tài khoản & Bắt đầu', 'Create Admin & Start')}
             </button>
           </form>
         ) : googleMfaPending ? (
@@ -860,7 +914,7 @@ export function LoginPage({ bootstrapRequired = false, onAuthenticated }: LoginP
         )}
 
         <div className="dktx-hint" style={{ fontSize: 11, textAlign: 'center' }}>
-          Self-hosted private mesh console • HttpOnly sessions • Fail-closed RBAC
+          {bi('Bảng điều khiển mạng riêng tự lưu trữ • Phiên đăng nhập bảo mật', 'Self-hosted private network console • Secure local sessions')}
         </div>
       </section>
     </main>

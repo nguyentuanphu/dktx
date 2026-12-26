@@ -796,6 +796,14 @@ export function SetupGuidePage({
               {checkingUpdate ? 'Checking…' : '↻ Check for Updates Now'}
             </button>
 
+            <button
+              type="button"
+              className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+              onClick={() => onNavigate('whats-new')}
+            >
+              📋 What&apos;s new / Có gì mới
+            </button>
+
             {helperStatus?.available && (helperUpdate?.updateAvailable || updateStatus?.updateAvailable) && (
               <button
                 type="button"

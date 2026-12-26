@@ -2057,6 +2057,7 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     };
 
     // Export 9 backups -> retention must prune oldest 2 and keep last 7
+    const testClockStartMs = new Date(2026, 11, 26, 3, 0, 0).getTime();
     let lastPruned = 0;
     for (let i = 0; i < 9; i += 1) {
       const res = await exportAndStoreEncryptedBackup({
@@ -2065,6 +2066,7 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
         hnmoBridge: bridge,
         hnmoLinks: repos.hnmoLinks,
         backupsRootDir: tmpDir,
+        nowMs: testClockStartMs + i * 1_000,
       });
       lastPruned = res.prunedCount;
     }
@@ -2119,6 +2121,7 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
       hnmoBridge: sameNameBridge,
       hnmoLinks: repos.hnmoLinks,
       backupsRootDir: tmpDir,
+      nowMs: testClockStartMs + 20_000,
     });
     const dup2 = await exportAndStoreEncryptedBackup({
       instanceId: inst.id,
@@ -2126,6 +2129,7 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
       hnmoBridge: sameNameBridge,
       hnmoLinks: repos.hnmoLinks,
       backupsRootDir: tmpDir,
+      nowMs: testClockStartMs + 21_000,
     });
     assert.notEqual(dup1.entry.fileName, dup2.entry.fileName);
 
