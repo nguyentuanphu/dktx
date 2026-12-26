@@ -248,6 +248,38 @@ export function translatePlainError(errOrMessage: unknown, lang: PlainUiLang): P
     };
   }
 
+  if (
+    lower.includes('hnmo service/realm down') ||
+    (lower.includes('hnmo') && lower.includes('stopped:'))
+  ) {
+    const onMatch = raw.match(/on\s+([^\n·(]+)/i);
+    const stoppedMatch = raw.match(/stopped:\s*([^\n·)]+)/i);
+    const host = onMatch ? onMatch[1].trim() : vi ? 'máy chủ HNMO' : 'HNMO host';
+    const season = stoppedMatch ? stoppedMatch[1].trim() : '';
+    return {
+      title: season
+        ? vi
+          ? `${season} đã dừng trên ${host}`
+          : `${season} stopped on ${host}`
+        : vi
+          ? `Dịch vụ HNMO đã dừng trên ${host}`
+          : `HNMO service stopped on ${host}`,
+      summary: vi
+        ? 'Một hoặc nhiều season trên máy chủ HNMO vừa dừng. Mở khu vực HNMO để kiểm tra hoặc khởi động lại.'
+        : 'One or more HNMO seasons stopped on this host. Open the HNMO tab to inspect or restart them.',
+      steps: vi
+        ? [
+            'Mở tab HNMO để xem season nào đang tắt và bấm Mở season.',
+            'Nếu cả máy chủ không phản hồi, kiểm tra lại HNMO trên máy chủ đó.',
+          ]
+        : [
+            'Open the HNMO tab to see which season stopped and tap Start.',
+            'If the whole host is unreachable, check HNMO on that computer.',
+          ],
+      technical: raw || undefined,
+    };
+  }
+
   return {
     title: vi ? 'Chưa thực hiện được thao tác này' : 'Could not complete that action',
     summary: vi
