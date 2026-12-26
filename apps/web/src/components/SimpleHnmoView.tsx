@@ -29,6 +29,7 @@ import {
 } from '../utils/themes';
 import {
   formatHnmoUpdateAvailabilityLabel,
+  formatHnmoUpdateStateLabel,
   getCrashRecoveryDisplay,
   hasHnmoUpdateTimedOut,
   isHnmoUpdateDone,
@@ -1408,10 +1409,7 @@ export function SimpleHnmoView({
                                 )
                               : hnmoUpdateProgress.failed
                                 ? bi('✕ Cập nhật HNMO thất bại', '✕ HNMO update failed')
-                                : bi(
-                                    `Đang cập nhật (${hnmoUpdateProgress.state}) · ${hnmoUpdateProgress.percent}%`,
-                                    `Updating (${hnmoUpdateProgress.state}) · ${hnmoUpdateProgress.percent}%`,
-                                  )}
+                                : `${bi('Đang cập nhật', 'Updating')} (${formatHnmoUpdateStateLabel(hnmoUpdateProgress.state, lang)})`}
                           </strong>
                           <span>{hnmoUpdateProgress.percent}%</span>
                         </div>

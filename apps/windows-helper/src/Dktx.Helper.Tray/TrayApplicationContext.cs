@@ -47,7 +47,11 @@ public sealed class TrayApplicationContext : ApplicationContext
         _vault = new LocalKeyVault(_config.VaultFilePath, protector);
         _localServer = new LocalServerManager();
 
-        var discoveredWorkspace = ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory);
+        var discoveredWorkspace = ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out var legacyCopyWarning);
+        if (!string.IsNullOrWhiteSpace(legacyCopyWarning))
+        {
+            Debug.WriteLine($"[HVR] {legacyCopyWarning}");
+        }
 
         HelperConfigStore.EnsureDktxUriProtocolRegistered();
 
@@ -98,6 +102,14 @@ public sealed class TrayApplicationContext : ApplicationContext
             ShowTrayBalloon(
                 "HVR Folder Security Warning / Cảnh báo quyền thư mục",
                 $"{_config.StartupAclWarningEn}\r\n{_config.StartupAclWarningVi}",
+                ToolTipIcon.Warning);
+        }
+
+        if (!string.IsNullOrWhiteSpace(legacyCopyWarning))
+        {
+            ShowTrayBalloon(
+                "HVR Data Migration Notice / Thông báo dữ liệu HVR",
+                legacyCopyWarning,
                 ToolTipIcon.Warning);
         }
 
@@ -1239,20 +1251,24 @@ public sealed class TrayApplicationContext : ApplicationContext
     }
 
     internal static string? ResolveStartupWorkspaceRoot(HelperConfigStore config, string? baseDirectory = null)
+        => ResolveStartupWorkspaceRoot(config, baseDirectory, out _);
+
+    internal static string? ResolveStartupWorkspaceRoot(
+        HelperConfigStore config,
+        string? baseDirectory,
+        out string? warningMessage)
     {
+        warningMessage = null;
         var previousWorkspace = config.GetWorkspacePath();
         var candidateBase = string.IsNullOrWhiteSpace(baseDirectory)
             ? AppContext.BaseDirectory
             : baseDirectory;
         var normalizedBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidateBase));
         string? resolvedWorkspace;
+        var shouldUpdateSavedWorkspace = false;
         if (File.Exists(Path.Combine(normalizedBase, "apps", "server", "package.json")))
         {
-            if (!string.Equals(previousWorkspace, normalizedBase, StringComparison.OrdinalIgnoreCase))
-            {
-                config.SetWorkspacePath(normalizedBase);
-            }
-
+            shouldUpdateSavedWorkspace = !string.Equals(previousWorkspace, normalizedBase, StringComparison.OrdinalIgnoreCase);
             resolvedWorkspace = normalizedBase;
         }
         else
@@ -1269,35 +1285,48 @@ public sealed class TrayApplicationContext : ApplicationContext
         var serverDataDir = Path.Combine(config.DataDirectory, "server-data");
         if (!string.IsNullOrWhiteSpace(resolvedWorkspace))
         {
-            CopyLegacyServerDataIfEmpty(Path.Combine(resolvedWorkspace, "data"), serverDataDir);
+            warningMessage = CopyLegacyServerDataIfEmpty(Path.Combine(resolvedWorkspace, "data"), serverDataDir);
         }
 
         if (!string.IsNullOrWhiteSpace(previousWorkspace) &&
             !string.Equals(previousWorkspace, resolvedWorkspace, StringComparison.OrdinalIgnoreCase))
         {
-            CopyLegacyServerDataIfEmpty(Path.Combine(previousWorkspace, "data"), serverDataDir);
+            var prevWarning = CopyLegacyServerDataIfEmpty(Path.Combine(previousWorkspace, "data"), serverDataDir);
+            if (!string.IsNullOrWhiteSpace(prevWarning))
+            {
+                warningMessage = prevWarning;
+            }
+        }
+
+        // Only update saved workspacePath once legacy data copy succeeded (or was not needed),
+        // so a failed copy due to an open old HVR can still retry on the next start.
+        if (shouldUpdateSavedWorkspace && string.IsNullOrWhiteSpace(warningMessage))
+        {
+            config.SetWorkspacePath(normalizedBase);
         }
 
         return resolvedWorkspace;
     }
 
-    private static void CopyLegacyServerDataIfEmpty(string sourceDataDir, string targetServerDataDir)
+    private static string? CopyLegacyServerDataIfEmpty(string sourceDataDir, string targetServerDataDir)
     {
         if (string.IsNullOrWhiteSpace(sourceDataDir) || !Directory.Exists(sourceDataDir))
         {
-            return;
+            return null;
         }
 
-        if (File.Exists(Path.Combine(targetServerDataDir, "dktx.sqlite")) ||
+        // Only skip if both database and master key are already present in the managed folder;
+        // an interrupted copy that left only one file must not block recovery on the next start.
+        if (File.Exists(Path.Combine(targetServerDataDir, "dktx.sqlite")) &&
             File.Exists(Path.Combine(targetServerDataDir, "master.key")))
         {
-            return;
+            return null;
         }
 
         var srcInfo = new DirectoryInfo(sourceDataDir);
         if (srcInfo.Attributes.HasFlag(FileAttributes.ReparsePoint))
         {
-            return;
+            return null;
         }
 
         var candidateFiles = new[] { "dktx.sqlite", "dktx.sqlite-wal", "dktx.sqlite-shm", "master.key", "bootstrap.token" };
@@ -1307,18 +1336,59 @@ public sealed class TrayApplicationContext : ApplicationContext
             .ToList();
         if (existing.Count == 0)
         {
-            return;
+            return null;
         }
 
-        UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(targetServerDataDir, out _, out _, out _);
-        foreach (var item in existing)
+        var stagingDir = Path.Combine(
+            Path.GetDirectoryName(targetServerDataDir) ?? targetServerDataDir,
+            $".migrating-{Guid.NewGuid():N}");
+
+        try
         {
-            var fi = new FileInfo(item.Path);
-            if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            // Verify none of the source database/key files are held open by an older running HVR process
+            foreach (var item in existing)
             {
-                continue;
+                var fi = new FileInfo(item.Path);
+                if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    return $"Skipped migrating '{item.Name}' because it is a symbolic link.";
+                }
+
+                using var lockProbe = new FileStream(item.Path, FileMode.Open, FileAccess.Read, FileShare.None);
             }
-            File.Copy(item.Path, Path.Combine(targetServerDataDir, item.Name), overwrite: false);
+
+            Directory.CreateDirectory(stagingDir);
+            foreach (var item in existing)
+            {
+                File.Copy(item.Path, Path.Combine(stagingDir, item.Name), overwrite: true);
+            }
+
+            UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(targetServerDataDir, out _, out _, out _);
+
+            // Move non-key files first, and move master.key last so target never has a key without its DB
+            foreach (var item in existing.Where(x => !string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase)))
+            {
+                File.Move(Path.Combine(stagingDir, item.Name), Path.Combine(targetServerDataDir, item.Name), overwrite: true);
+            }
+
+            var masterKeyItem = existing.FirstOrDefault(x => string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase));
+            if (masterKeyItem is not null)
+            {
+                File.Move(Path.Combine(stagingDir, masterKeyItem.Name), Path.Combine(targetServerDataDir, masterKeyItem.Name), overwrite: true);
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return $"Could not copy previous HVR data from '{sourceDataDir}' ({ex.Message}). Close any older HVR window and restart HVR to retry.";
+        }
+        finally
+        {
+            if (Directory.Exists(stagingDir))
+            {
+                try { Directory.Delete(stagingDir, recursive: true); } catch { }
+            }
         }
     }
 

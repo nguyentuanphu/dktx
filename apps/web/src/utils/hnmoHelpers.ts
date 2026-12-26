@@ -167,3 +167,19 @@ export function hasHnmoUpdateTimedOut(
 ): boolean {
   return nowMs - lastReachableAtMs >= HNMO_UPDATE_UNREACHABLE_TIMEOUT_MS;
 }
+
+export function formatHnmoUpdateStateLabel(
+  state: string | null | undefined,
+  lang: 'vi' | 'en',
+): string {
+  const norm = (state ?? '').trim().toLowerCase();
+  if (norm === 'starting') return lang === 'vi' ? 'Đang bắt đầu' : 'Starting';
+  if (norm === 'checking') return lang === 'vi' ? 'Đang kiểm tra' : 'Checking';
+  if (norm === 'downloading') return lang === 'vi' ? 'Đang tải xuống' : 'Downloading';
+  if (norm === 'verifying') return lang === 'vi' ? 'Đang xác thực' : 'Verifying';
+  if (norm === 'installing' || norm === 'extracting') return lang === 'vi' ? 'Đang cài đặt' : 'Installing';
+  if (norm === 'restarting') return lang === 'vi' ? 'Đang khởi động lại' : 'Restarting';
+  if (norm === 'done') return lang === 'vi' ? 'Hoàn tất' : 'Done';
+  if (norm === 'failed' || norm === 'error') return lang === 'vi' ? 'Thất bại' : 'Failed';
+  return lang === 'vi' ? 'Đang cập nhật' : 'Updating';
+}

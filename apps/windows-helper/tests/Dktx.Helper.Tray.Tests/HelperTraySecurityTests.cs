@@ -1048,4 +1048,54 @@ public sealed class HelperTraySecurityTests : IDisposable
             }
         }
     }
+
+    [Fact]
+    public void ResolveStartupWorkspaceRoot_LockedSecondFile_DoesNotLeaveHalfCopy_AndNextStartSucceeds()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"hvr-atomic-mig-{Guid.NewGuid():N}");
+        var oldDir = Path.Combine(tempRoot, "old-hvr");
+        var newDir = Path.Combine(tempRoot, "new-hvr");
+        var appDataDir = Path.Combine(tempRoot, "appdata");
+
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(oldDir, "apps", "server"));
+            Directory.CreateDirectory(Path.Combine(oldDir, "data"));
+            File.WriteAllText(Path.Combine(oldDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+            File.WriteAllText(Path.Combine(oldDir, "data", "dktx.sqlite"), "legacy-db-bytes");
+            var masterKeyPath = Path.Combine(oldDir, "data", "master.key");
+            File.WriteAllText(masterKeyPath, "legacy-master-key");
+
+            Directory.CreateDirectory(Path.Combine(newDir, "apps", "server"));
+            File.WriteAllText(Path.Combine(newDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+
+            var configStore = new HelperConfigStore(appDataDir, new TestMockProtector());
+            configStore.SetWorkspacePath(oldDir);
+            var serverDataDir = Path.Combine(configStore.DataDirectory, "server-data");
+
+            // Lock the second file (master.key) as if an old HVR or antivirus holds it exclusively
+            using (var lockStream = new FileStream(masterKeyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var resolvedWhileLocked = TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out var warning);
+                Assert.Equal(newDir, resolvedWhileLocked);
+                Assert.False(string.IsNullOrWhiteSpace(warning));
+                Assert.False(File.Exists(Path.Combine(serverDataDir, "dktx.sqlite")));
+                Assert.False(File.Exists(Path.Combine(serverDataDir, "master.key")));
+            }
+
+            // Once unlocked, the next start gets everything cleanly with no warning
+            var resolvedAfterUnlock = TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out var warningAfter);
+            Assert.Equal(newDir, resolvedAfterUnlock);
+            Assert.Null(warningAfter);
+            Assert.Equal("legacy-db-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite")));
+            Assert.Equal("legacy-master-key", File.ReadAllText(Path.Combine(serverDataDir, "master.key")));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+    }
 }
