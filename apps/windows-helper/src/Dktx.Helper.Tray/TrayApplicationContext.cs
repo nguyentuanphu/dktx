@@ -1166,7 +1166,34 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private int _applyingUpdate;
+
     private async Task<(bool Ok, string Message, string? RestartVersion)> ApplyUpdateInternalAsync(
+        string origin,
+        CancellationToken ct)
+    {
+        if (Interlocked.Exchange(ref _applyingUpdate, 1) == 1)
+        {
+            return (false, HvrUpdater.AlreadyUpdatingMessage, null);
+        }
+
+        var keepFlag = false;
+        try
+        {
+            var result = await ApplyUpdateCoreAsync(origin, ct).ConfigureAwait(false);
+            keepFlag = result.Ok; // HVR is about to quit and restart; keep refusing further clicks.
+            return result;
+        }
+        finally
+        {
+            if (!keepFlag)
+            {
+                Volatile.Write(ref _applyingUpdate, 0);
+            }
+        }
+    }
+
+    private async Task<(bool Ok, string Message, string? RestartVersion)> ApplyUpdateCoreAsync(
         string origin,
         CancellationToken ct)
     {
@@ -1229,13 +1256,30 @@ public sealed class TrayApplicationContext : ApplicationContext
             CreateNoWindow = true,
         };
 
-        // Stop the managed backend first so node.exe releases files inside apps/server/dist cleanly.
-        _localServer.Dispose();
-
-        if (Process.Start(psi) is null)
+        // Start the applier FIRST. If it cannot start, nothing has been stopped and the old version keeps working.
+        // The applier waits for this HVR process to exit, and we stop the local backend before exiting, so
+        // node.exe has released files inside apps/server/dist before anything is replaced.
+        Process? applier;
+        try
         {
-            return (false, "Failed to start background update applier.", null);
+            applier = Process.Start(psi);
         }
+        catch (Exception ex)
+        {
+            applier = null;
+            TryDeleteFile(scriptPath);
+            SetTrayTooltip(DefaultTrayTooltip());
+            return (false, $"Could not start the update. HVR keeps running the current version. / Không bắt đầu cập nhật được, HVR vẫn chạy bản hiện tại. ({ex.Message})", null);
+        }
+
+        if (applier is null)
+        {
+            TryDeleteFile(scriptPath);
+            SetTrayTooltip(DefaultTrayTooltip());
+            return (false, "Could not start the update. HVR keeps running the current version. / Không bắt đầu cập nhật được, HVR vẫn chạy bản hiện tại.", null);
+        }
+
+        _localServer.Dispose();
 
         _ = Task.Run(async () =>
         {
