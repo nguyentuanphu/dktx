@@ -30,6 +30,7 @@ import {
 import {
   formatHnmoConnectionState,
   formatHnmoUpdateAvailabilityLabel,
+  translateEncryptedBackupError,
   formatHnmoUpdateStateLabel,
   getCrashRecoveryDisplay,
   hasHnmoUpdateTimedOut,
@@ -1853,9 +1854,20 @@ export function SimpleHnmoView({
                       ? bi('✓ HNMO báo đã lưu khóa khôi phục', '✓ HNMO reports recovery key saved')
                       : bi('⚠ Hãy lưu khóa khôi phục trong HNMO trên máy chủ đó', '⚠ Save the recovery key in HNMO on that computer')}
                   </div>
+                  <div className="dktx-hint">
+                    🔒 {bi('HVR không giữ khóa giải mã — khóa chỉ nằm trên máy chủ HNMO.', 'HVR never holds the decryption key — it stays on the HNMO server only.')}
+                  </div>
                   {selectedLink.encryptedBackup?.lastError && (
-                    <div className="dktx-alert-banner dktx-alert-warning">
-                      {selectedLink.encryptedBackup.lastError}
+                    <div className="dktx-alert-banner dktx-alert-warning" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                      <div>{translateEncryptedBackupError(selectedLink.encryptedBackup.lastError, lang)}</div>
+                      {selectedLink.encryptedBackup?.lastBackupAt && (
+                        <div className="dktx-hint">
+                          {bi(
+                            `Chưa có bản mới từ: ${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt, lang)}`,
+                            `No new copy since: ${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt, lang)}`,
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                   <div className="sm-btn-grid-2">
@@ -1863,7 +1875,13 @@ export function SimpleHnmoView({
                       <button
                         type="button"
                         className="sm-btn"
-                        disabled={encBackupBusy}
+                        disabled={
+                          encBackupBusy ||
+                          (() => {
+                            const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
+                            return c.kind === 'stopped' || c.kind === 'unreachable';
+                          })()
+                        }
                         onClick={() => void handleTriggerEncryptedBackup()}
                       >
                         🔐 {encBackupBusy ? '…' : bi('Sao lưu mã hóa ngay', 'Encrypted backup now')}
