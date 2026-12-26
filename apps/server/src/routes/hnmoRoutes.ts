@@ -113,10 +113,19 @@ function handleBridgeError(res: Response, err: unknown): void {
     } else if (err.code === 'INVALID_BRIDGE_URL' || err.code === 'INVALID_ARGUMENT') {
       status = 400;
     } else if (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501) {
-      status = err.statusCode;
-      code = 'NEEDS_HNMO_109';
-      errorMessage = 'This button needs HNMO 1.0.9 or later on the server.';
-      messageVi = 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.';
+      if (
+        err.statusCode === 404 &&
+        err.bridgeErrorCode &&
+        err.bridgeErrorCode !== 'not_found'
+      ) {
+        status = 404;
+        errorMessage = errorMessage.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
+      } else {
+        status = err.statusCode;
+        code = 'NEEDS_HNMO_109';
+        errorMessage = 'This button needs HNMO 1.0.9 or later on the server.';
+        messageVi = 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.';
+      }
     } else if (err.statusCode === 409) {
       status = 409;
       if (/failed with http 409/i.test(errorMessage)) {

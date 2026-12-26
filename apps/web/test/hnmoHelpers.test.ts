@@ -170,5 +170,20 @@ test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken J
     const mJson = translateHnmoActionError({ status: 502, code: 'INVALID_RESPONSE', message: 'non-JSON payload' }, lang);
     assert.match(mJson, /1\.0\.9/);
     assert.doesNotMatch(mJson, /\bfailed\b/i);
+
+    const m109Backup = translateHnmoActionError(
+      {
+        status: 404,
+        code: 'HTTP_ERROR',
+        bridgeErrorCode: 'backup_not_found',
+        message: 'Backup file no longer exists on HNMO.',
+        messageVi: 'Bản sao lưu không còn trên máy chủ HNMO.',
+      },
+      lang,
+    );
+    assert.equal(
+      m109Backup,
+      lang === 'vi' ? 'Bản sao lưu không còn trên máy chủ HNMO.' : 'Backup file no longer exists on HNMO.',
+    );
   }
 });

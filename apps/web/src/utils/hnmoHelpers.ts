@@ -145,15 +145,21 @@ export function translateHnmoActionError(
   const bridgeCode = (input.bridgeErrorCode ?? '').toLowerCase();
   const msg = (input.message ?? '').toLowerCase();
 
+  const hasStructured404 =
+    input.status === 404 &&
+    code !== 'NEEDS_HNMO_109' &&
+    Boolean(bridgeCode && bridgeCode !== 'not_found');
+
   if (
     code === 'NEEDS_HNMO_109' ||
-    input.status === 404 ||
-    input.status === 405 ||
-    input.status === 501 ||
-    msg.includes('http 404') ||
-    msg.includes('http 405') ||
-    msg.includes('http 501') ||
-    msg.includes('1.0.9')
+    (!hasStructured404 &&
+      (input.status === 404 ||
+        input.status === 405 ||
+        input.status === 501 ||
+        msg.includes('http 404') ||
+        msg.includes('http 405') ||
+        msg.includes('http 501') ||
+        msg.includes('1.0.9')))
   ) {
     return lang === 'vi'
       ? 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.'

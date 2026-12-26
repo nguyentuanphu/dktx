@@ -58,7 +58,7 @@ async function call<T = unknown>(
   return { status: res.status, data: data as T, rawText };
 }
 
-type AnswerMode = 'ok' | '404' | '409' | '401' | 'slow' | 'broken-json';
+type AnswerMode = 'ok' | '404' | '404-backup-not-found' | '404-operation-not-found' | '409' | '401' | 'slow' | 'broken-json';
 
 function startOlderHnmoStandIn(): Promise<{
   server: Server;
@@ -106,6 +106,30 @@ function startOlderHnmoStandIn(): Promise<{
       if (mode === '404') {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'not_found' }));
+        return;
+      }
+
+      if (mode === '404-backup-not-found') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'backup_not_found',
+            message: 'Backup file no longer exists on HNMO.',
+            messageVi: 'Bản sao lưu không còn trên máy chủ HNMO.',
+          }),
+        );
+        return;
+      }
+
+      if (mode === '404-operation-not-found') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'operation_not_found',
+            message: 'Operation ID was not found on HNMO.',
+            messageVi: 'Không tìm thấy thao tác này trên máy chủ HNMO.',
+          }),
+        );
         return;
       }
 
@@ -298,5 +322,35 @@ describe('Older HNMO (1.0.8) stand-in server responses: 404, 409, 401, slow, bro
     assert.match(res.data.error, /1\.0\.9/);
     assert.match(res.data.messageVi, /1\.0\.9/);
     assert.doesNotMatch(res.data.error, /\bfailed\b/i);
+  });
+
+  it('404 with HNMO 1.0.9 error code (backup_not_found) keeps 404, bridgeErrorCode, and HNMO message/messageVi', async () => {
+    standIn.setMode('404-backup-not-found');
+    const res = await call<{ code: string; bridgeErrorCode: string; error: string; messageVi: string }>(
+      baseUrl,
+      `/api/hnmo/${instanceId}/action`,
+      jar,
+      { method: 'POST', body: { action: 'restore', payload: { fileName: 'missing.zip' }, stepUp: stepUp() } },
+    );
+    assert.equal(res.status, 404, res.rawText);
+    assert.notEqual(res.data.code, 'NEEDS_HNMO_109');
+    assert.equal(res.data.bridgeErrorCode, 'backup_not_found');
+    assert.equal(res.data.error, 'Backup file no longer exists on HNMO.');
+    assert.equal(res.data.messageVi, 'Bản sao lưu không còn trên máy chủ HNMO.');
+  });
+
+  it('404 with HNMO 1.0.9 error code (operation_not_found) keeps 404, bridgeErrorCode, and HNMO message/messageVi', async () => {
+    standIn.setMode('404-operation-not-found');
+    const res = await call<{ code: string; bridgeErrorCode: string; error: string; messageVi: string }>(
+      baseUrl,
+      `/api/hnmo/${instanceId}/action`,
+      jar,
+      { method: 'POST', body: { action: 'logs', stepUp: stepUp() } },
+    );
+    assert.equal(res.status, 404, res.rawText);
+    assert.notEqual(res.data.code, 'NEEDS_HNMO_109');
+    assert.equal(res.data.bridgeErrorCode, 'operation_not_found');
+    assert.equal(res.data.error, 'Operation ID was not found on HNMO.');
+    assert.equal(res.data.messageVi, 'Không tìm thấy thao tác này trên máy chủ HNMO.');
   });
 });
