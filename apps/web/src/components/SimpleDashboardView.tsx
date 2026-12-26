@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   canPerform,
   getOciRegionShortLabel,
@@ -132,6 +132,20 @@ export function SimpleDashboardView({
   const [pendingAction, setPendingAction] = useState<PendingFleetAction | null>(null);
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [stepUpErr, setStepUpErr] = useState<string | null>(null);
+  const [browserOffline, setBrowserOffline] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+
+  useEffect(() => {
+    const onOffline = () => setBrowserOffline(true);
+    const onOnline = () => setBrowserOffline(false);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   const canPower = canPerform(user.role, 'instance:power');
   const canBackup = canPerform(user.role, 'instance:snapshot');
@@ -579,7 +593,7 @@ export function SimpleDashboardView({
                   }}
                 >
                   {(() => {
-                    const hnmoConn = formatHnmoConnectionState(hnmo, hnmo?.lastStatus ?? null, lang);
+                    const hnmoConn = formatHnmoConnectionState(hnmo, hnmo?.lastStatus ?? null, lang, browserOffline);
                     return (
                       <>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
@@ -600,10 +614,10 @@ export function SimpleDashboardView({
                           {bi('Sao lưu gần nhất:', 'Last backup:')}{' '}
                           {hnmo?.lastStatus?.lastBackupUtc
                             ? hnmoConn.kind === 'ok'
-                              ? formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)
+                              ? formatShortTimestamp(hnmo.lastStatus.lastBackupUtc, lang)
                               : bi(
-                                  `lần cuối biết được: ${formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)}`,
-                                  `last known: ${formatShortTimestamp(hnmo.lastStatus.lastBackupUtc)}`,
+                                  `lần cuối biết được: ${formatShortTimestamp(hnmo.lastStatus.lastBackupUtc, lang)}`,
+                                  `last known: ${formatShortTimestamp(hnmo.lastStatus.lastBackupUtc, lang)}`,
                                 )
                             : hnmoConn.kind === 'ok'
                               ? bi('Chưa rõ', 'Unknown')
