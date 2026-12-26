@@ -1542,7 +1542,7 @@ export function SimpleHnmoView({
                             {enabled && (
                               <button
                                 type="button"
-                                className="sm-chip-btn"
+                                className="sm-chip-btn sm-realm-action-btn"
                                 aria-label={
                                   running
                                     ? `${bi('Khởi động lại season', 'Restart season')} ${realm.label}`
@@ -1607,7 +1607,7 @@ export function SimpleHnmoView({
                 })()}
 
                 {/* Secondary HNMO Actions */}
-                <div className="sm-btn-grid-2">
+                <div className={status?.adminUrl ? 'sm-btn-grid-2' : undefined}>
                   {status?.adminUrl && (
                     <a
                       href={status.adminUrl}

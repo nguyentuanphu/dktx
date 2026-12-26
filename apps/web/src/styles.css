@@ -1598,14 +1598,22 @@ pre,
 }
 
 .sm-realm-row-compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   padding: 8px 10px;
   gap: 8px;
 }
 
-@media (max-width: 640px) {
-  .sm-realm-row-compact {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-  }
+.sm-realm-row-compact .sm-realm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sm-realm-row-compact .sm-realm-action-btn {
+  min-width: 112px;
+  justify-content: center;
 }
