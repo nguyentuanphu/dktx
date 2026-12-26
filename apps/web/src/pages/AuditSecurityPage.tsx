@@ -25,6 +25,7 @@ import { SafeSecretInput } from '../components/SafeSecretInput';
 import { StepUpDialog } from '../components/StepUpDialog';
 import { useSimpleMode } from '../context/SimpleModeContext';
 import { formatShortTimestamp } from '../utils/dashboardFilters';
+import { formatFriendlyUserAgent } from '../utils/hnmoHelpers';
 import { qrMatrixToSvgDataUrl } from '../utils/localQr';
 
 export interface AuditSecurityPageProps {
@@ -913,8 +914,8 @@ export function AuditSecurityPage({
                   {bi('Hoạt động cuối:', 'Last seen:')} {formatShortTimestamp(s.lastSeenAt, lang)} ·{' '}
                   {bi('Hết hạn:', 'Expires:')} {formatShortTimestamp(s.expiresAt, lang)}
                 </div>
-                <div className="dktx-hint" style={{ fontSize: 11, wordBreak: 'break-word' }}>
-                  {s.userAgent}
+                <div className="dktx-hint" style={{ fontSize: 11.5 }} title={s.userAgent || undefined}>
+                  {formatFriendlyUserAgent(s.userAgent, lang)}
                 </div>
               </div>
             ))}

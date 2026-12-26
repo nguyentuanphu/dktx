@@ -92,6 +92,7 @@ function AppShell() {
   const [bootstrapRequired, setBootstrapRequired] = useState(false);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
 
   const [route, setRoute] = useState<RouteState>(() =>
     typeof window !== 'undefined'
@@ -178,6 +179,15 @@ function AppShell() {
   }, [user, refreshFleet]);
 
   useEffect(() => {
+    const onSessionExpired = () => {
+      setUser(null);
+      setSessionExpired(true);
+    };
+    window.addEventListener('dktx:session-expired', onSessionExpired);
+    return () => window.removeEventListener('dktx:session-expired', onSessionExpired);
+  }, []);
+
+  useEffect(() => {
     const onHashChange = () => {
       setRoute(parseRouteFromHash(window.location.hash));
     };
@@ -225,6 +235,7 @@ function AppShell() {
     setUser(authenticatedUser);
     setBootstrapRequired(false);
     setAuthError(null);
+    setSessionExpired(false);
   }, []);
 
   const handleUserUpdated = useCallback(
@@ -247,6 +258,7 @@ function AppShell() {
     } finally {
       setSigningOut(false);
       setUser(null);
+      setSessionExpired(false);
       setDrawerOpen(false);
     }
   };
@@ -302,6 +314,7 @@ function AppShell() {
     return (
       <LoginPage
         bootstrapRequired={bootstrapRequired}
+        sessionExpired={sessionExpired}
         onAuthenticated={handleAuthenticated}
       />
     );

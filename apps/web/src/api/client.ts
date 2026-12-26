@@ -398,6 +398,14 @@ export function createApiClient(options: ApiClientOptions = {}) {
         return { status: response.status, data: parsed as T };
       }
 
+      if (
+        response.status === 401 &&
+        !path.startsWith('/api/auth/') &&
+        typeof window !== 'undefined'
+      ) {
+        window.dispatchEvent(new CustomEvent('dktx:session-expired'));
+      }
+
       const rec = asRecord(parsed);
       const message =
         (typeof rec?.error === 'string' && rec.error) ||

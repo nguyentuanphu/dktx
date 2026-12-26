@@ -255,6 +255,180 @@ export function translateHnmoActionError(
   return 'The HNMO server could not complete this action right now.';
 }
 
+export type HnmoConnectionKind = 'ok' | 'stopped' | 'unreachable' | 'unknown';
+
+export interface HnmoConnectionDisplay {
+  kind: HnmoConnectionKind;
+  shortLabel: string;
+  detailReason: string;
+}
+
+/**
+ * Classifies an HNMO link + status into a clear user-facing state.
+ * Only reports "HNMO đang tắt" when HNMO itself answered healthy === false
+ * or its host machine answered and the HNMO port refused (ECONNREFUSED).
+ */
+export function formatHnmoConnectionState(
+  link: {
+    lastError?: string | null;
+    rePairRequired?: boolean;
+    rePairReason?: string | null;
+  } | null | undefined,
+  status: { healthy?: boolean } | null | undefined,
+  lang: 'vi' | 'en',
+): HnmoConnectionDisplay {
+  const vi = lang === 'vi';
+
+  if (status && status.healthy === false) {
+    return {
+      kind: 'stopped',
+      shortLabel: vi ? 'HNMO đang tắt' : 'HNMO is off',
+      detailReason: vi ? 'Máy chủ báo HNMO đang dừng.' : 'The host reported HNMO is stopped.',
+    };
+  }
+
+  if (status && status.healthy === true && !link?.rePairRequired && !link?.lastError) {
+    return {
+      kind: 'ok',
+      shortLabel: vi ? 'Bình thường' : 'Online',
+      detailReason: '',
+    };
+  }
+
+  if (link?.rePairRequired) {
+    const raw = (link.rePairReason || link.lastError || '').toLowerCase();
+    const isRemovedOrExpired =
+      raw.includes('401') ||
+      raw.includes('403') ||
+      raw.includes('revoked') ||
+      raw.includes('rejected') ||
+      raw.includes('removed');
+    return {
+      kind: 'unreachable',
+      shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
+      detailReason: isRemovedOrExpired
+        ? vi
+          ? 'Không kết nối được — ghép nối đã bị gỡ hoặc hết hạn, cần ghép nối lại.'
+          : 'Cannot connect — pairing was removed or expired, please re-pair.'
+        : vi
+          ? 'Không kết nối được — cần ghép nối lại với HNMO.'
+          : 'Cannot connect — please re-pair with HNMO.',
+    };
+  }
+
+  if (link?.lastError) {
+    const err = link.lastError.toLowerCase();
+    if (
+      err.includes('econnrefused') ||
+      err.includes('connection refused') ||
+      err.includes('actively refused')
+    ) {
+      return {
+        kind: 'stopped',
+        shortLabel: vi ? 'HNMO đang tắt' : 'HNMO is off',
+        detailReason: vi
+          ? 'Máy chủ vẫn bật nhưng cổng HNMO từ chối kết nối.'
+          : 'The host is reachable, but the HNMO port refused the connection.',
+      };
+    }
+
+    if (
+      err.includes('cert') ||
+      err.includes('tls') ||
+      err.includes('ssl') ||
+      err.includes('self_signed') ||
+      err.includes('self-signed') ||
+      err.includes('fingerprint')
+    ) {
+      return {
+        kind: 'unreachable',
+        shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
+        detailReason: vi
+          ? 'Không kết nối được — chứng chỉ bảo mật máy chủ đã đổi.'
+          : 'Cannot connect — the server certificate changed.',
+      };
+    }
+
+    if (
+      err.includes('enetunreach') ||
+      err.includes('ehostunreach') ||
+      err.includes('enotfound') ||
+      err.includes('offline') ||
+      err.includes('no internet') ||
+      err.includes('network is unreachable')
+    ) {
+      return {
+        kind: 'unreachable',
+        shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
+        detailReason: vi
+          ? 'Không kết nối được — HVR chưa có mạng hoặc không tìm thấy máy chủ.'
+          : 'Cannot connect — HVR is offline or could not reach the host.',
+      };
+    }
+
+    if (
+      err.includes('401') ||
+      err.includes('403') ||
+      err.includes('unauthorized') ||
+      err.includes('forbidden') ||
+      err.includes('expired')
+    ) {
+      return {
+        kind: 'unreachable',
+        shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
+        detailReason: vi
+          ? 'Không kết nối được — phiên đăng nhập hoặc mã ghép nối đã hết hạn.'
+          : 'Cannot connect — sign-in or pairing token expired.',
+      };
+    }
+
+    return {
+      kind: 'unreachable',
+      shortLabel: vi ? 'Không kết nối được' : 'Cannot connect',
+      detailReason: vi
+        ? 'Không kết nối được — máy chủ không phản hồi.'
+        : 'Cannot connect — the server did not respond.',
+    };
+  }
+
+  return {
+    kind: 'unknown',
+    shortLabel: vi ? 'Chưa biết (chưa đồng bộ)' : 'Unknown (not synced yet)',
+    detailReason: vi ? 'Chưa đồng bộ trạng thái từ máy chủ.' : 'Status has not been synced yet.',
+  };
+}
+
+/** Shortens a raw browser User-Agent string (e.g. "Mozilla/5.0 ...") into "Chrome trên Windows" / "Chrome on Windows". */
+export function formatFriendlyUserAgent(ua: string | null | undefined, lang: 'vi' | 'en'): string {
+  const raw = (ua ?? '').trim();
+  if (!raw) {
+    return lang === 'vi' ? 'Thiết bị không rõ' : 'Unknown device';
+  }
+  let browser = lang === 'vi' ? 'Trình duyệt' : 'Browser';
+  if (/DktxHvrDesktop/i.test(raw)) {
+    browser = lang === 'vi' ? 'Ứng dụng HVR' : 'HVR App';
+  } else if (/Edg\//i.test(raw)) {
+    browser = 'Edge';
+  } else if (/OPR\/|Opera/i.test(raw)) {
+    browser = 'Opera';
+  } else if (/Firefox\//i.test(raw)) {
+    browser = 'Firefox';
+  } else if (/Chrome\/|CriOS\//i.test(raw)) {
+    browser = 'Chrome';
+  } else if (/Safari\//i.test(raw)) {
+    browser = 'Safari';
+  }
+
+  let os: string | null = null;
+  if (/Windows/i.test(raw)) os = 'Windows';
+  else if (/Android/i.test(raw)) os = 'Android';
+  else if (/iPhone|iPad|iOS/i.test(raw)) os = 'iPhone/iPad';
+  else if (/Macintosh|Mac OS X/i.test(raw)) os = 'Mac';
+  else if (/Linux/i.test(raw)) os = 'Linux';
+
+  return os ? (lang === 'vi' ? `${browser} trên ${os}` : `${browser} on ${os}`) : browser;
+}
+
 export function isHnmoUpdateDone(
   link: HnmoLinkSummary | null,
   targetVersion: string | null,

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HnmoControlStatus, HnmoLinkSummary } from '@dktx/shared';
 import {
+  formatHnmoConnectionState,
   formatHnmoUpdateAvailabilityLabel,
+  formatFriendlyUserAgent,
   getCrashRecoveryDisplay,
   hasHnmoUpdateTimedOut,
   isHnmoUpdateDone,
@@ -220,4 +222,65 @@ test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken J
         : 'This peer address is not allowed by HNMO.',
     );
   }
+});
+
+test('formatFriendlyUserAgent shortens Mozilla strings and keeps readable browser+OS', () => {
+  const chromeWin =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  assert.equal(formatFriendlyUserAgent(chromeWin, 'vi'), 'Chrome trên Windows');
+  assert.equal(formatFriendlyUserAgent(chromeWin, 'en'), 'Chrome on Windows');
+  assert.equal(formatFriendlyUserAgent(`${chromeWin} DktxHvrDesktop/1`, 'vi'), 'Ứng dụng HVR trên Windows');
+});
+
+test('formatHnmoConnectionState reports HNMO đang tắt only for healthy=false or ECONNREFUSED', () => {
+  const stoppedByHost = formatHnmoConnectionState(makeLink({ lastError: null }), { healthy: false }, 'vi');
+  assert.equal(stoppedByHost.kind, 'stopped');
+  assert.equal(stoppedByHost.shortLabel, 'HNMO đang tắt');
+
+  const refusedPort = formatHnmoConnectionState(
+    makeLink({ lastError: 'HNMO Bridge unreachable at http://127.0.0.1:8080/api/control/v2/status: fetch failed (ECONNREFUSED)' }),
+    null,
+    'vi',
+  );
+  assert.equal(refusedPort.kind, 'stopped');
+  assert.equal(refusedPort.shortLabel, 'HNMO đang tắt');
+});
+
+test('formatHnmoConnectionState reports Không kết nối được with specific reason for no internet, re-pair, expired, cert changed, and timeout', () => {
+  const noNet = formatHnmoConnectionState(makeLink({ lastError: 'fetch failed (ENETUNREACH)' }), null, 'vi');
+  assert.equal(noNet.kind, 'unreachable');
+  assert.equal(noNet.shortLabel, 'Không kết nối được');
+  assert.match(noNet.detailReason, /chưa có mạng/i);
+
+  const rePair = formatHnmoConnectionState(
+    makeLink({ rePairRequired: true, rePairReason: '401 rejected' }),
+    null,
+    'vi',
+  );
+  assert.equal(rePair.kind, 'unreachable');
+  assert.equal(rePair.shortLabel, 'Không kết nối được');
+  assert.match(rePair.detailReason, /ghép nối lại/i);
+
+  const expired = formatHnmoConnectionState(makeLink({ lastError: 'HTTP 401 unauthorized' }), null, 'vi');
+  assert.equal(expired.kind, 'unreachable');
+  assert.equal(expired.shortLabel, 'Không kết nối được');
+  assert.match(expired.detailReason, /hết hạn/i);
+
+  const certChanged = formatHnmoConnectionState(
+    makeLink({ lastError: 'TLS certificate fingerprint mismatch' }),
+    null,
+    'vi',
+  );
+  assert.equal(certChanged.kind, 'unreachable');
+  assert.equal(certChanged.shortLabel, 'Không kết nối được');
+  assert.match(certChanged.detailReason, /chứng chỉ/i);
+
+  const timeout = formatHnmoConnectionState(makeLink({ lastError: 'request timed out after 5000ms' }), null, 'vi');
+  assert.equal(timeout.kind, 'unreachable');
+  assert.equal(timeout.shortLabel, 'Không kết nối được');
+  assert.match(timeout.detailReason, /không phản hồi/i);
+
+  const unknown = formatHnmoConnectionState(makeLink({ lastError: null, rePairRequired: false }), null, 'vi');
+  assert.equal(unknown.kind, 'unknown');
+  assert.equal(unknown.shortLabel, 'Chưa biết (chưa đồng bộ)');
 });
