@@ -147,14 +147,27 @@ public sealed class TrayApplicationContext : ApplicationContext
         return $"HVR.Remote.Pipe.{hash}";
     }
 
+    internal static PipeSecurity? BuildActivationPipeSecurity()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var userSid = identity.User;
+        if (userSid is null)
+        {
+            return null;
+        }
+
+        var pipeSecurity = new PipeSecurity();
+        pipeSecurity.AddAccessRule(new PipeAccessRule(userSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return pipeSecurity;
+    }
+
     internal static NamedPipeServerStream CreateActivationPipeServer(
         string pipeName,
         PipeSecurity? pipeSecurity)
     {
-        const PipeOptions serverOptions =
-            PipeOptions.Asynchronous |
-            PipeOptions.CurrentUserOnly |
-            PipeOptions.FirstPipeInstance;
+        // .NET refuses a PipeSecurity together with PipeOptions.CurrentUserOnly, so use exactly one of them:
+        // the explicit user-only ACL when we have one, otherwise CurrentUserOnly.
+        const PipeOptions baseOptions = PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance;
 
         return pipeSecurity is not null
             ? NamedPipeServerStreamAcl.Create(
@@ -162,7 +175,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 PipeDirection.In,
                 1,
                 PipeTransmissionMode.Byte,
-                serverOptions,
+                baseOptions,
                 0,
                 0,
                 pipeSecurity)
@@ -171,7 +184,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                 PipeDirection.In,
                 1,
                 PipeTransmissionMode.Byte,
-                serverOptions);
+                baseOptions | PipeOptions.CurrentUserOnly);
     }
 
     public static bool TrySignalExistingInstanceToShow(string? scopeDirectory = null)
@@ -354,14 +367,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private async Task RunActivationPipeListenerAsync(CancellationToken ct)
     {
         var pipeName = BuildSingleInstancePipeName();
-        using var identity = WindowsIdentity.GetCurrent();
-        var userSid = identity.User;
-        PipeSecurity? pipeSecurity = null;
-        if (userSid is not null)
-        {
-            pipeSecurity = new PipeSecurity();
-            pipeSecurity.AddAccessRule(new PipeAccessRule(userSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-        }
+        var pipeSecurity = BuildActivationPipeSecurity();
 
         while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
         {

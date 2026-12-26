@@ -835,6 +835,42 @@ public sealed class HelperTraySecurityTests : IDisposable
     }
 
     [Fact]
+    public async Task TrayApplicationContext_ActivationPipe_WorksWithTheRealUserOnlyPipeSecurity()
+    {
+        // The running app passes a PipeSecurity for the current user (not null). A second start must reach it.
+        var pipeScopeDir = Path.Combine(_tempRoot, "HVR-Pipe-Scope-Acl");
+        Directory.CreateDirectory(pipeScopeDir);
+        var pipeName = TrayApplicationContext.BuildSingleInstancePipeName(pipeScopeDir);
+        var pipeSecurity = TrayApplicationContext.BuildActivationPipeSecurity();
+        Assert.NotNull(pipeSecurity);
+
+        await using var server = TrayApplicationContext.CreateActivationPipeServer(pipeName, pipeSecurity);
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            using var duplicate = TrayApplicationContext.CreateActivationPipeServer(pipeName, pipeSecurity);
+        });
+
+        var acl = server.GetAccessControl().GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier));
+        var currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+        Assert.NotEmpty(acl);
+        foreach (System.IO.Pipes.PipeAccessRule rule in acl)
+        {
+            Assert.Equal(currentSid, rule.IdentityReference);
+        }
+
+        var readTask = Task.Run(async () =>
+        {
+            await server.WaitForConnectionAsync();
+            using var reader = new StreamReader(server, Encoding.UTF8);
+            return (await reader.ReadLineAsync())?.Trim();
+        });
+
+        var signalled = await Task.Run(() => TrayApplicationContext.TrySignalExistingInstanceToShow(pipeScopeDir));
+        Assert.True(signalled);
+        Assert.Equal("SHOW", await readTask);
+    }
+
+    [Fact]
     public void HelperConfigStore_ManagesWebViewDataDirectory_WithUserOnlyAclAndSingleInstancePipeName()
     {
         var hvrDir = Path.Combine(_tempRoot, "HVR-WebView-Acl");
