@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HnmoControlStatus, HnmoLinkSummary } from '@dktx/shared';
-import { getCrashRecoveryDisplay } from '../src/utils/hnmoHelpers.js';
+import {
+  formatHnmoUpdateAvailabilityLabel,
+  getCrashRecoveryDisplay,
+  isHnmoUpdateDone,
+  translateHnmoUpdateRefusal,
+} from '../src/utils/hnmoHelpers.js';
 
 function makeLink(overrides: Partial<HnmoLinkSummary> = {}): HnmoLinkSummary {
   return {
@@ -48,4 +53,78 @@ test('getCrashRecoveryDisplay shows Start button when bridge is alive and child 
   assert.equal(display.bridgeOffline, false);
   assert.equal(display.showStartButton, true);
   assert.equal(display.messageEn, 'GameServer stopped');
+});
+
+test('formatHnmoUpdateAvailabilityLabel formats 1.0.8->1.0.9, up-to-date, and unsupported', () => {
+  assert.equal(
+    formatHnmoUpdateAvailabilityLabel(
+      { available: true, currentVersion: '1.0.8', targetVersion: '1.0.9', state: 'idle', percent: 0 },
+      'en',
+    ),
+    'HNMO 1.0.8, newest 1.0.9',
+  );
+  assert.equal(
+    formatHnmoUpdateAvailabilityLabel(
+      { available: true, currentVersion: '1.0.8', targetVersion: '1.0.9', state: 'idle', percent: 0 },
+      'vi',
+    ),
+    'HNMO 1.0.8, mới nhất 1.0.9',
+  );
+  assert.match(
+    formatHnmoUpdateAvailabilityLabel(
+      { available: false, currentVersion: '1.0.9', targetVersion: null, state: 'idle', percent: 0 },
+      'en',
+    ),
+    /HNMO is up to date \(1\.0\.9\)/,
+  );
+  assert.match(
+    formatHnmoUpdateAvailabilityLabel(
+      { available: false, unsupported: true, currentVersion: '1.0.8', targetVersion: null, state: 'unsupported', percent: 0 },
+      'vi',
+    ),
+    /1\.0\.8.*1\.0\.9/,
+  );
+});
+
+test('translateHnmoUpdateRefusal maps locked, backup/restore, and already-updating in EN and VI', () => {
+  const lockedEn = translateHnmoUpdateRefusal({ bridgeErrorCode: 'locked' }, 'en');
+  const lockedVi = translateHnmoUpdateRefusal({ bridgeErrorCode: 'locked' }, 'vi');
+  assert.match(lockedEn.message, /locked/i);
+  assert.match(lockedVi.message, /khóa/i);
+
+  const backupEn = translateHnmoUpdateRefusal({ bridgeErrorCode: 'backup_running' }, 'en');
+  const restoreVi = translateHnmoUpdateRefusal({ bridgeErrorCode: 'restore_running' }, 'vi');
+  assert.match(backupEn.message, /backup or restore/i);
+  assert.match(restoreVi.message, /sao lưu hoặc khôi phục/i);
+
+  const updatingEn = translateHnmoUpdateRefusal({ bridgeErrorCode: 'already_updating' }, 'en');
+  const updatingVi = translateHnmoUpdateRefusal({ bridgeErrorCode: 'already_updating' }, 'vi');
+  assert.equal(updatingEn.isAlreadyUpdating, true);
+  assert.equal(updatingVi.isAlreadyUpdating, true);
+  assert.match(updatingEn.message, /already updating/i);
+  assert.match(updatingVi.message, /đang trong quá trình cập nhật/i);
+});
+
+test('isHnmoUpdateDone requires healthy new version AND running enabled seasons', () => {
+  const baseStatus = {
+    apiVersion: 'v2',
+    healthy: true,
+    version: '1.0.9',
+    realms: [{ season: 's6', name: 'Season 6.3', enabled: true, running: true, onlinePlayers: 5 }],
+  } as unknown as HnmoControlStatus;
+
+  assert.equal(isHnmoUpdateDone(makeLink({ lastStatus: { ...baseStatus, version: '1.0.8' } }), '1.0.9'), false);
+  assert.equal(
+    isHnmoUpdateDone(
+      makeLink({
+        lastStatus: {
+          ...baseStatus,
+          realms: [{ season: 's6', name: 'Season 6.3', enabled: true, running: false, onlinePlayers: 0 }],
+        } as unknown as HnmoControlStatus,
+      }),
+      '1.0.9',
+    ),
+    false,
+  );
+  assert.equal(isHnmoUpdateDone(makeLink({ lastStatus: baseStatus }), '1.0.9'), true);
 });

@@ -27,7 +27,13 @@ import {
   HVR_THEMES,
   type HvrThemeId,
 } from '../utils/themes';
-import { getCrashRecoveryDisplay } from '../utils/hnmoHelpers';
+import {
+  formatHnmoUpdateAvailabilityLabel,
+  getCrashRecoveryDisplay,
+  isHnmoUpdateDone,
+  translateHnmoUpdateRefusal,
+  type HnmoUpdateCheckInfo,
+} from '../utils/hnmoHelpers';
 import { CollapsibleBlock } from './CollapsibleBlock';
 import { HelpBox, HelpButton, PlainErrorAlert } from './HelpToggle';
 import { StepUpDialog } from './StepUpDialog';
@@ -167,6 +173,22 @@ export function SimpleHnmoView({
   const [pendingAction, setPendingAction] = useState<PendingHnmoAction | null>(null);
   const [stepUpBusy, setStepUpBusy] = useState(false);
   const [stepUpErr, setStepUpErr] = useState<string | null>(null);
+
+  // HNMO Update check (rarely, on open / 15-min TTL) + live update progress & plain refusals
+  const hnmoUpdateCacheRef = useRef<Record<string, { checkedAt: number; info: HnmoUpdateCheckInfo }>>({});
+  const [hnmoUpdateInfo, setHnmoUpdateInfo] = useState<HnmoUpdateCheckInfo | null>(null);
+  const [hnmoUpdateChecking, setHnmoUpdateChecking] = useState(false);
+  const [hnmoUpdateRefusal, setHnmoUpdateRefusal] = useState<string | null>(null);
+  const [hnmoUpdateProgress, setHnmoUpdateProgress] = useState<{
+    active: boolean;
+    instanceId: string;
+    targetVersion: string;
+    state: string;
+    percent: number;
+    message: string | null;
+    done: boolean;
+    runningVersion: string | null;
+  } | null>(null);
 
   const isAdmin = canPerform(user.role, 'hnmo:control_destructive');
   const canSafe = canPerform(user.role, 'hnmo:control_safe');
@@ -332,6 +354,23 @@ export function SimpleHnmoView({
           proof,
         );
         setBanner(res.message ?? bi('Đã gửi lệnh cho HNMO.', 'HNMO command sent.'));
+        if (pendingAction.action === 'update') {
+          const targetVer =
+            typeof pendingAction.payload?.targetVersion === 'string' && pendingAction.payload.targetVersion
+              ? pendingAction.payload.targetVersion
+              : (hnmoUpdateInfo?.targetVersion ?? '');
+          setHnmoUpdateRefusal(null);
+          setHnmoUpdateProgress({
+            active: true,
+            instanceId: selectedInstance.id,
+            targetVersion: targetVer,
+            state: 'starting',
+            percent: 5,
+            message: res.message ?? bi('Đang bắt đầu cập nhật HNMO...', 'Starting HNMO update...'),
+            done: false,
+            runningVersion: null,
+          });
+        }
         await onRefreshLinks();
       } else if (pendingAction.kind === 'backup') {
         const res = await api.backupHnmo(selectedInstance.id, proof);
@@ -369,6 +408,38 @@ export function SimpleHnmoView({
         setError(null);
         setPendingAction(null);
         setStepUpErr(null);
+      } else if (pendingAction.kind === 'command' && pendingAction.action === 'update') {
+        const apiDetails =
+          err instanceof ApiError && err.details && typeof err.details === 'object'
+            ? (err.details as { messageVi?: unknown; bridgeErrorCode?: unknown })
+            : null;
+        const translated = translateHnmoUpdateRefusal(
+          {
+            code: err instanceof ApiError ? err.code : null,
+            bridgeErrorCode:
+              err instanceof ApiError
+                ? err.bridgeErrorCode ?? (typeof apiDetails?.bridgeErrorCode === 'string' ? apiDetails.bridgeErrorCode : null)
+                : null,
+            message: err instanceof Error ? err.message : null,
+            messageVi: typeof apiDetails?.messageVi === 'string' ? apiDetails.messageVi : null,
+          },
+          lang,
+        );
+        setHnmoUpdateRefusal(translated.message);
+        if (translated.isAlreadyUpdating) {
+          setHnmoUpdateProgress({
+            active: true,
+            instanceId: selectedInstance.id,
+            targetVersion: hnmoUpdateInfo?.targetVersion ?? '',
+            state: 'updating',
+            percent: hnmoUpdateInfo?.percent ?? 15,
+            message: translated.message,
+            done: false,
+            runningVersion: null,
+          });
+        }
+        setPendingAction(null);
+        setStepUpErr(null);
       } else {
         setStepUpErr(err instanceof Error ? err.message : 'Action failed.');
       }
@@ -386,6 +457,123 @@ export function SimpleHnmoView({
   useEffect(() => {
     applyThemeToDocument(theme, status?.brand ?? null);
   }, [theme, status?.brand]);
+
+  const runHnmoUpdateCheck = async (instanceId: string, force = false) => {
+    const cached = hnmoUpdateCacheRef.current[instanceId];
+    if (!force && cached && Date.now() - cached.checkedAt < 15 * 60_000) {
+      setHnmoUpdateInfo(cached.info);
+      return;
+    }
+    setHnmoUpdateChecking(true);
+    try {
+      const res = await api.controlHnmo(instanceId, {
+        action: 'update-check',
+        payload: { check: true },
+      });
+      const info = res as unknown as HnmoUpdateCheckInfo;
+      if (info && typeof info.currentVersion === 'string') {
+        hnmoUpdateCacheRef.current[instanceId] = { checkedAt: Date.now(), info };
+        setHnmoUpdateInfo(info);
+      }
+    } catch {
+      // Keep quiet on passive background check failure
+    } finally {
+      setHnmoUpdateChecking(false);
+    }
+  };
+
+  // Ask update-check when page opens / paired instance changes (cached 15 min, not on every poll)
+  useEffect(() => {
+    if (!selectedInstance || !selectedLink || !selectedLink.enabled || selectedLink.rePairRequired || selectedLink.lastError) {
+      setHnmoUpdateInfo(null);
+      return;
+    }
+    void runHnmoUpdateCheck(selectedInstance.id, false);
+  }, [selectedInstance?.id, selectedLink?.enabled, selectedLink?.rePairRequired, selectedLink?.lastError]);
+
+  // Live progress polling while an HNMO update is active
+  useEffect(() => {
+    if (!hnmoUpdateProgress || !hnmoUpdateProgress.active || hnmoUpdateProgress.done) {
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await api.controlHnmo(hnmoUpdateProgress.instanceId, {
+          action: 'update-check',
+          payload: { check: false },
+        });
+        const info = res as unknown as HnmoUpdateCheckInfo;
+        if (!cancelled && info && !info.unsupported) {
+          setHnmoUpdateProgress((prev) =>
+            prev && !prev.done
+              ? {
+                  ...prev,
+                  state: info.state || prev.state,
+                  percent: typeof info.percent === 'number' ? info.percent : prev.percent,
+                  message:
+                    (lang === 'vi' ? info.messageVi : info.message) ??
+                    info.message ??
+                    prev.message,
+                }
+              : prev,
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          setHnmoUpdateProgress((prev) =>
+            prev && !prev.done
+              ? {
+                  ...prev,
+                  state: 'restarting',
+                  message: bi('HNMO đang khởi động lại...', 'HNMO is restarting...'),
+                }
+              : prev,
+          );
+        }
+      }
+      if (!cancelled) {
+        await onRefreshLinks().catch(() => {});
+      }
+    };
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hnmoUpdateProgress?.active, hnmoUpdateProgress?.done, hnmoUpdateProgress?.instanceId, lang]);
+
+  // Mark "Done" ONLY when status answers with the new version and the seasons run again
+  useEffect(() => {
+    if (!hnmoUpdateProgress || !hnmoUpdateProgress.active || hnmoUpdateProgress.done) {
+      return;
+    }
+    if (selectedLink?.instanceId !== hnmoUpdateProgress.instanceId) {
+      return;
+    }
+    if (isHnmoUpdateDone(selectedLink, hnmoUpdateProgress.targetVersion)) {
+      const runningVer = selectedLink.lastStatus?.version ?? hnmoUpdateProgress.targetVersion;
+      setHnmoUpdateProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              done: true,
+              percent: 100,
+              state: 'done',
+              runningVersion: runningVer,
+              message: bi(
+                `Hoàn tất! HNMO ${runningVer} đang chạy và các cụm game đã hoạt động lại.`,
+                `Done! HNMO ${runningVer} is running and seasons are online again.`,
+              ),
+            }
+          : prev,
+      );
+      delete hnmoUpdateCacheRef.current[hnmoUpdateProgress.instanceId];
+      void runHnmoUpdateCheck(hnmoUpdateProgress.instanceId, true);
+    }
+  }, [selectedLink, hnmoUpdateProgress]);
 
   // Keep Windows Helper HVR toolbar Admin Panel button synced with the active paired server
   // (after pairing, on server switch, and cleared when unlinked/unpaired).
@@ -1020,51 +1208,182 @@ export function SimpleHnmoView({
                 )}
 
                 {isAdmin && (
-                  <div className="sm-btn-grid-2">
-                    <button
-                      type="button"
-                      className="sm-btn"
-                      onClick={() => {
-                        setStepUpErr(null);
-                        setPendingAction({
-                          kind: 'command',
-                          action: 'update',
-                          payload: { confirm: true },
-                          title: bi('Cập nhật HNMO lên bản mới', 'Update HNMO Server'),
-                          description: bi(
-                            'Kiểm tra bản cập nhật đã ký Ed25519 và tự động nâng cấp an toàn.',
-                            'Apply signed HNMO release update safely.',
-                          ),
-                          confirmLabel: bi('Cập nhật HNMO', 'Update now'),
-                        });
+                  <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 10,
+                        flexWrap: 'wrap',
                       }}
                     >
-                      ⬆ {bi('Cập nhật HNMO', 'Update HNMO')}
-                    </button>
-                    <button
-                      type="button"
-                      className="sm-btn"
-                      onClick={() => {
-                        setStepUpErr(null);
-                        setPendingAction({
-                          kind: 'command',
-                          action: 'host:restart',
-                          title: bi('Khởi động lại toàn bộ HNMO', 'Restart whole HNMO'),
-                          description: bi(
-                            'Khởi động lại cả 4 cụm và dịch vụ HNMO. Cần gõ đúng tên máy để xác nhận.',
-                            'Restarts all HNMO processes cleanly. Requires typing the machine name.',
-                          ),
-                          impactWarning: bi(
-                            'Tất cả người chơi ở cả 4 cụm game sẽ bị ngắt kết nối tạm thời!',
-                            'All online players across all 4 realms will be disconnected temporarily!',
-                          ),
-                          requiredTargetName: selectedInstance.displayName,
-                          confirmLabel: bi('Khởi động lại toàn bộ', 'Restart HNMO'),
-                        });
-                      }}
-                    >
-                      🔄 {bi('Khởi động lại HNMO', 'Restart all HNMO')}
-                    </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className={
+                            hnmoUpdateInfo?.available && !hnmoUpdateInfo.unsupported
+                              ? 'dktx-btn dktx-btn-primary dktx-btn-sm'
+                              : 'sm-btn'
+                          }
+                          disabled={
+                            Boolean(hnmoUpdateInfo?.unsupported) ||
+                            Boolean(hnmoUpdateInfo && !hnmoUpdateInfo.available) ||
+                            Boolean(hnmoUpdateProgress?.active && !hnmoUpdateProgress.done)
+                          }
+                          style={
+                            hnmoUpdateInfo?.unsupported || (hnmoUpdateInfo && !hnmoUpdateInfo.available)
+                              ? { opacity: 0.72, cursor: 'default' }
+                              : undefined
+                          }
+                          onClick={() => {
+                            if (!hnmoUpdateInfo?.available || !hnmoUpdateInfo.targetVersion) {
+                              void runHnmoUpdateCheck(selectedInstance.id, true);
+                              return;
+                            }
+                            setStepUpErr(null);
+                            setHnmoUpdateRefusal(null);
+                            const notes =
+                              lang === 'vi'
+                                ? hnmoUpdateInfo.notesVi || hnmoUpdateInfo.notesEn
+                                : hnmoUpdateInfo.notesEn || hnmoUpdateInfo.notesVi;
+                            setPendingAction({
+                              kind: 'command',
+                              action: 'update',
+                              payload: {
+                                confirm: true,
+                                targetVersion: hnmoUpdateInfo.targetVersion,
+                              },
+                              title: bi(
+                                `Cập nhật HNMO từ ${hnmoUpdateInfo.currentVersion} lên ${hnmoUpdateInfo.targetVersion}`,
+                                `Update HNMO from ${hnmoUpdateInfo.currentVersion} to ${hnmoUpdateInfo.targetVersion}`,
+                              ),
+                              description:
+                                notes ||
+                                bi(
+                                  'Áp dụng bản phát hành HNMO đã ký Ed25519.',
+                                  'Apply signed HNMO release update safely.',
+                                ),
+                              impactWarning: bi(
+                                'Tất cả người chơi sẽ bị ngắt kết nối khoảng 2 phút trong lúc HNMO cập nhật và khởi động lại.',
+                                'All players will be disconnected for about two minutes while HNMO updates and restarts.',
+                              ),
+                              confirmLabel: bi(
+                                `Cập nhật lên ${hnmoUpdateInfo.targetVersion}`,
+                                `Update to ${hnmoUpdateInfo.targetVersion}`,
+                              ),
+                            });
+                          }}
+                        >
+                          {hnmoUpdateInfo?.available && !hnmoUpdateInfo.unsupported
+                            ? bi(
+                                `⬆ Cập nhật HNMO (${hnmoUpdateInfo.targetVersion})`,
+                                `⬆ Update HNMO (${hnmoUpdateInfo.targetVersion})`,
+                              )
+                            : hnmoUpdateInfo && !hnmoUpdateInfo.available && !hnmoUpdateInfo.unsupported
+                              ? bi('✓ HNMO đã mới nhất', '✓ HNMO is up to date')
+                              : bi('⬆ Cập nhật HNMO', '⬆ Update HNMO')}
+                        </button>
+
+                        <span className="dktx-hint" style={{ fontSize: 12.5 }}>
+                          {hnmoUpdateChecking
+                            ? bi('Đang kiểm tra bản mới...', 'Checking for updates...')
+                            : formatHnmoUpdateAvailabilityLabel(hnmoUpdateInfo, lang)}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="dktx-btn dktx-btn-ghost dktx-btn-sm"
+                          disabled={hnmoUpdateChecking}
+                          onClick={() => void runHnmoUpdateCheck(selectedInstance.id, true)}
+                        >
+                          ↻ {bi('Kiểm tra', 'Check')}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm-btn"
+                          onClick={() => {
+                            setStepUpErr(null);
+                            setPendingAction({
+                              kind: 'command',
+                              action: 'host:restart',
+                              title: bi('Khởi động lại toàn bộ HNMO', 'Restart whole HNMO'),
+                              description: bi(
+                                'Khởi động lại cả 4 cụm và dịch vụ HNMO. Cần gõ đúng tên máy để xác nhận.',
+                                'Restarts all HNMO processes cleanly. Requires typing the machine name.',
+                              ),
+                              impactWarning: bi(
+                                'Tất cả người chơi ở cả 4 cụm game sẽ bị ngắt kết nối tạm thời!',
+                                'All online players across all 4 realms will be disconnected temporarily!',
+                              ),
+                              requiredTargetName: selectedInstance.displayName,
+                              confirmLabel: bi('Khởi động lại toàn bộ', 'Restart HNMO'),
+                            });
+                          }}
+                        >
+                          🔄 {bi('Khởi động lại HNMO', 'Restart all HNMO')}
+                        </button>
+                      </div>
+                    </div>
+
+                    {hnmoUpdateRefusal && (
+                      <div className="dktx-alert dktx-alert-warn" role="alert" style={{ fontSize: 13 }}>
+                        {hnmoUpdateRefusal}
+                      </div>
+                    )}
+
+                    {hnmoUpdateProgress && hnmoUpdateProgress.instanceId === selectedInstance.id && (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          background: 'var(--bg-surface-elevated)',
+                          border: '1px solid var(--border-subtle)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+                          <strong>
+                            {hnmoUpdateProgress.done
+                              ? bi(
+                                  `✓ Hoàn tất — Đang chạy HNMO ${hnmoUpdateProgress.runningVersion ?? hnmoUpdateProgress.targetVersion}`,
+                                  `✓ Done — Running HNMO ${hnmoUpdateProgress.runningVersion ?? hnmoUpdateProgress.targetVersion}`,
+                                )
+                              : bi(
+                                  `Đang cập nhật (${hnmoUpdateProgress.state}) · ${hnmoUpdateProgress.percent}%`,
+                                  `Updating (${hnmoUpdateProgress.state}) · ${hnmoUpdateProgress.percent}%`,
+                                )}
+                          </strong>
+                          <span>{hnmoUpdateProgress.percent}%</span>
+                        </div>
+                        <div
+                          style={{
+                            height: 6,
+                            borderRadius: 999,
+                            background: 'var(--border-subtle)',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <div
+                            style={{
+                              height: '100%',
+                              width: `${Math.max(0, Math.min(100, hnmoUpdateProgress.percent))}%`,
+                              background: 'var(--accent)',
+                              transition: 'width 0.25s ease',
+                            }}
+                          />
+                        </div>
+                        {hnmoUpdateProgress.message && (
+                          <div className="dktx-hint" style={{ fontSize: 12.5 }}>
+                            {hnmoUpdateProgress.message}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
