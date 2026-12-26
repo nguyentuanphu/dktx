@@ -1005,4 +1005,47 @@ public sealed class HelperTraySecurityTests : IDisposable
             }
         }
     }
+
+    [Fact]
+    public void ResolveStartupWorkspaceRoot_MigratesLegacyDataFromPreviousSavedFolder_WhenNewAndManagedEmpty()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"hvr-legacy-mig-{Guid.NewGuid():N}");
+        var oldDir = Path.Combine(tempRoot, "old-hvr");
+        var newDir = Path.Combine(tempRoot, "new-hvr");
+        var appDataDir = Path.Combine(tempRoot, "appdata");
+
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(oldDir, "apps", "server"));
+            Directory.CreateDirectory(Path.Combine(oldDir, "data"));
+            File.WriteAllText(Path.Combine(oldDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+            File.WriteAllText(Path.Combine(oldDir, "data", "dktx.sqlite"), "legacy-db-bytes");
+            File.WriteAllText(Path.Combine(oldDir, "data", "master.key"), "legacy-master-key");
+
+            Directory.CreateDirectory(Path.Combine(newDir, "apps", "server"));
+            File.WriteAllText(Path.Combine(newDir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+
+            var configStore = new HelperConfigStore(appDataDir, new TestMockProtector());
+            configStore.SetWorkspacePath(oldDir);
+            var serverDataDir = Path.Combine(configStore.DataDirectory, "server-data");
+            Assert.False(Directory.Exists(serverDataDir) && Directory.EnumerateFileSystemEntries(serverDataDir).Any());
+
+            var resolved = TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir);
+            Assert.Equal(newDir, resolved);
+            Assert.Equal(newDir, configStore.GetWorkspacePath());
+
+            Assert.Equal("legacy-db-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite")));
+            Assert.Equal("legacy-master-key", File.ReadAllText(Path.Combine(serverDataDir, "master.key")));
+            // Old folder remains completely unchanged
+            Assert.Equal("legacy-db-bytes", File.ReadAllText(Path.Combine(oldDir, "data", "dktx.sqlite")));
+            Assert.Equal("legacy-master-key", File.ReadAllText(Path.Combine(oldDir, "data", "master.key")));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+    }
 }

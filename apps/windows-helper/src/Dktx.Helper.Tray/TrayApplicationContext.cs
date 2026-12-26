@@ -1240,27 +1240,86 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     internal static string? ResolveStartupWorkspaceRoot(HelperConfigStore config, string? baseDirectory = null)
     {
+        var previousWorkspace = config.GetWorkspacePath();
         var candidateBase = string.IsNullOrWhiteSpace(baseDirectory)
             ? AppContext.BaseDirectory
             : baseDirectory;
         var normalizedBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidateBase));
+        string? resolvedWorkspace;
         if (File.Exists(Path.Combine(normalizedBase, "apps", "server", "package.json")))
         {
-            if (!string.Equals(config.GetWorkspacePath(), normalizedBase, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(previousWorkspace, normalizedBase, StringComparison.OrdinalIgnoreCase))
             {
                 config.SetWorkspacePath(normalizedBase);
             }
 
-            return normalizedBase;
+            resolvedWorkspace = normalizedBase;
         }
-
-        var discovered = LocalServerManager.DiscoverWorkspaceRoot(config.GetWorkspacePath());
-        if (!string.IsNullOrWhiteSpace(discovered) && string.IsNullOrWhiteSpace(config.GetWorkspacePath()))
+        else
         {
-            config.SetWorkspacePath(discovered);
+            var discovered = LocalServerManager.DiscoverWorkspaceRoot(previousWorkspace);
+            if (!string.IsNullOrWhiteSpace(discovered) && string.IsNullOrWhiteSpace(previousWorkspace))
+            {
+                config.SetWorkspacePath(discovered);
+            }
+
+            resolvedWorkspace = discovered;
         }
 
-        return discovered;
+        var serverDataDir = Path.Combine(config.DataDirectory, "server-data");
+        if (!string.IsNullOrWhiteSpace(resolvedWorkspace))
+        {
+            CopyLegacyServerDataIfEmpty(Path.Combine(resolvedWorkspace, "data"), serverDataDir);
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousWorkspace) &&
+            !string.Equals(previousWorkspace, resolvedWorkspace, StringComparison.OrdinalIgnoreCase))
+        {
+            CopyLegacyServerDataIfEmpty(Path.Combine(previousWorkspace, "data"), serverDataDir);
+        }
+
+        return resolvedWorkspace;
+    }
+
+    private static void CopyLegacyServerDataIfEmpty(string sourceDataDir, string targetServerDataDir)
+    {
+        if (string.IsNullOrWhiteSpace(sourceDataDir) || !Directory.Exists(sourceDataDir))
+        {
+            return;
+        }
+
+        if (File.Exists(Path.Combine(targetServerDataDir, "dktx.sqlite")) ||
+            File.Exists(Path.Combine(targetServerDataDir, "master.key")))
+        {
+            return;
+        }
+
+        var srcInfo = new DirectoryInfo(sourceDataDir);
+        if (srcInfo.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            return;
+        }
+
+        var candidateFiles = new[] { "dktx.sqlite", "dktx.sqlite-wal", "dktx.sqlite-shm", "master.key", "bootstrap.token" };
+        var existing = candidateFiles
+            .Select(name => new { Name = name, Path = Path.Combine(sourceDataDir, name) })
+            .Where(item => File.Exists(item.Path))
+            .ToList();
+        if (existing.Count == 0)
+        {
+            return;
+        }
+
+        UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(targetServerDataDir, out _, out _, out _);
+        foreach (var item in existing)
+        {
+            var fi = new FileInfo(item.Path);
+            if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                continue;
+            }
+            File.Copy(item.Path, Path.Combine(targetServerDataDir, item.Name), overwrite: false);
+        }
     }
 
     internal static bool IsSourceCheckoutDirectory(string? directory)

@@ -31,7 +31,7 @@ const RELEASE_ENTRIES: readonly ReleaseEntry[] = [
       'Thêm kiểm tra cổng kết nối trên máy chủ và kiểm tra từ bên ngoài bằng địa chỉ IP công khai.',
       'Thêm điều khiển kick nhân vật, gửi thông báo trong game (chỉ Quản trị viên), công tắc ẩn/hiện cụm game, và tự bật HNMO cùng Windows.',
       'Hiển thị thông báo song ngữ rõ ràng nếu máy chủ HNMO chưa đăng nhập Google để dùng điều khiển từ xa.',
-      'Lưu ý nâng cấp từ bản 0.2.103 trở về trước: nếu bạn từng chuyển thư mục HVR sang chỗ mới, hãy tải gói mới một lần bằng tay và giải nén đè vào thư mục đang chạy.',
+      'Lưu ý nâng cấp từ bản 0.2.103 trở về trước: nếu bạn từng chuyển thư mục HVR sang chỗ mới, hãy đóng HVR trước, tải gói mới một lần bằng tay và giải nén đè vào thư mục đang chạy.',
     ],
     itemsEn: [
       'Added 5 dark color themes (default green matching the HNMO launcher, blue, gold, red, and violet) with host brand color support.',
@@ -42,7 +42,7 @@ const RELEASE_ENTRIES: readonly ReleaseEntry[] = [
       'Added local port checks and external reachability checks using the server public IP address.',
       'Added Administrator-only player kick and in-game broadcast controls, season visibility switches, and Start-with-Windows toggle.',
       'Added a bilingual sign-in prompt when the HNMO host has not signed in with Google for remote control.',
-      'Upgrade note for 0.2.103 and earlier: if you ever moved HVR to a new folder, download the new zip once by hand and extract it over your running folder.',
+      'Upgrade note for 0.2.103 and earlier: if you ever moved HVR to a new folder, close HVR first, download the new zip once by hand, and extract it over your running folder.',
     ],
   },
 ];
