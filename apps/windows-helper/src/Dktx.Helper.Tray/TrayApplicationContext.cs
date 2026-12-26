@@ -25,6 +25,8 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly HelperConfigStore _config;
     private readonly LocalKeyVault _vault;
     private readonly LocalServerManager _localServer;
+    private readonly string? _resolvedStartupWorkspace;
+    private string? _pendingLegacyCopyWarning;
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(3) };
     private readonly SynchronizationContext _uiContext;
     private readonly NotifyIcon _notifyIcon;
@@ -47,11 +49,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _vault = new LocalKeyVault(_config.VaultFilePath, protector);
         _localServer = new LocalServerManager();
 
-        var discoveredWorkspace = ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out var legacyCopyWarning);
-        if (!string.IsNullOrWhiteSpace(legacyCopyWarning))
-        {
-            Debug.WriteLine($"[HVR] {legacyCopyWarning}");
-        }
+        _resolvedStartupWorkspace = ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
 
         HelperConfigStore.EnsureDktxUriProtocolRegistered();
 
@@ -105,11 +103,11 @@ public sealed class TrayApplicationContext : ApplicationContext
                 ToolTipIcon.Warning);
         }
 
-        if (!string.IsNullOrWhiteSpace(legacyCopyWarning))
+        if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
         {
             ShowTrayBalloon(
                 "HVR Data Migration Notice / Thông báo dữ liệu HVR",
-                legacyCopyWarning,
+                _pendingLegacyCopyWarning,
                 ToolTipIcon.Warning);
         }
 
@@ -408,10 +406,25 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var (ok, msg) = await _localServer.EnsureRunningAsync(
+        if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
+        {
+            var warningMsg = _pendingLegacyCopyWarning;
+            SetTrayTooltip("HVR — Migration paused");
+            _uiContext.Post(_ =>
+            {
+                var win = EnsureMainWindowCreated();
+                win.ShowBackendErrorState(
+                    "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                    warningMsg,
+                    url,
+                    onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                win.ShowAndFocus();
+            }, null);
+            return;
+        }
+
+        var (ok, msg) = await EnsureLocalServerIfAllowedAsync(
             port,
-            _config.GetWorkspacePath(),
-            _config.ManagedServerDataDirectory,
             progress =>
             {
                 SetTrayTooltip($"HVR — {progress}");
@@ -423,8 +436,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                     }
                 }, null);
             },
-            _server.ListeningPort,
-            _config.GetPairingToken()).ConfigureAwait(false);
+            CancellationToken.None).ConfigureAwait(false);
 
         SetTrayTooltip(DefaultTrayTooltip());
 
@@ -491,10 +503,27 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         if (LocalServerManager.TryGetLocalDashboardPort(baseUrl, out var localPort))
         {
-            var (ok, msg) = await _localServer.EnsureRunningAsync(
+            if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
+            {
+                var warningMsg = _pendingLegacyCopyWarning;
+                _uiContext.Post(_ =>
+                {
+                    var win = EnsureMainWindowCreated();
+                    win.ShowBackendErrorState(
+                        "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                        warningMsg,
+                        baseUrl,
+                        onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                    if (interactiveErrors)
+                    {
+                        win.ShowAndFocus();
+                    }
+                }, null);
+                return;
+            }
+
+            var (ok, msg) = await EnsureLocalServerIfAllowedAsync(
                 localPort,
-                _config.GetWorkspacePath(),
-                _config.ManagedServerDataDirectory,
                 progress =>
                 {
                     SetTrayTooltip($"HVR — {progress}");
@@ -506,8 +535,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                         }
                     }, null);
                 },
-                _server.ListeningPort,
-                _config.GetPairingToken()).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(false);
             SetTrayTooltip(DefaultTrayTooltip());
 
             if (!ok)
@@ -1308,6 +1336,58 @@ public sealed class TrayApplicationContext : ApplicationContext
         return resolvedWorkspace;
     }
 
+    internal Task<(bool Ok, string Message)> EnsureLocalServerIfAllowedAsync(
+        int localPort,
+        Action<string>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        return EnsureLocalServerIfAllowedCoreAsync(
+            _pendingLegacyCopyWarning,
+            () => _localServer.EnsureRunningAsync(
+                localPort,
+                _config.GetWorkspacePath(),
+                _config.ManagedServerDataDirectory,
+                onProgress,
+                _server.ListeningPort,
+                _config.GetPairingToken(),
+                ct));
+    }
+
+    internal static Task<(bool Ok, string Message)> EnsureLocalServerIfAllowedCoreAsync(
+        string? pendingLegacyCopyWarning,
+        Func<Task<(bool Ok, string Message)>> startLocalServerAsync)
+    {
+        if (!string.IsNullOrWhiteSpace(pendingLegacyCopyWarning))
+        {
+            return Task.FromResult((false, pendingLegacyCopyWarning));
+        }
+
+        return startLocalServerAsync();
+    }
+
+    private async Task RetryLegacyMigrationAndStartAsync()
+    {
+        ResolveStartupWorkspaceRoot(_config, AppContext.BaseDirectory, out _pendingLegacyCopyWarning);
+        if (!string.IsNullOrWhiteSpace(_pendingLegacyCopyWarning))
+        {
+            var url = _config.GetDashboardUrl();
+            var warningMsg = _pendingLegacyCopyWarning;
+            _uiContext.Post(_ =>
+            {
+                var win = EnsureMainWindowCreated();
+                win.ShowBackendErrorState(
+                    "Không thể chuyển dữ liệu HVR cũ / Could not copy old HVR data",
+                    warningMsg,
+                    url,
+                    onRetry: () => _ = RetryLegacyMigrationAndStartAsync());
+                win.ShowAndFocus();
+            }, null);
+            return;
+        }
+
+        await InitializeLocalBackendAsync(openWindowOnReady: true).ConfigureAwait(false);
+    }
+
     private static string? CopyLegacyServerDataIfEmpty(string sourceDataDir, string targetServerDataDir)
     {
         if (string.IsNullOrWhiteSpace(sourceDataDir) || !Directory.Exists(sourceDataDir))
@@ -1351,37 +1431,60 @@ public sealed class TrayApplicationContext : ApplicationContext
                 var fi = new FileInfo(item.Path);
                 if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 {
-                    return $"Skipped migrating '{item.Name}' because it is a symbolic link.";
+                    return
+                        "Không thể chuyển dữ liệu HVR cũ vì có liên kết không hợp lệ.\r\n" +
+                        "Could not copy previous HVR data because a symbolic link was found.";
                 }
 
                 using var lockProbe = new FileStream(item.Path, FileMode.Open, FileAccess.Read, FileShare.None);
             }
 
             Directory.CreateDirectory(stagingDir);
+            UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(stagingDir);
             foreach (var item in existing)
             {
-                File.Copy(item.Path, Path.Combine(stagingDir, item.Name), overwrite: true);
+                File.Copy(item.Path, Path.Combine(stagingDir, item.Name), overwrite: false);
             }
 
             UserOnlyDirectorySecurity.TryEnsureUserOnlyDirectory(targetServerDataDir, out _, out _, out _);
 
+            // Preserve any partial/existing files (including leftover -wal/-shm) before moving migrated files in
+            var existingAtTarget = candidateFiles
+                .Select(name => new { Name = name, Path = Path.Combine(targetServerDataDir, name) })
+                .Where(item => File.Exists(item.Path))
+                .ToList();
+            if (existingAtTarget.Count > 0)
+            {
+                var preserveDir = Path.Combine(
+                    targetServerDataDir,
+                    $"before-migration-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}");
+                Directory.CreateDirectory(preserveDir);
+                UserOnlyDirectorySecurity.EnsureUserOnlyDirectory(preserveDir);
+                foreach (var item in existingAtTarget)
+                {
+                    File.Move(item.Path, Path.Combine(preserveDir, item.Name), overwrite: false);
+                }
+            }
+
             // Move non-key files first, and move master.key last so target never has a key without its DB
             foreach (var item in existing.Where(x => !string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase)))
             {
-                File.Move(Path.Combine(stagingDir, item.Name), Path.Combine(targetServerDataDir, item.Name), overwrite: true);
+                File.Move(Path.Combine(stagingDir, item.Name), Path.Combine(targetServerDataDir, item.Name), overwrite: false);
             }
 
             var masterKeyItem = existing.FirstOrDefault(x => string.Equals(x.Name, "master.key", StringComparison.OrdinalIgnoreCase));
             if (masterKeyItem is not null)
             {
-                File.Move(Path.Combine(stagingDir, masterKeyItem.Name), Path.Combine(targetServerDataDir, masterKeyItem.Name), overwrite: true);
+                File.Move(Path.Combine(stagingDir, masterKeyItem.Name), Path.Combine(targetServerDataDir, masterKeyItem.Name), overwrite: false);
             }
 
             return null;
         }
-        catch (Exception ex)
+        catch
         {
-            return $"Could not copy previous HVR data from '{sourceDataDir}' ({ex.Message}). Close any older HVR window and restart HVR to retry.";
+            return
+                "Không thể chép dữ liệu HVR cũ vì thư mục cũ đang được sử dụng. Hãy đóng cửa sổ HVR cũ rồi bấm Thử lại.\r\n" +
+                "Could not copy previous HVR data because the old folder is in use. Close any older HVR window and click Try again.";
         }
         finally
         {

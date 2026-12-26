@@ -51,7 +51,9 @@ internal sealed class HvrMainWindow : Form
     private readonly Label _overlayTitleLabel;
     private readonly Label _overlayDetailLabel;
     private readonly Button _overlayBrowserButton;
+    private readonly Button _overlayRetryButton;
     private readonly WebView2 _webView;
+    private Action? _overlayRetryAction;
 
     private Uri? _configuredDashboardUri;
     private Uri? _pairedAdminPanelUri;
@@ -251,8 +253,18 @@ internal sealed class HvrMainWindow : Form
             }
         };
 
+        _overlayRetryButton = MakeToolbarButton();
+        _overlayRetryButton.Text = "↻ Thử lại / Try again";
+        _overlayRetryButton.Visible = false;
+        _overlayRetryButton.Margin = new Padding(0, 0, 0, 10);
+        _overlayRetryButton.Click += (_, _) =>
+        {
+            _overlayRetryAction?.Invoke();
+        };
+
         _overlayStack.Controls.Add(_overlayTitleLabel);
         _overlayStack.Controls.Add(_overlayDetailLabel);
+        _overlayStack.Controls.Add(_overlayRetryButton);
         _overlayStack.Controls.Add(_overlayBrowserButton);
         _overlayPanel.Controls.Add(_overlayStack);
 
@@ -499,7 +511,7 @@ internal sealed class HvrMainWindow : Form
         }
     }
 
-    public void ShowBackendErrorState(string title, string message, string targetUrl)
+    public void ShowBackendErrorState(string title, string message, string targetUrl, Action? onRetry = null)
     {
         if (IsDisposed) return;
         _currentTargetUrl = targetUrl;
@@ -508,6 +520,8 @@ internal sealed class HvrMainWindow : Form
         ApplyStatusText();
         _overlayTitleLabel.Text = title;
         _overlayDetailLabel.Text = message;
+        _overlayRetryAction = onRetry;
+        _overlayRetryButton.Visible = onRetry is not null;
         _overlayBrowserButton.Visible = HelperConfigStore.IsSafeWebUrl(targetUrl);
         _overlayPanel.Visible = true;
         _overlayPanel.BringToFront();

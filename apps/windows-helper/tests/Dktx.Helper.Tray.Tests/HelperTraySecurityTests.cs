@@ -1050,7 +1050,7 @@ public sealed class HelperTraySecurityTests : IDisposable
     }
 
     [Fact]
-    public void ResolveStartupWorkspaceRoot_LockedSecondFile_DoesNotLeaveHalfCopy_AndNextStartSucceeds()
+    public async Task ResolveStartupWorkspaceRoot_LockedSecondFile_DoesNotLeaveHalfCopy_AndNextStartSucceeds()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"hvr-atomic-mig-{Guid.NewGuid():N}");
         var oldDir = Path.Combine(tempRoot, "old-hvr");
@@ -1074,21 +1074,55 @@ public sealed class HelperTraySecurityTests : IDisposable
             var serverDataDir = Path.Combine(configStore.DataDirectory, "server-data");
 
             // Lock the second file (master.key) as if an old HVR or antivirus holds it exclusively
+            var serverStartCalled = false;
             using (var lockStream = new FileStream(masterKeyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
                 var resolvedWhileLocked = TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out var warning);
                 Assert.Equal(newDir, resolvedWhileLocked);
                 Assert.False(string.IsNullOrWhiteSpace(warning));
+                Assert.Contains("Thử lại", warning);
+                Assert.Contains("Try again", warning);
+                Assert.Equal(oldDir, configStore.GetWorkspacePath());
                 Assert.False(File.Exists(Path.Combine(serverDataDir, "dktx.sqlite")));
                 Assert.False(File.Exists(Path.Combine(serverDataDir, "master.key")));
+
+                var (okBlocked, blockedMsg) = await TrayApplicationContext.EnsureLocalServerIfAllowedCoreAsync(
+                    warning,
+                    () =>
+                    {
+                        serverStartCalled = true;
+                        return Task.FromResult((true, "started"));
+                    });
+                Assert.False(okBlocked);
+                Assert.False(serverStartCalled);
+                Assert.Equal(warning, blockedMsg);
+                Assert.False(Directory.Exists(serverDataDir) && Directory.EnumerateFileSystemEntries(serverDataDir).Any());
             }
 
-            // Once unlocked, the next start gets everything cleanly with no warning
+            // Simulate a partial/stale file in server-data (e.g., leftover dktx.sqlite without master.key)
+            Directory.CreateDirectory(serverDataDir);
+            File.WriteAllText(Path.Combine(serverDataDir, "dktx.sqlite"), "partial-db");
+
+            // Once unlocked, "Try again" copies everything, preserves partial file in before-migration-*, and allows server start
             var resolvedAfterUnlock = TrayApplicationContext.ResolveStartupWorkspaceRoot(configStore, newDir, out var warningAfter);
             Assert.Equal(newDir, resolvedAfterUnlock);
             Assert.Null(warningAfter);
+            Assert.Equal(newDir, configStore.GetWorkspacePath());
             Assert.Equal("legacy-db-bytes", File.ReadAllText(Path.Combine(serverDataDir, "dktx.sqlite")));
             Assert.Equal("legacy-master-key", File.ReadAllText(Path.Combine(serverDataDir, "master.key")));
+            var preservedDirs = Directory.GetDirectories(serverDataDir, "before-migration-*");
+            Assert.Single(preservedDirs);
+            Assert.Equal("partial-db", File.ReadAllText(Path.Combine(preservedDirs[0], "dktx.sqlite")));
+
+            var (okAfter, _) = await TrayApplicationContext.EnsureLocalServerIfAllowedCoreAsync(
+                warningAfter,
+                () =>
+                {
+                    serverStartCalled = true;
+                    return Task.FromResult((true, "started"));
+                });
+            Assert.True(okAfter);
+            Assert.True(serverStartCalled);
         }
         finally
         {
