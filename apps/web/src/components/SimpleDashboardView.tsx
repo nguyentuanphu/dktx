@@ -348,7 +348,8 @@ export function SimpleDashboardView({
       {actionErr ? <PlainErrorAlert error={actionErr} onDismiss={() => setActionErr(null)} /> : null}
       {actionMsg && <div className="sm-safe-note">✓ {actionMsg}</div>}
 
-      {/* Always-visible safety + alert summary */}
+      {/* Always-visible safety + alert summary once at least one computer exists */}
+      {(!dashboard || dashboard.instances.length > 0) && (
       <div className="sm-stat-strip sm-stat-strip-home">
         <div className="sm-stat-box">
           <div className="sm-stat-label">{billableSummary.label}</div>
@@ -379,6 +380,7 @@ export function SimpleDashboardView({
           </div>
         </button>
       </div>
+      )}
 
       {/* Account chips when multiple accounts exist */}
       {dashboard && dashboard.accounts.length > 0 && (
@@ -407,11 +409,13 @@ export function SimpleDashboardView({
       {visibleInstances.length === 0 ? (
         <section className="sm-card">
           <h2 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>
-            {bi('Chưa có máy nào', 'No machines yet')}
+            {dashboard && dashboard.instances.length === 0
+              ? bi('Kết nối máy đầu tiên', 'Connect your first machine')
+              : bi('Chưa có máy nào', 'No machines yet')}
           </h2>
           <p className="sm-page-desc" style={{ marginTop: 0 }}>
             {bi(
-              'Chọn một trong hai cách: ghép nối thẳng với máy chủ HNMO của bạn, hoặc thêm tài khoản Oracle để HVR tự tìm máy.',
+              'Chọn một trong hai cách: ghép nối thẳng với server HNMO của bạn, hoặc thêm tài khoản Oracle để HVR tự tìm máy.',
               'Pick one of two ways: pair straight with your HNMO server, or add an Oracle account so HVR finds your machines.',
             )}
           </p>
@@ -421,24 +425,16 @@ export function SimpleDashboardView({
               className="sm-btn sm-btn-primary"
               onClick={() => onNavigate('hnmo')}
             >
-              {bi('🔑 Ghép nối với HNMO', '🔑 Pair with HNMO')}
+              {bi('Ghép nối với HNMO', 'Pair with HNMO')}
             </button>
             <button
               type="button"
-              className="sm-btn sm-btn-primary"
+              className="sm-btn"
               onClick={() => onNavigate('accounts', 'add')}
             >
-              {bi('☁️ Thêm tài khoản Oracle', '☁️ Add an Oracle account')}
+              {bi('Thêm tài khoản Oracle', 'Add an Oracle account')}
             </button>
           </div>
-          <button
-            type="button"
-            className="sm-chip-btn"
-            style={{ alignSelf: 'flex-start' }}
-            onClick={() => onNavigate('guide')}
-          >
-            {bi('Xem hướng dẫn thiết lập', 'See the setup guide')}
-          </button>
         </section>
       ) : (
         visibleInstances.map((inst) => {

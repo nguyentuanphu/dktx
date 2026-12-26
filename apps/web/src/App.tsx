@@ -7,6 +7,7 @@ import {
 } from './api/client';
 import { SimpleModeProvider, useSimpleMode } from './context/SimpleModeContext';
 import { HVR_THEME_LIST, type HvrThemeId } from './utils/themes';
+import { deriveOnboardingNotices } from './utils/onboardingNotices';
 import { SafetyLockBanner } from './components/SafetyLockBanner';
 import { AccountsPage } from './pages/AccountsPage';
 import { AlertsPage } from './pages/AlertsPage';
@@ -100,7 +101,6 @@ function AppShell() {
       : { tab: 'dashboard', instanceId: null },
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [mobileNoticesOpen, setMobileNoticesOpen] = useState(false);
 
   const [instances, setInstances] = useState<VpsInstance[]>([]);
   const [activeAlertsCount, setActiveAlertsCount] = useState(0);
@@ -321,11 +321,20 @@ function AppShell() {
   }
 
   const twoFactorMissing = !user.totpEnabled && user.passkeyCount === 0;
+  const hasComputer = instances.length > 0;
+  const notices = deriveOnboardingNotices({
+    hasComputer,
+    twoFactorMissing,
+    activeTab: route.tab,
+    updateAvailable: Boolean(updateBanner?.updateAvailable),
+    activeAlertsCount,
+    criticalAlertsCount,
+  });
   const hnmoCount = instances.filter((i) => i.hnmoLinked).length;
   const navItems = simpleMode ? SIMPLE_NAV_ITEMS : ADVANCED_NAV_ITEMS;
 
   const renderBadge = (tabId: AppTab) => {
-    if (tabId === 'alerts' && activeAlertsCount > 0) {
+    if (tabId === 'alerts' && notices.showAlertsBadge) {
       return (
         <span className={`dktx-badge ${criticalAlertsCount > 0 ? 'dktx-badge-danger' : 'dktx-badge-warn'}`}>
           {activeAlertsCount}
@@ -351,7 +360,7 @@ function AppShell() {
           <div className="dktx-brand">
             <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" />
             <div>
-              <div className="dktx-brand-title">{bi('Quản lý Máy chủ', 'HNMO VPS Remote')}</div>
+              <div className="dktx-brand-title">{bi('Quản lý server', 'HNMO VPS Remote')}</div>
               <div className="dktx-brand-sub">
                 {simpleMode
                   ? bi('Chế độ Dễ dùng · HVR', 'Simple Mode · HVR')
@@ -384,6 +393,19 @@ function AppShell() {
         </div>
 
         <div className="dktx-sidebar-footer">
+          {notices.showUpdateInMenu && updateBanner?.updateAvailable && (
+            <button
+              type="button"
+              className="sm-menu-update-btn"
+              onClick={() => navigateToTab('guide')}
+            >
+              <span>
+                <span className="sm-dot-indicator" aria-hidden="true" />{' '}
+                {bi(`Có bản HVR v${updateBanner.latestVersion}`, `HVR v${updateBanner.latestVersion} ready`)}
+              </span>
+              <span aria-hidden="true">→</span>
+            </button>
+          )}
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <span style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
               {bi('Màu:', 'Theme:')}
@@ -450,7 +472,7 @@ function AppShell() {
             <img src="/icon.svg" alt="HNMO VPS Remote (HVR)" style={{ width: 28, height: 28, borderRadius: 8 }} />
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 14, fontWeight: 800, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {bi('Quản lý Máy chủ', 'Server Manager')}
+                {bi('Quản lý server', 'Server Manager')}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                 {simpleMode ? bi('Chế độ Dễ dùng', 'Simple Mode') : bi('Đang bật Nâng cao', 'Advanced')}
@@ -476,88 +498,33 @@ function AppShell() {
             </button>
             <button
               type="button"
-              className="sm-chip-btn"
+              className="sm-chip-btn sm-menu-btn"
               aria-label={bi('Mở menu', 'Menu')}
               onClick={() => setDrawerOpen((prev) => !prev)}
             >
               ☰
+              {notices.showUpdateInMenu && <span className="sm-menu-dot" aria-hidden="true" />}
             </button>
           </div>
         </header>
 
         <main className="dktx-main">
-          {((updateBanner?.updateAvailable && route.tab !== 'guide') ||
-            (twoFactorMissing && route.tab !== 'security')) && (
-            <div className="sm-mobile-notices-bar">
-              <button
-                type="button"
-                className="sm-mobile-notices-trigger"
-                aria-expanded={mobileNoticesOpen}
-                onClick={() => setMobileNoticesOpen((prev) => !prev)}
-              >
-                <span>
-                  🔔{' '}
-                  {[
-                    twoFactorMissing && route.tab !== 'security' ? bi('Cần bật 2FA', 'Enable 2FA') : null,
-                    updateBanner?.updateAvailable && route.tab !== 'guide'
-                      ? bi(`Có bản HVR v${updateBanner.latestVersion}`, `HVR v${updateBanner.latestVersion} ready`)
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </span>
-                <span>{mobileNoticesOpen ? '▲' : '▼'}</span>
-              </button>
-            </div>
+          {notices.showTwoFactorBanner && (
+            <button
+              type="button"
+              className="sm-twofa-one-liner"
+              onClick={() => navigateToTab('security')}
+            >
+              <span>
+                🔒{' '}
+                {bi(
+                  'Bật khóa 2FA để dùng nút bật/tắt máy và sao lưu',
+                  'Enable 2FA to unlock power & backup controls',
+                )}
+              </span>
+              <span aria-hidden="true">→</span>
+            </button>
           )}
-
-          <div className={`sm-top-notices${mobileNoticesOpen ? ' is-open' : ''}`}>
-            {updateBanner?.updateAvailable && route.tab !== 'guide' && (
-              <div className="dktx-alert-banner dktx-alert-info" role="status">
-                <span>
-                  <strong>HVR v{updateBanner.latestVersion}</strong>{' '}
-                  {bi(
-                    `đã sẵn sàng (bản hiện tại v${updateBanner.currentVersion}).`,
-                    `is ready (current v${updateBanner.currentVersion}).`,
-                  )}
-                </span>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="dktx-btn dktx-btn-primary dktx-btn-sm"
-                    onClick={() => navigateToTab('guide')}
-                  >
-                    {bi('Cập nhật ngay →', 'Update now →')}
-                  </button>
-                  <button
-                    type="button"
-                    className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-                    onClick={() => setUpdateBanner(null)}
-                  >
-                    {bi('Ẩn', 'Dismiss')}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {twoFactorMissing && route.tab !== 'security' && (
-              <div className="dktx-alert-banner dktx-alert-warning" role="status">
-                <span>
-                  {bi(
-                    'Bước bảo mật: bật mã 2 lớp (2FA) để dùng các nút bật/tắt máy, sao lưu và vào máy từ xa.',
-                    'Security step: enable 2FA (TOTP or Passkey) to unlock power, backup, and remote connect.',
-                  )}
-                </span>
-                <button
-                  type="button"
-                  className="dktx-btn dktx-btn-warning dktx-btn-sm"
-                  onClick={() => navigateToTab('security')}
-                >
-                  {bi('Bật 2FA ngay', 'Enable 2FA')}
-                </button>
-              </div>
-            )}
-          </div>
 
           <SafetyLockBanner
             user={user}
@@ -637,7 +604,7 @@ function AppShell() {
                   {item.icon}
                 </span>
                 <span>{lang === 'vi' ? item.shortVi : item.shortEn}</span>
-                {item.id === 'alerts' && activeAlertsCount > 0 && (
+                {item.id === 'alerts' && notices.showAlertsBadge && (
                   <span className="dktx-bottom-badge">
                     {activeAlertsCount > 99 ? '99+' : activeAlertsCount}
                   </span>
