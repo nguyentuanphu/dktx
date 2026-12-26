@@ -1124,8 +1124,8 @@ public sealed class TrayApplicationContext : ApplicationContext
             return (false, $"Staged verified update v{check.LatestVersion} at {staged.StagedDirectory}, but current process is not running from HVR.exe (likely dotnet run).", check.LatestVersion);
         }
 
-        var workspaceRoot = LocalServerManager.DiscoverWorkspaceRoot(_config.GetWorkspacePath());
         var installDir = Path.GetDirectoryName(currentExe);
+        var workspaceRoot = ResolveUpdateWorkspaceRoot(currentExe);
         var scriptDir = ResolveWritableApplyScriptDirectory(installDir, updatesRoot);
         var scriptPath = Path.Combine(scriptDir, $".hvr-apply-{Guid.NewGuid():N}.ps1");
         var scriptContent = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
@@ -1231,6 +1231,19 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         base.Dispose(disposing);
+    }
+
+    internal static string? ResolveUpdateWorkspaceRoot(string currentExe)
+    {
+        var installDir = Path.GetDirectoryName(currentExe);
+        if (string.IsNullOrWhiteSpace(installDir))
+        {
+            return null;
+        }
+
+        return File.Exists(Path.Combine(installDir, "apps", "server", "package.json"))
+            ? installDir
+            : null;
     }
 
     [DllImport("user32.dll", SetLastError = true)]

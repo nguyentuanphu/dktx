@@ -923,4 +923,76 @@ public sealed class HelperTraySecurityTests : IDisposable
         HelperConfigStore.EnsureDktxUriProtocolRegistered(string.Empty);
         HelperConfigStore.EnsureDktxUriProtocolRegistered(@"C:\Program Files\dotnet\dotnet.exe");
     }
+
+    [Fact]
+    public void ResolveUpdateWorkspaceRoot_UpdatesRunningExeFolder_EvenWhenSettingsPointsElsewhere()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"hvr-two-folders-{Guid.NewGuid():N}");
+        var runningDir = Path.Combine(tempRoot, "running-0.2.87");
+        var otherDir = Path.Combine(tempRoot, "primary-0.2.0");
+        var stagedDir = Path.Combine(tempRoot, "staged-0.2.103");
+        var settingsDir = Path.Combine(tempRoot, "appdata");
+
+        try
+        {
+            foreach (var dir in new[] { runningDir, otherDir, stagedDir })
+            {
+                Directory.CreateDirectory(Path.Combine(dir, "apps", "server", "dist"));
+                Directory.CreateDirectory(Path.Combine(dir, "node_modules"));
+                File.WriteAllText(Path.Combine(dir, "apps", "server", "package.json"), "{\"name\":\"@dktx/server\"}");
+                File.WriteAllText(Path.Combine(dir, "package-lock.json"), "{\"lockfileVersion\":3}");
+            }
+
+            File.WriteAllText(Path.Combine(runningDir, "HVR.exe"), "exe-0.2.87");
+            File.WriteAllText(Path.Combine(runningDir, "VERSION"), "0.2.87\n");
+            File.WriteAllText(Path.Combine(otherDir, "HVR.exe"), "exe-0.2.0");
+            File.WriteAllText(Path.Combine(otherDir, "VERSION"), "0.2.0\n");
+            File.WriteAllText(Path.Combine(stagedDir, "HVR.exe"), "exe-0.2.103");
+            File.WriteAllText(Path.Combine(stagedDir, "VERSION"), "0.2.103\n");
+
+            // One settings.json pointing WorkspacePath to otherDir, while HVR.exe runs from runningDir
+            var configStore = new HelperConfigStore(settingsDir, new TestMockProtector());
+            configStore.SetWorkspacePath(otherDir);
+            Assert.Equal(otherDir, configStore.GetWorkspacePath());
+
+            var runningExe = Path.Combine(runningDir, "HVR.exe");
+            var resolvedWorkspace = TrayApplicationContext.ResolveUpdateWorkspaceRoot(runningExe);
+            Assert.Equal(runningDir, resolvedWorkspace);
+
+            if (OperatingSystem.IsWindows())
+            {
+                var script = HvrUpdateScriptBuilder.BuildAtomicUpdaterScript(
+                    int.MaxValue,
+                    stagedDir,
+                    runningExe,
+                    resolvedWorkspace);
+                // Strip Start-Process so the test does not launch the dummy exe text file
+                script = script.Replace("Start-Process -FilePath $exeDst | Out-Null", string.Empty);
+                var scriptPath = Path.Combine(tempRoot, "apply.ps1");
+                File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(false));
+
+                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                })!;
+                proc.WaitForExit(30_000);
+                Assert.Equal(0, proc.ExitCode);
+
+                Assert.Equal("exe-0.2.103", File.ReadAllText(Path.Combine(runningDir, "HVR.exe")));
+                Assert.Equal("0.2.103", File.ReadAllText(Path.Combine(runningDir, "VERSION")).Trim());
+                Assert.Equal("exe-0.2.0", File.ReadAllText(Path.Combine(otherDir, "HVR.exe")));
+                Assert.Equal("0.2.0", File.ReadAllText(Path.Combine(otherDir, "VERSION")).Trim());
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+    }
 }

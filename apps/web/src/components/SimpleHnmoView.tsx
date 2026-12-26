@@ -822,18 +822,9 @@ export function SimpleHnmoView({
                     return (
                       <div
                         key={realm.key}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                          padding: '10px 12px',
-                          background: 'var(--bg-surface-elevated)',
-                          border: '1px solid var(--border-subtle)',
-                          borderRadius: 12,
-                        }}
+                        className="sm-realm-row"
                       >
-                        <div>
+                        <div className="sm-realm-info">
                           <div style={{ fontWeight: 700, fontSize: 14 }}>{info?.name ?? realm.label}</div>
                           <div className="dktx-hint">
                             {bridgeOffline
@@ -846,7 +837,7 @@ export function SimpleHnmoView({
                           </div>
                         </div>
                         {canSafe && !bridgeOffline && (
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <div className="sm-realm-actions">
                             <button
                               type="button"
                               role="switch"

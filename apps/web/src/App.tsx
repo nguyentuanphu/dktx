@@ -16,6 +16,7 @@ import { HnmoPage } from './pages/HnmoPage';
 import { InstanceDetailPage } from './pages/InstanceDetailPage';
 import { LoginPage } from './pages/LoginPage';
 import { SetupGuidePage } from './pages/SetupGuidePage';
+import { WhatsNewPage } from './pages/WhatsNewPage';
 
 interface RouteState {
   tab: AppTab;
@@ -23,7 +24,7 @@ interface RouteState {
   subView?: string;
 }
 
-const VALID_TABS: readonly AppTab[] = ['dashboard', 'accounts', 'hnmo', 'alerts', 'security', 'guide'];
+const VALID_TABS: readonly AppTab[] = ['dashboard', 'accounts', 'hnmo', 'alerts', 'security', 'guide', 'whats-new'];
 
 function parseRouteFromHash(rawHash: string): RouteState {
   const cleaned = rawHash.replace(/^#\/?/, '').trim();
@@ -562,6 +563,11 @@ function AppShell() {
               helperBridge={helperBridge}
               onNavigate={navigateToTab}
               onFleetChanged={() => void refreshFleet()}
+            />
+          ) : route.tab === 'whats-new' ? (
+            <WhatsNewPage
+              updateStatus={updateBanner}
+              onBack={() => navigateToTab('guide')}
             />
           ) : (
             <AuditSecurityPage
