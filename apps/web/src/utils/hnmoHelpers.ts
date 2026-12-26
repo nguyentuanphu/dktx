@@ -451,6 +451,63 @@ export function formatHnmoConnectionState(
   };
 }
 
+/**
+ * Translates encrypted nightly backup errors into plain Vietnamese/English.
+ */
+export function translateEncryptedBackupError(
+  rawError: string | null | undefined,
+  lang: 'vi' | 'en',
+): string {
+  const raw = (rawError ?? '').trim();
+  const lower = raw.toLowerCase();
+  const vi = lang === 'vi';
+  if (!raw) return '';
+
+  if (lower.includes('disk space') || lower.includes('enospc')) {
+    return vi
+      ? 'Ổ đĩa trên máy này không đủ chỗ trống để lưu bản sao lưu mã hóa.'
+      : 'Not enough free disk space on this machine to save the encrypted backup.';
+  }
+  if (lower.includes('404') || lower.includes('501') || lower.includes('not supported') || lower.includes('1.0.9')) {
+    return vi
+      ? 'Máy chủ HNMO bản cũ (1.0.8 trở xuống) chưa hỗ trợ sao lưu mã hóa từ xa.'
+      : 'Older HNMO server (1.0.8 or earlier) does not support remote encrypted backup.';
+  }
+  if (lower.includes('sha-256') || lower.includes('sha256') || lower.includes('mismatch')) {
+    return vi
+      ? 'File sao lưu tải về bị sai mã kiểm tra (SHA-256) nên đã bị hủy để giữ an toàn.'
+      : 'Downloaded backup failed SHA-256 verification and was discarded safely.';
+  }
+  if (lower.includes('backup_in_progress') || lower.includes('already running')) {
+    return vi
+      ? 'HNMO đang chạy một bản sao lưu khác. HVR sẽ thử lại sau.'
+      : 'HNMO is already running another backup. HVR will retry later.';
+  }
+  if (lower.includes('restore_in_progress') || lower.includes('update_in_progress')) {
+    return vi
+      ? 'HNMO đang cập nhật hoặc khôi phục dữ liệu nên tạm hoãn sao lưu.'
+      : 'HNMO is updating or restoring, so backup is postponed.';
+  }
+  if (lower.includes('backup_without_players')) {
+    return vi
+      ? 'HNMO tạm từ chối sao lưu lúc này (chưa sẵn sàng).'
+      : 'HNMO could not run encrypted backup right now.';
+  }
+  if (
+    lower.includes('econnrefused') ||
+    lower.includes('unreachable') ||
+    lower.includes('fetch failed') ||
+    lower.includes('timed out') ||
+    lower.includes('enotfound') ||
+    lower.includes('enetunreach')
+  ) {
+    return vi
+      ? 'Không kết nối được tới máy chủ HNMO trong lúc sao lưu. HVR sẽ tự thử lại.'
+      : 'Could not reach the HNMO server during backup. HVR will retry automatically.';
+  }
+  return raw;
+}
+
 /** Shortens a raw browser User-Agent string (e.g. "Mozilla/5.0 ...") into "Chrome trên Windows" / "Chrome on Windows". */
 export function formatFriendlyUserAgent(ua: string | null | undefined, lang: 'vi' | 'en'): string {
   const raw = (ua ?? '').trim();
