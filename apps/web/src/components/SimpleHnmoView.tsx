@@ -1289,7 +1289,7 @@ export function SimpleHnmoView({
                           <div style={{ marginTop: 4 }}>
                             {connState.kind === 'stopped'
                               ? bi(
-                                  'HVR vẫn kết nối được tới server nhưng cổng HNMO chưa mở. Hãy mở HNMO trực tiếp trên server.',
+                                  'HVR vẫn kết nối được tới server nhưng cổng HNMO chưa mở. Hãy mở HNMO ngay trên máy chạy HNMO.',
                                   'HVR reached the host, but the HNMO port is closed. Start HNMO directly on the host machine.',
                                 )
                               : connState.detailReason}
@@ -1305,7 +1305,7 @@ export function SimpleHnmoView({
                         <strong>💥 {bi('HNMO vừa bị dừng đột ngột', 'HNMO Stopped Unexpectedly')}</strong>
                         <div style={{ marginTop: 4 }}>
                           {bi(
-                            'server game vừa tắt bất ngờ — bấm "Bật lại HNMO ngay" để chạy lại.',
+                            'Server game vừa tắt bất ngờ — bấm "Bật lại HNMO ngay" để chạy lại.',
                             'The game server stopped unexpectedly — click "Start HNMO" to bring it back up.',
                           )}
                         </div>
@@ -1543,6 +1543,11 @@ export function SimpleHnmoView({
                               <button
                                 type="button"
                                 className="sm-chip-btn"
+                                aria-label={
+                                  running
+                                    ? `${bi('Khởi động lại season', 'Restart season')} ${realm.label}`
+                                    : `${bi('Mở season', 'Start season')} ${realm.label}`
+                                }
                                 onClick={() => {
                                   setStepUpErr(null);
                                   setPendingAction({
@@ -1561,7 +1566,7 @@ export function SimpleHnmoView({
                                   });
                                 }}
                               >
-                                {running ? '🔄' : '▶'}
+                                {running ? bi('🔄 Khởi động lại', '🔄 Restart') : bi('▶ Mở season', '▶ Start')}
                               </button>
                             )}
                           </div>
@@ -1569,27 +1574,31 @@ export function SimpleHnmoView({
                       </div>
                     );
                   };
-                  const activeRealms = CANONICAL_REALMS.filter((r) => {
-                    const info = realmsByKey.get(r.key);
-                    return info ? info.enabled : true;
-                  });
-                  const disabledRealms = CANONICAL_REALMS.filter((r) => {
-                    const info = realmsByKey.get(r.key);
-                    return info ? !info.enabled : false;
-                  });
+                  const activeRealms =
+                    connState.kind === 'ok'
+                      ? CANONICAL_REALMS.filter((r) => Boolean(realmsByKey.get(r.key)?.running))
+                      : CANONICAL_REALMS;
+                  const stoppedRealms =
+                    connState.kind === 'ok'
+                      ? CANONICAL_REALMS.filter((r) => !realmsByKey.get(r.key)?.running)
+                      : [];
                   return (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <strong style={{ fontSize: 13.5 }}>
-                        {bi('Season đang mở:', 'Active seasons:')}
-                      </strong>
-                      {activeRealms.map(renderRealmRow)}
-                      {disabledRealms.length > 0 && (
+                      {activeRealms.length > 0 && (
+                        <>
+                          <strong style={{ fontSize: 13.5 }}>
+                            {bi('Season đang mở:', 'Running seasons:')}
+                          </strong>
+                          {activeRealms.map(renderRealmRow)}
+                        </>
+                      )}
+                      {stoppedRealms.length > 0 && (
                         <details className="sm-fold-box">
                           <summary>
-                            {bi(`Season đang tắt (${disabledRealms.length})`, `Disabled seasons (${disabledRealms.length})`)}
+                            {bi(`Season đang tắt (${stoppedRealms.length})`, `Stopped seasons (${stoppedRealms.length})`)}
                           </summary>
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            {disabledRealms.map(renderRealmRow)}
+                            {stoppedRealms.map(renderRealmRow)}
                           </div>
                         </details>
                       )}
