@@ -1409,38 +1409,31 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         var safeFile = string.IsNullOrWhiteSpace(fileName) ? "dktx.sqlite" : Path.GetFileName(fileName);
         var hr = ex.HResult;
-        var msg = ex.Message ?? string.Empty;
 
-        // Sharing / lock violation (Windows 0x80070020 / 0x80070021)
+        // Sharing / lock violation (Windows ERROR_SHARING_VIOLATION 0x80070020 / ERROR_LOCK_VIOLATION 0x80070021)
         if (hr == unchecked((int)0x80070020) ||
-            hr == unchecked((int)0x80070021) ||
-            msg.Contains("being used by another process", StringComparison.OrdinalIgnoreCase) ||
-            msg.Contains("lock", StringComparison.OrdinalIgnoreCase))
+            hr == unchecked((int)0x80070021))
         {
             return
                 $"Không thể chép dữ liệu HVR cũ vì file đang được chương trình khác sử dụng ({safeFile}). Hãy đóng cửa sổ HVR cũ rồi bấm Thử lại.\r\n" +
                 $"Could not copy previous HVR data because a file is in use ({safeFile}). Close any older HVR window and click Try again.";
         }
 
-        // Disk full (Windows 0x80070070 / 0x80070027 / POSIX ENOSPC 28)
+        // Disk full (Windows ERROR_DISK_FULL 0x80070070 / ERROR_HANDLE_DISK_FULL 0x80070027 / POSIX ENOSPC 28)
         if (hr == unchecked((int)0x80070070) ||
             hr == unchecked((int)0x80070027) ||
-            hr == 28 ||
-            msg.Contains("not enough space", StringComparison.OrdinalIgnoreCase) ||
-            msg.Contains("disk full", StringComparison.OrdinalIgnoreCase) ||
-            msg.Contains("no space left", StringComparison.OrdinalIgnoreCase))
+            hr == 28)
         {
             return
                 $"Không thể chép dữ liệu HVR cũ vì ổ đĩa không đủ dung lượng trống ({safeFile}). Hãy giải phóng dung lượng rồi bấm Thử lại.\r\n" +
                 $"Could not copy previous HVR data because there is not enough free disk space ({safeFile}). Free up space and click Try again.";
         }
 
-        // Missing access rights (UnauthorizedAccessException / SecurityException / 0x80070005)
+        // Missing access rights (UnauthorizedAccessException / SecurityException / ERROR_ACCESS_DENIED 0x80070005 / POSIX EACCES 13)
         if (ex is UnauthorizedAccessException ||
             ex is System.Security.SecurityException ||
             hr == unchecked((int)0x80070005) ||
-            msg.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
-            msg.Contains("permission", StringComparison.OrdinalIgnoreCase))
+            hr == 13)
         {
             return
                 $"Không thể chép dữ liệu HVR cũ vì thiếu quyền truy cập ({safeFile}). Hãy kiểm tra quyền thư mục rồi bấm Thử lại.\r\n" +
