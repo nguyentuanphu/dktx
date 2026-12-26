@@ -602,7 +602,7 @@ export function SimpleDashboardView({
                     return (
                       <>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                          <strong>⚔ {bi('Máy chủ game HNMO', 'HNMO Game Server')}</strong>
+                          <strong>⚔ {bi('Server game HNMO', 'HNMO Game Server')}</strong>
                           <span className={`dktx-badge ${hnmoConn.kind === 'ok' ? 'dktx-badge-ok' : 'dktx-badge-warn'}`}>
                             {hnmoConn.kind === 'ok'
                               ? bi('🟢 Đang chạy', '🟢 Online')

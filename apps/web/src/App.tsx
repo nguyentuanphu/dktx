@@ -71,7 +71,7 @@ const SIMPLE_NAV_ITEMS: readonly NavItem[] = [
 ];
 
 const ADVANCED_NAV_ITEMS: readonly NavItem[] = [
-  { id: 'dashboard', labelVi: 'Tổng quan Máy chủ', labelEn: 'Fleet Dashboard', shortVi: 'Máy chủ', shortEn: 'Fleet', icon: '◈' },
+  { id: 'dashboard', labelVi: 'Tổng quan server', labelEn: 'Fleet Dashboard', shortVi: 'Server', shortEn: 'Fleet', icon: '◈' },
   { id: 'accounts', labelVi: 'Tài khoản Oracle', labelEn: 'Oracle Accounts', shortVi: 'Oracle', shortEn: 'Accounts', icon: '☁' },
   { id: 'hnmo', labelVi: 'Cụm Game HNMO', labelEn: 'HNMO Game Fleet', shortVi: 'HNMO', shortEn: 'HNMO', icon: '⚔' },
   { id: 'alerts', labelVi: 'Cảnh báo & Push', labelEn: 'Alerts & Push', shortVi: 'Cảnh báo', shortEn: 'Alerts', icon: '🔔' },
