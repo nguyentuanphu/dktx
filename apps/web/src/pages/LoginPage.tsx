@@ -847,7 +847,7 @@ export function LoginPage({ bootstrapRequired = false, sessionExpired = false, o
 
             {passkeySupported && (
               <>
-                <div className="dktx-divider">or</div>
+                <div className="dktx-divider">{bi('hoặc', 'or')}</div>
                 <button
                   type="button"
                   className="dktx-btn dktx-btn-secondary"
@@ -855,12 +855,12 @@ export function LoginPage({ bootstrapRequired = false, sessionExpired = false, o
                   onClick={() => void handlePasskeyLogin()}
                 >
                   <span aria-hidden="true">&#128273;</span>
-                  <span>Sign in with Passkey (WebAuthn)</span>
+                  <span>{bi('Đăng nhập bằng Passkey (khóa thiết bị)', 'Sign in with Passkey (WebAuthn)')}</span>
                 </button>
               </>
             )}
 
-            <div className="dktx-divider">or local break-glass</div>
+            <div className="dktx-divider">{bi('hoặc đăng nhập cục bộ', 'or local break-glass')}</div>
 
             <form
               onSubmit={(e) => void handlePasswordLogin(e)}
@@ -876,16 +876,19 @@ export function LoginPage({ bootstrapRequired = false, sessionExpired = false, o
             >
               <div>
                 <div style={{ fontWeight: 600, fontSize: 13 }}>
-                  Local Break-Glass Admin Login
+                  {bi('Đăng nhập bằng tên và mật khẩu trên máy này', 'Local Admin Login')}
                 </div>
                 <div className="dktx-hint" style={{ fontSize: 11.5 }}>
-                  Use this local username + password + 2FA when hnmo.au is unreachable.
+                  {bi(
+                    'Dùng tên đăng nhập, mật khẩu và mã 2FA trên máy này khi không kết nối được hnmo.au.',
+                    'Use this local username + password + 2FA when hnmo.au is unreachable.',
+                  )}
                 </div>
               </div>
 
               <div className="dktx-field">
                 <label htmlFor="login-name" className="dktx-label">
-                  Login name
+                  {bi('Tên đăng nhập', 'Login name')}
                 </label>
                 <input
                   id="login-name"
@@ -903,7 +906,7 @@ export function LoginPage({ bootstrapRequired = false, sessionExpired = false, o
 
               <div className="dktx-field">
                 <label htmlFor="login-password" className="dktx-label">
-                  Password
+                  {bi('Mật khẩu', 'Password')}
                 </label>
                 <input
                   id="login-password"
@@ -920,7 +923,7 @@ export function LoginPage({ bootstrapRequired = false, sessionExpired = false, o
               {(needsTotp || showTotpOptional) ? (
                 <div className="dktx-field">
                   <label htmlFor="login-totp" className="dktx-label">
-                    6-digit TOTP code
+                    {bi('Mã 6 số (TOTP)', '6-digit TOTP code')}
                   </label>
                   <input
                     id="login-totp"
@@ -944,12 +947,12 @@ export function LoginPage({ bootstrapRequired = false, sessionExpired = false, o
                   style={{ alignSelf: 'flex-start', paddingLeft: 2 }}
                   onClick={() => setShowTotpOptional(true)}
                 >
-                  + Enter 6-digit TOTP code
+                  {bi('+ Nhập mã 6 số (TOTP)', '+ Enter 6-digit TOTP code')}
                 </button>
               )}
 
               <button type="submit" className="dktx-btn dktx-btn-secondary" disabled={busy || desktopGoogleWaiting}>
-                {busy ? 'Signing in…' : 'Sign in (Local Break-Glass)'}
+                {busy ? bi('Đang đăng nhập…', 'Signing in…') : bi('Đăng nhập', 'Sign in')}
               </button>
             </form>
           </>
