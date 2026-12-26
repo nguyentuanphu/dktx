@@ -1285,7 +1285,9 @@ export function SimpleHnmoView({
                     >
                       {typeof status?.totalOnlinePlayers === 'number'
                         ? status.totalOnlinePlayers
-                        : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
+                        : selectedLink.lastError || status?.healthy === false
+                          ? bi('HNMO đang tắt', 'HNMO is off')
+                          : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
                     </div>
                   </div>
                   <div className="sm-stat-box">
@@ -1297,7 +1299,9 @@ export function SimpleHnmoView({
                               ? formatShortTimestamp(status.lastBackupUtc)
                               : bi('Chưa có sao lưu', 'No backup yet')
                           }`
-                        : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
+                        : selectedLink.lastError || status?.healthy === false
+                          ? bi('HNMO đang tắt', 'HNMO is off')
+                          : bi('Chưa biết (chưa đồng bộ)', 'Unknown (not synced yet)')}
                     </div>
                   </div>
                 </div>
