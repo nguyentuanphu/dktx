@@ -558,6 +558,8 @@ export interface ControlV2RealmStatus {
   onlineCount: number;
   connectServerPort: number;
   adminPort: number;
+  uptimeSeconds?: number;
+  crashRestarts24h?: number;
   visible?: boolean;
 }
 
@@ -646,6 +648,9 @@ export interface ControlV2StatusResponse {
   lastBackupUtc: string | null;
   crashWatch: ControlV2CrashWatchSummary;
   updateAvailable: boolean;
+  locked?: boolean;
+  mode?: 'shared' | 'dedicated' | string;
+  sharedHost?: Record<string, unknown> | null;
   hostWindow: ControlV2HostWindowState;
   realms: ControlV2RealmStatus[];
   theme?: 'green' | 'blue' | 'gold' | 'red' | 'violet';
@@ -767,6 +772,9 @@ export interface ControlV2RestoreResponse {
   ok: true;
   fileName: string;
   dbRestored: boolean;
+  restarted?: boolean;
+  message?: string;
+  messageVi?: string;
 }
 
 export interface ControlV2HostWindowResponse {

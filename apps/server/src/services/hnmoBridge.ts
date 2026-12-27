@@ -307,6 +307,8 @@ function createInitialMockState(): MockBridgeState {
       onlineCount: 12,
       connectServerPort: 44406,
       adminPort: 8095,
+      uptimeSeconds: 3590,
+      crashRestarts24h: 0,
     },
     {
       realm: 's9',
@@ -319,6 +321,8 @@ function createInitialMockState(): MockBridgeState {
       onlineCount: 8,
       connectServerPort: 44506,
       adminPort: 8096,
+      uptimeSeconds: 3590,
+      crashRestarts24h: 0,
     },
     {
       realm: 'arena',
@@ -331,6 +335,8 @@ function createInitialMockState(): MockBridgeState {
       onlineCount: 4,
       connectServerPort: 44606,
       adminPort: 8097,
+      uptimeSeconds: 3590,
+      crashRestarts24h: 0,
     },
     {
       realm: 'classic',
@@ -343,6 +349,8 @@ function createInitialMockState(): MockBridgeState {
       onlineCount: 5,
       connectServerPort: 44706,
       adminPort: 8098,
+      uptimeSeconds: 3590,
+      crashRestarts24h: 0,
     },
   ];
 
@@ -367,6 +375,17 @@ function createInitialMockState(): MockBridgeState {
         totalIncidents: 0,
       },
       updateAvailable: false,
+      locked: false,
+      mode: 'shared',
+      sharedHost: {
+        running: true,
+        state: 'running',
+        adminPanelUp: true,
+        connectServerUp: true,
+        adminPort: 8095,
+        uptimeSeconds: 3600,
+        crashRestarts24h: 0,
+      },
       hostWindow: {
         maintenance: false,
         weekendBoost: false,
@@ -830,6 +849,9 @@ export class HnmoBridgeClient {
         ok: true,
         fileName,
         dbRestored: Boolean(payload.restoreDatabase),
+        restarted: true,
+        message: 'Backup restored.',
+        messageVi: 'Đã khôi phục bản sao lưu.',
       };
       return res as T;
     }
