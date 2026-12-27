@@ -293,8 +293,8 @@ export const HNMO_REFUSAL_MESSAGES: Record<string, { vi: string; en: string }> =
     en: 'Message must be between 1 and 160 characters.',
   },
   autostart_failed: {
-    vi: 'Chưa đổi được cài đặt tự bật cùng Windows trên máy chạy HNMO.',
-    en: 'Could not save the start-with-Windows setting on the HNMO computer.',
+    vi: 'Chưa đổi được cài đặt tự bật cùng máy tính trên máy chạy HNMO.',
+    en: 'Could not save the start-with-the-computer setting on the HNMO computer.',
   },
   invalid_theme: {
     vi: 'Màu giao diện không hợp lệ. Hãy chọn lại một trong 5 màu có sẵn.',

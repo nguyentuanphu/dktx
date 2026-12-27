@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { HnmoControlStatus, HnmoLinkSummary } from '@dktx/shared';
 import {
   formatHnmoConnectionState,
@@ -374,7 +377,18 @@ test('translateHnmoActionError translates all batch-8 error codes cleanly in VI 
 });
 
 test('every HNMO Control API refusal code maps to a plain VI/EN sentence without raw codes or BRIDGE_HTTP_ERROR', () => {
-  const allHnmoCodes = [
+  // Source of truth:
+  // 1) contracts/control-v2/error.schema.json (read dynamically below so schema additions auto-check)
+  // 2) HNMO client/web/bridge/ControlV2Endpoints.cs & ControlEndpoints.cs (9d0d32c60 + #1199 a72026d79)
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const errorSchemaPath = resolve(testDir, '../../../../contracts/control-v2/error.schema.json');
+  const errorSchema = JSON.parse(readFileSync(errorSchemaPath, 'utf8')) as {
+    properties?: { error?: { enum?: string[] } };
+  };
+  const schemaCodes = errorSchema.properties?.error?.enum ?? [];
+
+  const allHnmoCodes = Array.from(new Set([
+    ...schemaCodes,
     'unauthorized',
     'forbidden_peer',
     'insufficient_role',
@@ -418,7 +432,7 @@ test('every HNMO Control API refusal code maps to a plain VI/EN sentence without
     'autostart_failed',
     'invalid_theme',
     'settings_not_saved',
-  ];
+  ]));
 
   for (const code of allHnmoCodes) {
     assert.ok(
