@@ -2339,6 +2339,7 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
       hnmoLinks: repos.hnmoLinks,
       backupsRootDir: tmpDir,
       source: 'manual',
+      nowMs: nextDayAfternoon + 60_000,
     });
     assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id, 'nightly').length, 7);
     assert.equal(repos.hnmoLinks.listEncryptedBackups(inst.id, 'manual').length, 1);
@@ -2415,12 +2416,14 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     });
     const keyRes = await exportAndStoreEncryptedBackup({
       instanceId: inst.id,
+      instanceLabel: inst.displayName,
       target,
       hnmoBridge: keyHeaderBridge,
       hnmoLinks: repos.hnmoLinks,
       backupsRootDir: tmpDir,
       keyId: 'old-requested-key',
       source: 'manual',
+      nowMs: nextDayAfternoon + 120_000,
     });
     assert.equal(keyRes.entry.keyId, 'hnmo-rotated-key-2026');
     assert.equal(repos.hnmoLinks.getLinkByInstanceId(inst.id)?.encryptedBackup?.keyId, 'hnmo-rotated-key-2026');
