@@ -128,6 +128,185 @@ export function translateHnmoUpdateRefusal(
 }
 
 /**
+ * Complete mapping of HNMO Control API refusal/error codes to one plain sentence
+ * in Vietnamese and English explaining what to do (never exposing raw codes).
+ */
+export const HNMO_REFUSAL_MESSAGES: Record<string, { vi: string; en: string }> = {
+  unauthorized: {
+    vi: 'Server HNMO từ chối mã ghép nối này. Hãy ghép nối lại bằng mã 1 lần mới.',
+    en: 'The HNMO server rejected this pairing code. Pair again with a new one-time code.',
+  },
+  forbidden_peer: {
+    vi: 'Địa chỉ thiết bị này chưa được phép điều khiển HNMO. Hãy kiểm tra lại mạng riêng.',
+    en: 'This device address is not allowed by HNMO. Check your private network.',
+  },
+  insufficient_role: {
+    vi: 'Thiết bị này chỉ có quyền xem, nút này cần quyền cao hơn trên HNMO.',
+    en: 'This device only has view rights; this action needs a higher role on HNMO.',
+  },
+  needs_google: {
+    vi: 'Hãy đăng nhập Google trên server HNMO để dùng điều khiển từ xa.',
+    en: 'Sign in with Google on the HNMO server to use remote control.',
+  },
+  invalid_pairing_code: {
+    vi: 'Mã ghép nối không đúng. Hãy tạo mã mới trên HNMO rồi nhập lại.',
+    en: 'The pairing code is not valid. Create a new code on HNMO and try again.',
+  },
+  pairing_expired: {
+    vi: 'Mã ghép nối đã hết hạn. Hãy tạo mã mới trên HNMO rồi thử lại.',
+    en: 'The pairing code expired. Create a new code on HNMO and try again.',
+  },
+  invalid_name: {
+    vi: 'Tên thiết bị chưa hợp lệ. Hãy nhập tên ngắn gọn bằng chữ hoặc số.',
+    en: 'That device name is not valid. Enter a short name using letters or numbers.',
+  },
+  invalid_role: {
+    vi: 'Quyền thiết bị chưa hợp lệ. Hãy chọn quyền Xem, Điều khiển hoặc Quản trị.',
+    en: 'That device role is not valid. Choose Viewer, Operator, or Administrator.',
+  },
+  device_not_found: {
+    vi: 'Không tìm thấy thiết bị này trên HNMO. Hãy ghép nối lại nếu cần.',
+    en: 'This device was not found on HNMO. Pair again if needed.',
+  },
+  rate_limited: {
+    vi: 'Bạn thao tác hơi nhanh. Hãy đợi một lát rồi thử lại.',
+    en: 'Too many requests at once. Wait a moment and try again.',
+  },
+  confirmation_required: {
+    vi: 'Cần nhập đúng tên server để xác nhận thao tác này.',
+    en: 'Type the exact server name to confirm this action.',
+  },
+  host_locked: {
+    vi: 'HNMO đang khóa khẩn cấp. Hãy mở khóa trước khi điều khiển tiếp.',
+    en: 'HNMO is in emergency lock. Unlock it before running this action.',
+  },
+  launcher_disabled: {
+    vi: 'Điều khiển từ xa đang tắt trên máy chạy HNMO. Hãy bật lại trên máy đó.',
+    en: 'Remote control is turned off on the HNMO computer. Enable it there first.',
+  },
+  invalid_realm: {
+    vi: 'Season này không tồn tại trên HNMO. Hãy tải lại trang rồi thử lại.',
+    en: 'That season was not recognized by HNMO. Refresh and try again.',
+  },
+  invalid_log_file: {
+    vi: 'Tệp nhật ký không hợp lệ. Hãy chọn lại tệp trong danh sách.',
+    en: 'That log file name is not valid. Pick a file from the list.',
+  },
+  invalid_backup_filename: {
+    vi: 'Tên bản sao lưu không hợp lệ. Hãy chọn bản sao lưu trong danh sách.',
+    en: 'That backup file name is not valid. Pick a backup from the list.',
+  },
+  invalid_minutes: {
+    vi: 'Số phút hẹn giờ chưa đúng. Hãy nhập số phút hợp lệ rồi thử lại.',
+    en: 'The countdown minutes value is not valid. Enter a valid number of minutes.',
+  },
+  invalid_json: {
+    vi: 'Dữ liệu gửi đi chưa đúng định dạng. Hãy tải lại trang rồi thử lại.',
+    en: 'The request format was not accepted. Refresh the page and try again.',
+  },
+  invalid_visibility: {
+    vi: 'Trạng thái ẩn/hiện season chưa hợp lệ. Hãy thử gạt lại công tắc.',
+    en: 'The season visibility value is not valid. Toggle the switch again.',
+  },
+  last_visible_season: {
+    vi: 'Cần giữ ít nhất một season hiển thị trên launcher.',
+    en: 'At least one season must stay visible in the launcher.',
+  },
+  operation_not_found: {
+    vi: 'Không tìm thấy tác vụ đang chạy này. Hãy kiểm tra lại trạng thái server.',
+    en: 'That running operation was not found. Refresh the server status.',
+  },
+  backup_not_found: {
+    vi: 'Không tìm thấy bản sao lưu này trên server. Hãy tải lại danh sách.',
+    en: 'That backup was not found on the server. Refresh the backups list.',
+  },
+  not_found: {
+    vi: 'Nút này cần HNMO bản 1.0.9 trở lên trên server.',
+    en: 'This button needs HNMO 1.0.9 or later on the server.',
+  },
+  update_in_progress: {
+    vi: 'HNMO đang cập nhật. Hãy đợi cập nhật xong rồi thử lại.',
+    en: 'HNMO is updating right now. Wait until the update finishes, then try again.',
+  },
+  restore_in_progress: {
+    vi: 'HNMO đang khôi phục sao lưu. Hãy đợi xong rồi thử lại.',
+    en: 'HNMO is restoring a backup right now. Wait until it finishes, then try again.',
+  },
+  backup_in_progress: {
+    vi: 'HNMO đang tạo bản sao lưu. Hãy đợi sao lưu xong rồi thử lại.',
+    en: 'HNMO is creating a backup right now. Wait until it finishes, then try again.',
+  },
+  season_starting: {
+    vi: 'Đợi season khởi động xong rồi thử lại.',
+    en: 'Wait until the season has started, then try again.',
+  },
+  install_id_choice_required: {
+    vi: 'Bản sao lưu này thuộc máy cài khác. Hãy xác nhận trên trang quản trị HNMO trước khi khôi phục.',
+    en: 'This backup belongs to another installation. Confirm the installation choice on HNMO first.',
+  },
+  restore_missing_realms: {
+    vi: 'Bản sao lưu thiếu dữ liệu một số season. Hãy kiểm tra lại trước khi khôi phục.',
+    en: 'This backup is missing data for some seasons. Review it before restoring.',
+  },
+  legacy_backup_unverified: {
+    vi: 'Bản sao lưu cũ này chưa có chữ ký xác thực. Hãy xác nhận khôi phục bản cũ nếu bạn tin cậy.',
+    en: 'This older backup has no verification signature. Confirm legacy restore only if you trust it.',
+  },
+  backup_failed: {
+    vi: 'Chưa tạo được bản sao lưu. Hãy kiểm tra dung lượng đĩa trên máy chạy HNMO rồi thử lại.',
+    en: 'Could not create the backup. Check free disk space on the HNMO computer and try again.',
+  },
+  update_failed: {
+    vi: 'Cập nhật HNMO chưa xong. Hãy xem chẩn đoán lỗi trên server rồi thử lại.',
+    en: 'Could not complete the HNMO update. Check host diagnostics and try again.',
+  },
+  restore_failed: {
+    vi: 'Chưa khôi phục được bản sao lưu. Hãy kiểm tra tệp sao lưu và thử lại.',
+    en: 'Could not restore the backup. Check the backup file and try again.',
+  },
+  operation_failed: {
+    vi: 'Chưa thực hiện được thao tác này. Hãy kiểm tra xem server và database đã bật chưa.',
+    en: 'Could not complete this action. Check that the server and database are running.',
+  },
+  payload_too_large: {
+    vi: 'Dữ liệu gửi đi quá lớn. Hãy thu gọn nội dung rồi thử lại.',
+    en: 'The request is too large. Shorten the input and try again.',
+  },
+  invalid_player: {
+    vi: 'Tên nhân vật không hợp lệ. Hãy nhập đúng tên nhân vật.',
+    en: 'That character name is not valid. Check the spelling and try again.',
+  },
+  player_not_online: {
+    vi: 'Nhân vật này hiện không online.',
+    en: 'That character is not online right now.',
+  },
+  season_not_on: {
+    vi: 'Season này hiện đang tắt. Hãy mở season trước rồi thử lại.',
+    en: 'That season is currently turned off. Start it first and try again.',
+  },
+  season_no_answer: {
+    vi: 'Season chưa trả lời. Hãy thử lại sau một phút.',
+    en: 'That season did not answer. Try again in a minute.',
+  },
+  invalid_message: {
+    vi: 'Nội dung thông báo cần dài từ 1 đến 160 ký tự.',
+    en: 'Message must be between 1 and 160 characters.',
+  },
+  autostart_failed: {
+    vi: 'Chưa đổi được cài đặt tự bật cùng máy tính trên máy chạy HNMO.',
+    en: 'Could not save the start-with-the-computer setting on the HNMO computer.',
+  },
+  invalid_theme: {
+    vi: 'Màu giao diện không hợp lệ. Hãy chọn lại một trong 5 màu có sẵn.',
+    en: 'That colour theme is not valid. Choose one of the five available themes.',
+  },
+  settings_not_saved: {
+    vi: 'Chưa lưu được cài đặt trên máy chạy HNMO. Hãy thử lại sau.',
+    en: 'Could not save settings on the HNMO computer. Try again shortly.',
+  },
+};
+
+/**
  * Translates any HNMO button/command error (404/405/501 on HNMO 1.0.8, 409 conflict, 401/403 rejected,
  * slow timeout, or broken JSON) into plain Vietnamese or English without "failed" or raw HTTP errors.
  */
@@ -162,28 +341,20 @@ export function translateHnmoActionError(
         msg.includes('1.0.9')))
   ) {
     return lang === 'vi'
-      ? 'Nút này cần HNMO bản 1.0.9 trở lên trên máy chủ.'
+      ? 'Nút này cần HNMO bản 1.0.9 trở lên trên server.'
       : 'This button needs HNMO 1.0.9 or later on the server.';
   }
 
-  if (
-    input.status === 403 &&
-    code !== 'REPAIR_REQUIRED' &&
-    (bridgeCode === 'insufficient_role' || bridgeCode === 'forbidden_peer')
-  ) {
-    if (lang === 'vi' && input.messageVi && !/\bfailed\b/i.test(input.messageVi)) {
+  // Prefer HNMO's own clean bilingual text when present; otherwise use our complete refusal table.
+  if (bridgeCode && Object.prototype.hasOwnProperty.call(HNMO_REFUSAL_MESSAGES, bridgeCode)) {
+    if (lang === 'vi' && input.messageVi && !/\bfailed\b|BRIDGE_HTTP_ERROR/i.test(input.messageVi)) {
       return input.messageVi;
     }
-    if (input.message && !/\bfailed\b/i.test(input.message)) {
+    if (input.message && !/\bfailed\b|BRIDGE_HTTP_ERROR|HTTP [45]\d\d/i.test(input.message)) {
       return input.message.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
     }
-    return bridgeCode === 'insufficient_role'
-      ? lang === 'vi'
-        ? 'Thiết bị này chỉ có quyền xem, nút này cần quyền cao hơn trên HNMO.'
-        : 'This device may only view; this button needs a higher role on HNMO.'
-      : lang === 'vi'
-        ? 'Địa chỉ thiết bị này chưa được phép điều khiển HNMO.'
-        : 'This device address is not allowed by HNMO.';
+    const mapped = HNMO_REFUSAL_MESSAGES[bridgeCode];
+    return lang === 'vi' ? mapped.vi : mapped.en;
   }
 
   if (
@@ -193,9 +364,7 @@ export function translateHnmoActionError(
     msg.includes('http 401') ||
     msg.includes('http 403')
   ) {
-    return lang === 'vi'
-      ? 'Máy chủ HNMO từ chối mã ghép nối này. Hãy ghép nối lại bằng mã 1 lần mới.'
-      : 'The HNMO server rejected this pairing code. Please pair again with a new one-time code.';
+    return lang === 'vi' ? HNMO_REFUSAL_MESSAGES.unauthorized.vi : HNMO_REFUSAL_MESSAGES.unauthorized.en;
   }
 
   if (
@@ -206,7 +375,7 @@ export function translateHnmoActionError(
     msg.includes('aborted')
   ) {
     return lang === 'vi'
-      ? 'Máy chủ HNMO trả lời quá chậm. Hãy kiểm tra mạng riêng rồi thử lại.'
+      ? 'Server HNMO trả lời quá chậm. Hãy kiểm tra mạng riêng rồi thử lại.'
       : 'The HNMO server took too long to answer. Check the private network and try again.';
   }
 
@@ -218,89 +387,40 @@ export function translateHnmoActionError(
     msg.includes('json')
   ) {
     return lang === 'vi'
-      ? 'Máy chủ HNMO gửi về dữ liệu không đọc được (cần HNMO bản 1.0.9 trở lên).'
+      ? 'Server HNMO gửi về dữ liệu không đọc được (cần HNMO bản 1.0.9 trở lên).'
       : 'The HNMO server sent unreadable data (needs HNMO 1.0.9 or later).';
   }
 
-  // Batch 8 / theme v2 error codes
-  if (bridgeCode === 'invalid_player') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Tên nhân vật không hợp lệ.')
-      : 'Invalid character name.';
-  }
-  if (bridgeCode === 'player_not_online') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Nhân vật này hiện không online.')
-      : 'That character is not online right now.';
-  }
-  if (bridgeCode === 'season_not_on') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Season này hiện đang tắt.')
-      : 'That season is currently turned off.';
-  }
-  if (bridgeCode === 'season_no_answer') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Season không phản hồi, hãy thử lại sau.')
-      : 'That season did not respond; please try again.';
-  }
-  if (bridgeCode === 'invalid_message') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Nội dung thông báo cần dài từ 1 đến 160 ký tự.')
-      : 'Message must be between 1 and 160 characters.';
-  }
-  if (bridgeCode === 'autostart_failed') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Không thể lưu cài đặt tự khởi động cùng Windows.')
-      : 'Could not save the start-with-Windows setting.';
-  }
-  if (bridgeCode === 'invalid_theme') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Màu giao diện không hợp lệ (chọn xanh rêu, xanh dương, vàng, đỏ hoặc tím).')
-      : 'Invalid theme (choose green, blue, gold, red, or violet).';
-  }
-  if (bridgeCode === 'settings_not_saved') {
-    return lang === 'vi'
-      ? (input.messageVi || 'Không lưu được cài đặt trên máy chủ HNMO.')
-      : 'Could not save settings on the HNMO server.';
-  }
-
   if (input.status === 409 || msg.includes('http 409')) {
-    if (bridgeCode === 'needs_google' || code === 'NEEDS_GOOGLE') {
-      return lang === 'vi'
-        ? 'Đăng nhập Google trên server HNMO để dùng điều khiển từ xa.'
-        : 'Sign in with Google on the HNMO server to use remote control.';
+    if (code === 'NEEDS_GOOGLE') {
+      return lang === 'vi' ? HNMO_REFUSAL_MESSAGES.needs_google.vi : HNMO_REFUSAL_MESSAGES.needs_google.en;
     }
-    if (bridgeCode === 'last_visible_season') {
-      if (lang === 'vi' && input.messageVi && !/\bfailed\b/i.test(input.messageVi)) {
-        return input.messageVi;
-      }
-      if (input.message && !/\bfailed\b/i.test(input.message) && !/HTTP 409/i.test(input.message)) {
-        return input.message.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
-      }
+    if (msg.includes('starting') || msg.includes('khởi động')) {
+      return lang === 'vi' ? HNMO_REFUSAL_MESSAGES.season_starting.vi : HNMO_REFUSAL_MESSAGES.season_starting.en;
     }
     const refusal = translateHnmoUpdateRefusal(input, lang).message;
     if (
       refusal.includes('từ chối') ||
       refusal.includes('refused') ||
-      /\bfailed\b/i.test(refusal) ||
+      /\bfailed\b|BRIDGE_HTTP_ERROR/i.test(refusal) ||
       /HTTP [45]\d\d/i.test(refusal)
     ) {
       return lang === 'vi'
-        ? 'HNMO đang bận xử lý việc khác. Vui lòng đợi một chút rồi thử lại.'
-        : 'HNMO is busy right now. Wait a moment and try again.';
+        ? 'Đợi season khởi động xong hoặc tác vụ hiện tại hoàn tất rồi thử lại.'
+        : 'Wait until the season has started or the current task finishes, then try again.';
     }
     return refusal;
   }
 
   if (lang === 'vi') {
-    if (input.messageVi && !/failed/i.test(input.messageVi)) {
+    if (input.messageVi && !/\bfailed\b|BRIDGE_HTTP_ERROR/i.test(input.messageVi)) {
       return input.messageVi;
     }
-    return 'Máy chủ HNMO chưa thực hiện được thao tác này. Hãy kiểm tra kết nối và phiên bản HNMO (1.0.9 trở lên).';
+    return 'Server HNMO chưa thực hiện được thao tác này. Hãy kiểm tra kết nối và phiên bản HNMO (1.0.9 trở lên).';
   }
 
-  if (input.message && !/\bfailed\b/i.test(input.message) && !/HTTP [45]\d\d/i.test(input.message)) {
-    return input.message;
+  if (input.message && !/\bfailed\b|BRIDGE_HTTP_ERROR/i.test(input.message) && !/HTTP [45]\d\d/i.test(input.message)) {
+    return input.message.replace(/^HNMO Bridge HTTP \d+ on [^:]+:\s*/i, '');
   }
   return 'The HNMO server could not complete this action right now.';
 }

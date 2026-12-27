@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { HnmoControlStatus, HnmoLinkSummary } from '@dktx/shared';
 import {
   formatHnmoConnectionState,
+  HNMO_REFUSAL_MESSAGES,
   formatHnmoUpdateAvailabilityLabel,
   formatFriendlyUserAgent,
   getCrashRecoveryDisplay,
@@ -370,4 +374,101 @@ test('translateHnmoActionError translates all batch-8 error codes cleanly in VI 
       assert.doesNotMatch(msg, /\bfailed\b/i);
     }
   }
+});
+
+test('every HNMO Control API refusal code maps to a plain VI/EN sentence without raw codes or BRIDGE_HTTP_ERROR', () => {
+  // Source of truth:
+  // 1) contracts/control-v2/error.schema.json (read dynamically below so schema additions auto-check)
+  // 2) HNMO client/web/bridge/ControlV2Endpoints.cs & ControlEndpoints.cs (9d0d32c60 + #1199 a72026d79)
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const errorSchemaPath = resolve(testDir, '../../../../contracts/control-v2/error.schema.json');
+  const errorSchema = JSON.parse(readFileSync(errorSchemaPath, 'utf8')) as {
+    properties?: { error?: { enum?: string[] } };
+  };
+  const schemaCodes = errorSchema.properties?.error?.enum ?? [];
+
+  const allHnmoCodes = Array.from(new Set([
+    ...schemaCodes,
+    'unauthorized',
+    'forbidden_peer',
+    'insufficient_role',
+    'needs_google',
+    'invalid_pairing_code',
+    'pairing_expired',
+    'invalid_name',
+    'invalid_role',
+    'device_not_found',
+    'rate_limited',
+    'confirmation_required',
+    'host_locked',
+    'launcher_disabled',
+    'invalid_realm',
+    'invalid_log_file',
+    'invalid_backup_filename',
+    'invalid_minutes',
+    'invalid_json',
+    'invalid_visibility',
+    'last_visible_season',
+    'operation_not_found',
+    'backup_not_found',
+    'not_found',
+    'update_in_progress',
+    'restore_in_progress',
+    'backup_in_progress',
+    'season_starting',
+    'install_id_choice_required',
+    'restore_missing_realms',
+    'legacy_backup_unverified',
+    'backup_failed',
+    'update_failed',
+    'restore_failed',
+    'operation_failed',
+    'payload_too_large',
+    'invalid_player',
+    'player_not_online',
+    'season_not_on',
+    'season_no_answer',
+    'invalid_message',
+    'autostart_failed',
+    'invalid_theme',
+    'settings_not_saved',
+  ]));
+
+  for (const code of allHnmoCodes) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(HNMO_REFUSAL_MESSAGES, code),
+      `Missing HNMO refusal mapping for code: ${code}`,
+    );
+    for (const lang of ['vi', 'en'] as const) {
+      const text = translateHnmoActionError(
+        { status: 400, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: code },
+        lang,
+      );
+      assert.ok(text.length > 10, `Empty translation for ${code} (${lang})`);
+      assert.doesNotMatch(text, /BRIDGE_HTTP_ERROR|\bHTTP [45]\d\d\b|\bfailed\b/i, `Leaked raw error in ${code} (${lang}): ${text}`);
+      assert.equal(text.includes(code), false, `Leaked raw code ${code} in (${lang}): ${text}`);
+    }
+  }
+
+  const startingVi = translateHnmoActionError(
+    { status: 409, code: 'BRIDGE_HTTP_ERROR', message: 'Season is starting right now' },
+    'vi',
+  );
+  const startingEn = translateHnmoActionError(
+    { status: 409, code: 'BRIDGE_HTTP_ERROR', message: 'Season is starting right now' },
+    'en',
+  );
+  assert.match(startingVi, /Đợi season khởi động xong/);
+  assert.match(startingEn, /Wait until the season has started/);
+
+  const hostLockedVi = translateHnmoActionError(
+    { status: 423, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: 'host_locked', message: 'BRIDGE_HTTP_ERROR' },
+    'vi',
+  );
+  const hostLockedEn = translateHnmoActionError(
+    { status: 423, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: 'host_locked', message: 'BRIDGE_HTTP_ERROR' },
+    'en',
+  );
+  assert.equal(hostLockedVi, 'HNMO đang khóa khẩn cấp. Hãy mở khóa trước khi điều khiển tiếp.');
+  assert.equal(hostLockedEn, 'HNMO is in emergency lock. Unlock it before running this action.');
 });
