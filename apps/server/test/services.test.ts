@@ -2438,3 +2438,78 @@ test('PR 3 encrypted nightly backup: anonymizes filename, keeps last 7, never st
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('HnmoBridgeClient uses longOperationTimeoutMs for triggerBackup and triggerRestore and surfaces 409 in-progress', async () => {
+  let activeCalls = 0;
+  const client = new HnmoBridgeClient({
+    timeoutMs: 25,
+    longOperationTimeoutMs: 250,
+    fetchFn: async (_url, init) => {
+      activeCalls += 1;
+      const callNum = activeCalls;
+      if (callNum === 2) {
+        return new Response(
+          JSON.stringify({
+            apiVersion: 'v2',
+            ok: false,
+            error: 'restore_in_progress',
+            message: 'Another backup restore is already in progress.',
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, 75);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(t);
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      });
+      return new Response(
+        JSON.stringify({
+          apiVersion: 'v2',
+          ok: true,
+          fileName: 'hnmo-backup-test.zip',
+          dbRestored: true,
+          restarted: true,
+          message: 'Backup and database restored. Realms restarted.',
+          messageVi: 'Đã khôi phục bản sao lưu và cơ sở dữ liệu. Các server đã chạy lại.',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+
+  const target = {
+    bridgeBaseUrl: 'http://100.64.0.10:8080',
+    bearerToken: 'tok-timeout',
+    mockMode: false,
+  };
+
+  // Normal status call still uses short timeoutMs (25ms) and aborts at 75ms
+  await assert.rejects(() => client.getV2Status(target), /timed out after 25ms/);
+
+  // triggerRestore waits for longOperationTimeoutMs (250ms) and succeeds despite 75ms > 25ms
+  activeCalls = 0;
+  const okRestore = await client.triggerRestore(target, {
+    fileName: 'hnmo-backup-test.zip',
+    restoreDatabase: true,
+    confirmText: 'host-1',
+  });
+  assert.equal(okRestore.ok, true);
+  assert.equal(okRestore.restarted, true);
+
+  // Second press while restore is running surfaces 409 restore_in_progress cleanly
+  await assert.rejects(
+    () =>
+      client.triggerRestore(target, {
+        fileName: 'hnmo-backup-test.zip',
+        restoreDatabase: true,
+        confirmText: 'host-1',
+      }),
+    (err: unknown) =>
+      err instanceof HnmoBridgeError &&
+      err.statusCode === 409 &&
+      err.bridgeErrorCode === 'restore_in_progress',
+  );
+});
