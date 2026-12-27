@@ -460,4 +460,15 @@ test('every HNMO Control API refusal code maps to a plain VI/EN sentence without
   );
   assert.match(startingVi, /Đợi season khởi động xong/);
   assert.match(startingEn, /Wait until the season has started/);
+
+  const hostLockedVi = translateHnmoActionError(
+    { status: 423, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: 'host_locked', message: 'BRIDGE_HTTP_ERROR' },
+    'vi',
+  );
+  const hostLockedEn = translateHnmoActionError(
+    { status: 423, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: 'host_locked', message: 'BRIDGE_HTTP_ERROR' },
+    'en',
+  );
+  assert.equal(hostLockedVi, 'HNMO đang khóa khẩn cấp. Hãy mở khóa trước khi điều khiển tiếp.');
+  assert.equal(hostLockedEn, 'HNMO is in emergency lock. Unlock it before running this action.');
 });
