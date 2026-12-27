@@ -344,7 +344,7 @@ test('getEncryptedBackupPhoneWarnings covers disk full, machine away, key missin
     assert.equal(diskFull[0].kind, 'disk_full');
     assert.doesNotMatch(diskFull[0].message, /ENOSPC|64 MiB|máy chủ/i);
 
-    // 2) Machine away (both via unreachable connection and via fetch error)
+    // 2) Machine away: unreachable right now does NOT say "during backup"; lastError DOES say "during backup"
     const awayByConn = getEncryptedBackupPhoneWarnings(
       { lastBackupAt: freshAt, lastError: null, recoveryKeyConfirmedAt: freshAt },
       'unreachable',
@@ -353,7 +353,7 @@ test('getEncryptedBackupPhoneWarnings covers disk full, machine away, key missin
     );
     assert.equal(awayByConn.length, 1);
     assert.equal(awayByConn[0].kind, 'machine_away');
-    assert.doesNotMatch(awayByConn[0].message, /ECONNREFUSED|unreachable|máy chủ/i);
+    assert.doesNotMatch(awayByConn[0].message, /ECONNREFUSED|unreachable|máy chủ|during backup|lúc sao lưu/i);
 
     const awayByErr = getEncryptedBackupPhoneWarnings(
       { lastBackupAt: freshAt, lastError: 'fetch failed (ECONNREFUSED)', recoveryKeyConfirmedAt: freshAt },
@@ -363,6 +363,7 @@ test('getEncryptedBackupPhoneWarnings covers disk full, machine away, key missin
     );
     assert.equal(awayByErr.length, 1);
     assert.equal(awayByErr[0].kind, 'machine_away');
+    assert.match(awayByErr[0].message, /during backup|lúc sao lưu/i);
 
     // 3) Key missing
     const keyMissing = getEncryptedBackupPhoneWarnings(
@@ -375,7 +376,29 @@ test('getEncryptedBackupPhoneWarnings covers disk full, machine away, key missin
     assert.equal(keyMissing[0].kind, 'key_missing');
     assert.doesNotMatch(keyMissing[0].message, /máy chủ/i);
 
-    // 4) Last backup older than 2 days
+    // 4a) Nightly backup enabled, never backed up yet (lastBackupAt empty)
+    const neverBackedUp = getEncryptedBackupPhoneWarnings(
+      { nightlyEnabled: true, lastBackupAt: null, lastError: null, recoveryKeyConfirmedAt: freshAt },
+      'ok',
+      lang,
+      now,
+    );
+    assert.equal(neverBackedUp.length, 1);
+    assert.equal(neverBackedUp[0].kind, 'never_backed_up');
+    assert.doesNotMatch(neverBackedUp[0].message, /máy chủ/i);
+
+    // Nightly backup disabled and never backed up -> no never_backed_up warning
+    assert.deepEqual(
+      getEncryptedBackupPhoneWarnings(
+        { nightlyEnabled: false, lastBackupAt: null, lastError: null, recoveryKeyConfirmedAt: freshAt },
+        'ok',
+        lang,
+        now,
+      ),
+      [],
+    );
+
+    // 4b) Last backup older than 2 days
     const stale = getEncryptedBackupPhoneWarnings(
       { lastBackupAt: staleAt, lastError: null, recoveryKeyConfirmedAt: freshAt },
       'ok',

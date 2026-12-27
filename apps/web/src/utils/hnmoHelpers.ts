@@ -457,6 +457,7 @@ export type EncryptedBackupPhoneWarningKind =
   | 'disk_full'
   | 'machine_away'
   | 'key_missing'
+  | 'never_backed_up'
   | 'stale_backup'
   | 'other_error';
 
@@ -564,11 +565,12 @@ export function translateEncryptedBackupError(
 
 /**
  * Returns plain one-sentence phone warnings for the nightly encrypted backup section:
- * disk full, machine away, missing recovery key, or last backup older than 2 days.
+ * disk full, machine away, missing recovery key, never backed up while enabled, or last backup older than 2 days.
  */
 export function getEncryptedBackupPhoneWarnings(
   backup:
     | {
+        nightlyEnabled?: boolean | null;
         lastBackupAt?: string | null;
         lastError?: string | null;
         recoveryKeyConfirmedAt?: string | null;
@@ -598,8 +600,8 @@ export function getEncryptedBackupPhoneWarnings(
     warnings.push({
       kind: 'machine_away',
       message: vi
-        ? 'Không kết nối được tới server HNMO lúc sao lưu; HVR sẽ tự thử lại sau.'
-        : 'Could not reach the HNMO server during backup; HVR will retry automatically.',
+        ? 'Hiện không kết nối được tới HNMO trên server này.'
+        : 'Cannot reach HNMO on this server right now.',
     });
   }
 
@@ -613,7 +615,16 @@ export function getEncryptedBackupPhoneWarnings(
     });
   }
 
-  if (backup?.lastBackupAt) {
+  if (!backup?.lastBackupAt) {
+    if (backup?.nightlyEnabled !== false) {
+      warnings.push({
+        kind: 'never_backed_up',
+        message: vi
+          ? 'Sao lưu hằng đêm đang bật nhưng chưa có bản nào được tạo; hãy kiểm tra server HNMO.'
+          : 'Nightly backup is on, but no backup has been made yet; please check the HNMO server.',
+      });
+    }
+  } else {
     const lastTs = Date.parse(backup.lastBackupAt);
     if (Number.isFinite(lastTs) && nowMs - lastTs > ENCRYPTED_BACKUP_STALE_MS) {
       warnings.push({
