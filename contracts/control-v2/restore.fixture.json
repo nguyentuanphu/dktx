@@ -2,5 +2,8 @@
   "apiVersion": "v2",
   "ok": true,
   "fileName": "hnmo-backup-20261220-110000.zip",
-  "dbRestored": true
+  "dbRestored": true,
+  "restarted": true,
+  "message": "Backup and database restored. Realms restarted.",
+  "messageVi": "Đã khôi phục bản sao lưu và cơ sở dữ liệu. Các máy chủ đã chạy lại."
 }

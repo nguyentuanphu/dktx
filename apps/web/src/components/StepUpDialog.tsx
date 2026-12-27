@@ -137,7 +137,7 @@ export function StepUpDialog({
         {visibleError && (
           <div className="dktx-alert-banner dktx-alert-error" role="alert">
             <span>
-              {simpleMode ? translatePlainError(visibleError, lang).title : visibleError}
+              {simpleMode && !error ? translatePlainError(visibleError, lang).title : visibleError}
             </span>
           </div>
         )}

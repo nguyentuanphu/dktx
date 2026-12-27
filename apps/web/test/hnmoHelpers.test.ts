@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { HnmoControlStatus, HnmoLinkSummary } from '@dktx/shared';
 import {
   formatHnmoConnectionState,
+  HNMO_REFUSAL_MESSAGES,
   formatHnmoUpdateAvailabilityLabel,
   formatFriendlyUserAgent,
   getCrashRecoveryDisplay,
@@ -162,6 +166,22 @@ test('translateHnmoActionError handles 404, 409, 401, slow timeout, and broken J
     assert.doesNotMatch(m409, /\bfailed\b/i);
     assert.doesNotMatch(m409, /HTTP 409/i);
 
+    const mLastVisible = translateHnmoActionError(
+      {
+        status: 409,
+        bridgeErrorCode: 'last_visible_season',
+        message: 'At least one season must stay visible in the launcher.',
+        messageVi: 'Cần giữ ít nhất một season hiển thị trên launcher.',
+      },
+      lang,
+    );
+    assert.equal(
+      mLastVisible,
+      lang === 'vi'
+        ? 'Cần giữ ít nhất một season hiển thị trên launcher.'
+        : 'At least one season must stay visible in the launcher.',
+    );
+
     const m401 = translateHnmoActionError({ status: 403, code: 'REPAIR_REQUIRED', message: 'HTTP 401' }, lang);
     assert.match(m401, lang === 'vi' ? /ghép nối lại/i : /pair again/i);
     assert.doesNotMatch(m401, /\bfailed\b/i);
@@ -279,7 +299,48 @@ test('formatHnmoConnectionState reports Không kết nối được with specifi
   const timeout = formatHnmoConnectionState(makeLink({ lastError: 'request timed out after 5000ms' }), null, 'vi');
   assert.equal(timeout.kind, 'unreachable');
   assert.equal(timeout.shortLabel, 'Không kết nối được');
-  assert.match(timeout.detailReason, /không phản hồi/i);
+  assert.match(timeout.detailReason, /server không phản hồi/i);
+
+  const older108Vi = formatHnmoConnectionState(
+    makeLink({ lastError: 'HNMO Bridge HTTP 404 on /api/control/v2/status' }),
+    null,
+    'vi',
+  );
+  assert.equal(older108Vi.kind, 'unreachable');
+  assert.equal(older108Vi.shortLabel, 'Cần HNMO 1.0.9');
+  assert.match(older108Vi.detailReason, /1\.0\.9/);
+
+  const older108En = formatHnmoConnectionState(
+    makeLink({ lastError: 'NEEDS_HNMO_109' }),
+    null,
+    'en',
+  );
+  assert.equal(older108En.kind, 'unreachable');
+  assert.equal(older108En.shortLabel, 'Needs HNMO 1.0.9');
+  assert.match(older108En.detailReason, /1\.0\.9/);
+
+  const refused403 = formatHnmoConnectionState(makeLink({ lastError: 'HTTP 403 forbidden' }), null, 'vi');
+  assert.equal(refused403.kind, 'unreachable');
+  assert.equal(refused403.shortLabel, 'Không kết nối được');
+  assert.match(refused403.detailReason, /hết hạn/i);
+
+  const timeoutIp405 = formatHnmoConnectionState(
+    makeLink({ lastError: 'request timed out connecting to 10.1.0.9:44405' }),
+    null,
+    'vi',
+  );
+  assert.equal(timeoutIp405.kind, 'unreachable');
+  assert.equal(timeoutIp405.shortLabel, 'Không kết nối được');
+  assert.match(timeoutIp405.detailReason, /server không phản hồi/i);
+
+  const timeoutPort403 = formatHnmoConnectionState(
+    makeLink({ lastError: 'request timed out connecting to 10.4.0.1:4403' }),
+    null,
+    'vi',
+  );
+  assert.equal(timeoutPort403.kind, 'unreachable');
+  assert.equal(timeoutPort403.shortLabel, 'Không kết nối được');
+  assert.match(timeoutPort403.detailReason, /server không phản hồi/i);
 
   const unknown = formatHnmoConnectionState(makeLink({ lastError: null, rePairRequired: false }), null, 'vi');
   assert.equal(unknown.kind, 'unknown');
@@ -409,4 +470,101 @@ test('getEncryptedBackupPhoneWarnings covers disk full, machine away, key missin
     assert.equal(stale[0].kind, 'stale_backup');
     assert.doesNotMatch(stale[0].message, /máy chủ/i);
   }
+});
+
+test('every HNMO Control API refusal code maps to a plain VI/EN sentence without raw codes or BRIDGE_HTTP_ERROR', () => {
+  // Source of truth:
+  // 1) contracts/control-v2/error.schema.json (read dynamically below so schema additions auto-check)
+  // 2) HNMO client/web/bridge/ControlV2Endpoints.cs & ControlEndpoints.cs (9d0d32c60 + #1199 a72026d79)
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const errorSchemaPath = resolve(testDir, '../../../../contracts/control-v2/error.schema.json');
+  const errorSchema = JSON.parse(readFileSync(errorSchemaPath, 'utf8')) as {
+    properties?: { error?: { enum?: string[] } };
+  };
+  const schemaCodes = errorSchema.properties?.error?.enum ?? [];
+
+  const allHnmoCodes = Array.from(new Set([
+    ...schemaCodes,
+    'unauthorized',
+    'forbidden_peer',
+    'insufficient_role',
+    'needs_google',
+    'invalid_pairing_code',
+    'pairing_expired',
+    'invalid_name',
+    'invalid_role',
+    'device_not_found',
+    'rate_limited',
+    'confirmation_required',
+    'host_locked',
+    'launcher_disabled',
+    'invalid_realm',
+    'invalid_log_file',
+    'invalid_backup_filename',
+    'invalid_minutes',
+    'invalid_json',
+    'invalid_visibility',
+    'last_visible_season',
+    'operation_not_found',
+    'backup_not_found',
+    'not_found',
+    'update_in_progress',
+    'restore_in_progress',
+    'backup_in_progress',
+    'season_starting',
+    'install_id_choice_required',
+    'restore_missing_realms',
+    'legacy_backup_unverified',
+    'backup_failed',
+    'update_failed',
+    'restore_failed',
+    'operation_failed',
+    'payload_too_large',
+    'invalid_player',
+    'player_not_online',
+    'season_not_on',
+    'season_no_answer',
+    'invalid_message',
+    'autostart_failed',
+    'invalid_theme',
+    'settings_not_saved',
+  ]));
+
+  for (const code of allHnmoCodes) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(HNMO_REFUSAL_MESSAGES, code),
+      `Missing HNMO refusal mapping for code: ${code}`,
+    );
+    for (const lang of ['vi', 'en'] as const) {
+      const text = translateHnmoActionError(
+        { status: 400, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: code },
+        lang,
+      );
+      assert.ok(text.length > 10, `Empty translation for ${code} (${lang})`);
+      assert.doesNotMatch(text, /BRIDGE_HTTP_ERROR|\bHTTP [45]\d\d\b|\bfailed\b/i, `Leaked raw error in ${code} (${lang}): ${text}`);
+      assert.equal(text.includes(code), false, `Leaked raw code ${code} in (${lang}): ${text}`);
+    }
+  }
+
+  const startingVi = translateHnmoActionError(
+    { status: 409, code: 'BRIDGE_HTTP_ERROR', message: 'Season is starting right now' },
+    'vi',
+  );
+  const startingEn = translateHnmoActionError(
+    { status: 409, code: 'BRIDGE_HTTP_ERROR', message: 'Season is starting right now' },
+    'en',
+  );
+  assert.match(startingVi, /Đợi season khởi động xong/);
+  assert.match(startingEn, /Wait until the season has started/);
+
+  const hostLockedVi = translateHnmoActionError(
+    { status: 423, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: 'host_locked', message: 'BRIDGE_HTTP_ERROR' },
+    'vi',
+  );
+  const hostLockedEn = translateHnmoActionError(
+    { status: 423, code: 'BRIDGE_HTTP_ERROR', bridgeErrorCode: 'host_locked', message: 'BRIDGE_HTTP_ERROR' },
+    'en',
+  );
+  assert.equal(hostLockedVi, 'HNMO đang khóa khẩn cấp. Hãy mở khóa trước khi điều khiển tiếp.');
+  assert.equal(hostLockedEn, 'HNMO is in emergency lock. Unlock it before running this action.');
 });
