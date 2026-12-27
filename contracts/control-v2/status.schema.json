@@ -14,13 +14,29 @@
     "crashWatch",
     "updateAvailable",
     "hostWindow",
-    "realms"
+    "mode",
+    "sharedHost",
+    "realms",
+    "locked"
   ],
   "properties": {
     "apiVersion": { "const": "v2" },
     "version": { "type": "string" },
-    "adminUrl": { "type": "string" },
-    "websiteAdminPath": { "type": "string" },
+    "adminUrl": { "type": "string", "description": "For a Viewer: without the path to the admin panel." },
+    "websiteAdminPath": { "type": "string", "description": "Empty for a Viewer." },
+    "locked": { "type": "boolean", "description": "The emergency lock holds: no realm starts." },
+    "autostartEnabled": { "type": ["boolean", "null"], "description": "HNMO starts when somebody signs in to the computer." },
+    "theme": { "type": ["string", "null"], "enum": ["green", "blue", "gold", "red", "violet", null], "description": "The theme of the server launcher; the colours of brand go before it." },
+    "brand": {
+      "type": ["object", "null"],
+      "description": "The colours which the host chose for this server; null stands for HNMO's own.",
+      "properties": {
+        "accent": { "type": ["string", "null"] },
+        "background": { "type": ["string", "null"] },
+        "surface": { "type": ["string", "null"] },
+        "text": { "type": ["string", "null"] }
+      }
+    },
     "healthy": { "type": "boolean" },
     "uptimeSeconds": { "type": "integer", "minimum": 0 },
     "disk": {
@@ -44,58 +60,6 @@
       }
     },
     "updateAvailable": { "type": "boolean" },
-    "mode": { "type": "string" },
-    "sharedHost": {
-      "type": ["object", "null"],
-      "properties": {
-        "running": { "type": "boolean" },
-        "state": { "type": "string" },
-        "adminPanelUp": { "type": "boolean" },
-        "connectServerUp": { "type": "boolean" },
-        "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "uptimeSeconds": { "type": ["integer", "null"], "minimum": 0 },
-        "crashRestarts24h": { "type": "integer", "minimum": 0 }
-      }
-    },
-    "locked": { "type": "boolean" },
-    "autostartEnabled": { "type": ["boolean", "null"] },
-    "brand": {
-      "type": ["object", "null"],
-      "properties": {
-        "accent": { "type": ["string", "null"] },
-        "background": { "type": ["string", "null"] },
-        "surface": { "type": ["string", "null"] },
-        "text": { "type": ["string", "null"] }
-      }
-    },
-    "theme": { "type": ["string", "null"] },
-    "crashState": {
-      "type": ["object", "null"],
-      "properties": {
-        "crashed": { "type": "boolean" },
-        "reasonCode": { "type": ["string", "null"] },
-        "messageEn": { "type": ["string", "null"] },
-        "messageVi": { "type": ["string", "null"] },
-        "stoppedAtUtc": { "type": ["string", "null"], "format": "date-time" }
-      }
-    },
-    "faults": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["code", "severity", "messageEn", "messageVi"],
-        "properties": {
-          "code": { "type": "string" },
-          "reasonCode": { "type": ["string", "null"] },
-          "severity": { "type": "string" },
-          "target": { "type": ["string", "null"] },
-          "messageEn": { "type": "string" },
-          "messageVi": { "type": "string" },
-          "fixEn": { "type": ["string", "null"] },
-          "fixVi": { "type": ["string", "null"] }
-        }
-      }
-    },
     "hostWindow": {
       "type": "object",
       "required": ["maintenance", "weekendBoost", "scheduledRestart"],
@@ -114,6 +78,20 @@
         }
       }
     },
+    "mode": { "enum": ["shared", "perSeason"] },
+    "sharedHost": {
+      "type": ["object", "null"],
+      "required": ["running", "state", "adminPanelUp", "connectServerUp", "adminPort", "uptimeSeconds", "crashRestarts24h"],
+      "properties": {
+        "running": { "type": "boolean" },
+        "state": { "enum": ["running", "restarting", "failed", "stopped"] },
+        "adminPanelUp": { "type": "boolean" },
+        "connectServerUp": { "type": "boolean" },
+        "adminPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "uptimeSeconds": { "type": ["integer", "null"], "minimum": 0 },
+        "crashRestarts24h": { "type": "integer", "minimum": 0 }
+      }
+    },
     "realms": {
       "type": "array",
       "minItems": 4,
@@ -129,7 +107,9 @@
           "state",
           "onlineCount",
           "connectServerPort",
-          "adminPort"
+          "adminPort",
+          "uptimeSeconds",
+          "crashRestarts24h"
         ],
         "properties": {
           "realm": { "enum": ["s6", "s9", "arena", "classic"] },
@@ -145,6 +125,34 @@
           "uptimeSeconds": { "type": ["integer", "null"], "minimum": 0 },
           "crashRestarts24h": { "type": "integer", "minimum": 0 },
           "visible": { "type": "boolean" }
+        }
+      }
+    },
+    "crashState": {
+      "type": ["object", "null"],
+      "required": ["crashed"],
+      "properties": {
+        "crashed": { "type": "boolean" },
+        "reasonCode": { "type": ["string", "null"] },
+        "messageEn": { "type": ["string", "null"] },
+        "messageVi": { "type": ["string", "null"] },
+        "stoppedAtUtc": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "faults": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "severity", "messageEn", "messageVi"],
+        "properties": {
+          "code": { "type": "string" },
+          "reasonCode": { "type": ["string", "null"] },
+          "severity": { "enum": ["error", "warn"] },
+          "target": { "type": ["string", "null"] },
+          "messageEn": { "type": "string" },
+          "messageVi": { "type": "string" },
+          "fixEn": { "type": ["string", "null"] },
+          "fixVi": { "type": ["string", "null"] }
         }
       }
     }

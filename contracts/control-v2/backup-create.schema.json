@@ -5,7 +5,7 @@
   "required": ["apiVersion", "ok", "backup", "summary", "databaseDump"],
   "properties": {
     "apiVersion": { "const": "v2" },
-    "ok": { "const": true },
+    "ok": { "type": "boolean", "description": "False when the backup has no database dump although this host has a database." },
     "backup": {
       "type": "object",
       "required": ["fileName", "sizeBytes", "createdSydney", "hasDatabaseDump", "databases"],

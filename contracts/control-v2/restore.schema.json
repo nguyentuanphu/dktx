@@ -2,11 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlV2RestoreResponse",
   "type": "object",
-  "required": ["apiVersion", "ok", "fileName", "dbRestored"],
+  "required": ["apiVersion", "ok", "fileName", "dbRestored", "restarted", "message", "messageVi"],
   "properties": {
     "apiVersion": { "const": "v2" },
     "ok": { "const": true },
     "fileName": { "type": "string" },
-    "dbRestored": { "type": "boolean" }
+    "dbRestored": { "type": "boolean" },
+    "restarted": { "type": "boolean" },
+    "message": { "type": "string" },
+    "messageVi": { "type": "string" }
   }
 }

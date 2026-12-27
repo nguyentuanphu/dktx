@@ -18,6 +18,7 @@
     "totalIncidents": 0
   },
   "updateAvailable": false,
+  "locked": false,
   "hostWindow": {
     "maintenance": false,
     "weekendBoost": false,
@@ -27,6 +28,16 @@
       "targetUtc": null,
       "remainingSeconds": null
     }
+  },
+  "mode": "shared",
+  "sharedHost": {
+    "running": true,
+    "state": "running",
+    "adminPanelUp": true,
+    "connectServerUp": true,
+    "adminPort": 8095,
+    "uptimeSeconds": 3600,
+    "crashRestarts24h": 0
   },
   "realms": [
     {
@@ -39,7 +50,10 @@
       "state": "ready",
       "onlineCount": 12,
       "connectServerPort": 44406,
-      "adminPort": 8095
+      "adminPort": 8099,
+      "uptimeSeconds": 3590,
+      "crashRestarts24h": 0,
+      "visible": true
     },
     {
       "realm": "s9",
@@ -51,7 +65,10 @@
       "state": "ready",
       "onlineCount": 8,
       "connectServerPort": 44506,
-      "adminPort": 8096
+      "adminPort": 8096,
+      "uptimeSeconds": 3590,
+      "crashRestarts24h": 0,
+      "visible": true
     },
     {
       "realm": "arena",
@@ -63,7 +80,10 @@
       "state": "ready",
       "onlineCount": 4,
       "connectServerPort": 44606,
-      "adminPort": 8097
+      "adminPort": 8097,
+      "uptimeSeconds": 3590,
+      "crashRestarts24h": 0,
+      "visible": true
     },
     {
       "realm": "classic",
@@ -75,7 +95,18 @@
       "state": "ready",
       "onlineCount": 5,
       "connectServerPort": 44706,
-      "adminPort": 8098
+      "adminPort": 8098,
+      "uptimeSeconds": 3590,
+      "crashRestarts24h": 0,
+      "visible": true
     }
-  ]
+  ],
+  "crashState": {
+    "crashed": false,
+    "reasonCode": null,
+    "messageEn": null,
+    "messageVi": null,
+    "stoppedAtUtc": null
+  },
+  "faults": []
 }
