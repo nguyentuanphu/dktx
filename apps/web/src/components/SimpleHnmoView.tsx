@@ -31,7 +31,7 @@ import {
 import {
   formatHnmoConnectionState,
   formatHnmoUpdateAvailabilityLabel,
-  translateEncryptedBackupError,
+  getEncryptedBackupPhoneWarnings,
   formatHnmoUpdateStateLabel,
   getCrashRecoveryDisplay,
   hasHnmoUpdateTimedOut,
@@ -1935,18 +1935,25 @@ export function SimpleHnmoView({
                   <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {(() => {
                       const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
-                      if (c.kind === 'ok' && !selectedLink.encryptedBackup?.recoveryKeyConfirmedAt) {
-                        return (
-                          <div className="dktx-alert-banner dktx-alert-warning" style={{ marginBottom: 0 }}>
-                            ⚠{' '}
-                            {bi(
-                              'Hãy lưu khóa khôi phục trong HNMO trên server đó trước khi cần dùng.',
-                              'Save the recovery key in HNMO on that host before you ever need it.',
-                            )}
-                          </div>
-                        );
-                      }
-                      return null;
+                      const warnings = getEncryptedBackupPhoneWarnings(selectedLink.encryptedBackup, c.kind, lang);
+                      if (warnings.length === 0) return null;
+                      return (
+                        <div className="dktx-alert-banner dktx-alert-warning" style={{ marginBottom: 0, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                          {warnings.map((w) => (
+                            <div key={w.kind}>⚠ {w.message}</div>
+                          ))}
+                          {selectedLink.encryptedBackup?.lastError && (
+                            <details style={{ fontSize: 11.5 }}>
+                              <summary className="dktx-hint" style={{ cursor: 'pointer' }}>
+                                {bi('Chi tiết', 'Details')}
+                              </summary>
+                              <div className="dktx-hint dktx-mono" style={{ marginTop: 2, wordBreak: 'break-word' }}>
+                                {selectedLink.encryptedBackup.lastError}
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                      );
                     })()}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <strong style={{ fontSize: 13.5 }}>
@@ -1987,27 +1994,6 @@ export function SimpleHnmoView({
                   <div className="dktx-hint">
                     🔒 {bi('HVR không giữ khóa giải mã — khóa chỉ nằm trên server HNMO.', 'HVR never holds the decryption key — it stays on the HNMO server only.')}
                   </div>
-                  {selectedLink.encryptedBackup?.lastError && (
-                    <div className="dktx-alert-banner dktx-alert-warning" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
-                      <div>{translateEncryptedBackupError(selectedLink.encryptedBackup.lastError, lang)}</div>
-                      {selectedLink.encryptedBackup?.lastBackupAt && (
-                        <div className="dktx-hint">
-                          {bi(
-                            `Chưa có bản mới từ: ${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt, lang)}`,
-                            `No new copy since: ${formatShortTimestamp(selectedLink.encryptedBackup.lastBackupAt, lang)}`,
-                          )}
-                        </div>
-                      )}
-                      <details style={{ fontSize: 11.5 }}>
-                        <summary className="dktx-hint" style={{ cursor: 'pointer' }}>
-                          {bi('Chi tiết', 'Details')}
-                        </summary>
-                        <div className="dktx-hint dktx-mono" style={{ marginTop: 2, wordBreak: 'break-word' }}>
-                          {selectedLink.encryptedBackup.lastError}
-                        </div>
-                      </details>
-                    </div>
-                  )}
                   <div className="sm-btn-grid-2">
                     {canSafe && (
                       <button
