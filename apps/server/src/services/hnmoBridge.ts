@@ -47,7 +47,8 @@ export interface HnmoBridgeClientOptions {
   backupBodyTimeoutMs?: number;
   /** Maximum overall wall-clock duration in ms permitted for streaming a backup archive body (default: 30m). */
   backupTotalTimeoutMs?: number;
-  /** Maximum total duration in ms permitted for reading a backup HTTP error body (default: 5s). */
+  /** Optional timeout override in ms for long-running backup/restore operations (default: max(timeoutMs, 180s)). */
+  longOperationTimeoutMs?: number;
   backupErrorBodyTimeoutMs?: number;
 }
 
@@ -105,6 +106,7 @@ const VALID_REALMS = new Set<ControlV2RealmKey>(['s6', 's9', 'arena', 'classic']
 const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}\.zip$/;
 const SAFE_OPERATION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_LONG_OPERATION_TIMEOUT_MS = 180_000;
 export const DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_BACKUP_BODY_TIMEOUT_MS = 120_000;
 export const DEFAULT_BACKUP_TOTAL_TIMEOUT_MS = 30 * 60 * 1_000;
@@ -449,6 +451,7 @@ function createInitialMockState(): MockBridgeState {
 export class HnmoBridgeClient {
   private readonly customFetch: typeof fetch | undefined;
   private readonly timeoutMs: number;
+  private readonly longOperationTimeoutMs: number;
   private readonly defaultMockMode: boolean;
   private readonly allowedTailnetSuffix: string | null;
   private readonly maxBackupDownloadBytes: number;
@@ -460,6 +463,8 @@ export class HnmoBridgeClient {
   constructor(options: HnmoBridgeClientOptions = {}) {
     this.customFetch = options.fetchFn;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.longOperationTimeoutMs =
+      options.longOperationTimeoutMs ?? Math.max(this.timeoutMs, DEFAULT_LONG_OPERATION_TIMEOUT_MS);
     this.defaultMockMode = options.mockMode ?? false;
     this.allowedTailnetSuffix = options.allowedTailnetSuffix ?? null;
     this.maxBackupDownloadBytes = options.maxBackupDownloadBytes ?? DEFAULT_MAX_BACKUP_DOWNLOAD_BYTES;
@@ -544,11 +549,13 @@ export class HnmoBridgeClient {
     path: string,
     bearerToken: string | null,
     body?: unknown,
+    timeoutMsOverride?: number,
   ): Promise<Response> {
     const fetchFn = this.customFetch ?? globalThis.fetch;
     const url = `${baseUrl}${path}`;
+    const effectiveTimeoutMs = timeoutMsOverride ?? this.timeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     timer.unref?.();
 
     const headers: Record<string, string> = {
@@ -583,7 +590,7 @@ export class HnmoBridgeClient {
           : null;
       const reason =
         err instanceof Error && err.name === 'AbortError'
-          ? `request timed out after ${this.timeoutMs}ms`
+          ? `request timed out after ${effectiveTimeoutMs}ms`
           : err instanceof Error
             ? causeCode
               ? `${err.message} (${causeCode})`
@@ -604,6 +611,7 @@ export class HnmoBridgeClient {
     method: 'GET' | 'POST',
     path: string,
     body?: unknown,
+    timeoutMsOverride?: number,
   ): Promise<T> {
     const baseUrl = this.validateAndNormalizeBaseUrl(target.bridgeBaseUrl, path);
     const bearerToken = resolveBearerToken(target, path);
@@ -613,7 +621,14 @@ export class HnmoBridgeClient {
       return this.handleMockRequest<T>(baseUrl, method, path, body);
     }
 
-    const response = await this.requestRaw(baseUrl, method, path, bearerToken, body);
+    const response = await this.requestRaw(
+      baseUrl,
+      method,
+      path,
+      bearerToken,
+      body,
+      timeoutMsOverride,
+    );
     const rawText = await response.text();
     let parsed: unknown = null;
     if (rawText.trim().length > 0) {
@@ -1799,6 +1814,7 @@ export class HnmoBridgeClient {
       'POST',
       '/api/control/v2/backups',
       payload,
+      this.longOperationTimeoutMs,
     );
   }
 
@@ -1834,6 +1850,7 @@ export class HnmoBridgeClient {
         restoreDatabase: Boolean(payload.restoreDatabase),
         confirmText,
       },
+      this.longOperationTimeoutMs,
     );
   }
 
