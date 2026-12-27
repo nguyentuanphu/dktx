@@ -10,6 +10,7 @@ import {
   formatHnmoUpdateAvailabilityLabel,
   formatFriendlyUserAgent,
   getCrashRecoveryDisplay,
+  getEncryptedBackupPhoneWarnings,
   hasHnmoUpdateTimedOut,
   isHnmoUpdateDone,
   isHnmoUpdateFailedState,
@@ -373,6 +374,101 @@ test('translateHnmoActionError translates all batch-8 error codes cleanly in VI 
       assert.ok(msg.length > 5, `${bridgeErrorCode} (${lang}) should have a non-empty message`);
       assert.doesNotMatch(msg, /\bfailed\b/i);
     }
+  }
+});
+
+test('getEncryptedBackupPhoneWarnings covers disk full, machine away, key missing, and >2d stale backup with one plain sentence each', () => {
+  const now = Date.parse('2026-12-27T12:00:00Z');
+  const freshAt = new Date(now - 6 * 60 * 60 * 1000).toISOString();
+  const staleAt = new Date(now - 49 * 60 * 60 * 1000).toISOString();
+
+  for (const lang of ['vi', 'en'] as const) {
+    // Healthy: key confirmed, recent backup, no error, online
+    assert.deepEqual(
+      getEncryptedBackupPhoneWarnings(
+        { lastBackupAt: freshAt, lastError: null, recoveryKeyConfirmedAt: freshAt },
+        'ok',
+        lang,
+        now,
+      ),
+      [],
+    );
+
+    // 1) Disk full
+    const diskFull = getEncryptedBackupPhoneWarnings(
+      { lastBackupAt: freshAt, lastError: 'ENOSPC: only 40 MiB free (need 64 MiB)', recoveryKeyConfirmedAt: freshAt },
+      'ok',
+      lang,
+      now,
+    );
+    assert.equal(diskFull.length, 1);
+    assert.equal(diskFull[0].kind, 'disk_full');
+    assert.doesNotMatch(diskFull[0].message, /ENOSPC|64 MiB|máy chủ/i);
+
+    // 2) Machine away: unreachable right now does NOT say "during backup"; lastError DOES say "during backup"
+    const awayByConn = getEncryptedBackupPhoneWarnings(
+      { lastBackupAt: freshAt, lastError: null, recoveryKeyConfirmedAt: freshAt },
+      'unreachable',
+      lang,
+      now,
+    );
+    assert.equal(awayByConn.length, 1);
+    assert.equal(awayByConn[0].kind, 'machine_away');
+    assert.doesNotMatch(awayByConn[0].message, /ECONNREFUSED|unreachable|máy chủ|during backup|lúc sao lưu/i);
+
+    const awayByErr = getEncryptedBackupPhoneWarnings(
+      { lastBackupAt: freshAt, lastError: 'fetch failed (ECONNREFUSED)', recoveryKeyConfirmedAt: freshAt },
+      'unreachable',
+      lang,
+      now,
+    );
+    assert.equal(awayByErr.length, 1);
+    assert.equal(awayByErr[0].kind, 'machine_away');
+    assert.match(awayByErr[0].message, /during backup|lúc sao lưu/i);
+
+    // 3) Key missing
+    const keyMissing = getEncryptedBackupPhoneWarnings(
+      { lastBackupAt: freshAt, lastError: null, recoveryKeyConfirmedAt: null },
+      'ok',
+      lang,
+      now,
+    );
+    assert.equal(keyMissing.length, 1);
+    assert.equal(keyMissing[0].kind, 'key_missing');
+    assert.doesNotMatch(keyMissing[0].message, /máy chủ/i);
+
+    // 4a) Nightly backup enabled, never backed up yet (lastBackupAt empty)
+    const neverBackedUp = getEncryptedBackupPhoneWarnings(
+      { nightlyEnabled: true, lastBackupAt: null, lastError: null, recoveryKeyConfirmedAt: freshAt },
+      'ok',
+      lang,
+      now,
+    );
+    assert.equal(neverBackedUp.length, 1);
+    assert.equal(neverBackedUp[0].kind, 'never_backed_up');
+    assert.doesNotMatch(neverBackedUp[0].message, /máy chủ/i);
+
+    // Nightly backup disabled and never backed up -> no never_backed_up warning
+    assert.deepEqual(
+      getEncryptedBackupPhoneWarnings(
+        { nightlyEnabled: false, lastBackupAt: null, lastError: null, recoveryKeyConfirmedAt: freshAt },
+        'ok',
+        lang,
+        now,
+      ),
+      [],
+    );
+
+    // 4b) Last backup older than 2 days
+    const stale = getEncryptedBackupPhoneWarnings(
+      { lastBackupAt: staleAt, lastError: null, recoveryKeyConfirmedAt: freshAt },
+      'ok',
+      lang,
+      now,
+    );
+    assert.equal(stale.length, 1);
+    assert.equal(stale[0].kind, 'stale_backup');
+    assert.doesNotMatch(stale[0].message, /máy chủ/i);
   }
 });
 

@@ -588,8 +588,64 @@ export function formatHnmoConnectionState(
   };
 }
 
+export const ENCRYPTED_BACKUP_STALE_MS = 2 * 24 * 60 * 60 * 1000;
+
+export type EncryptedBackupPhoneWarningKind =
+  | 'disk_full'
+  | 'machine_away'
+  | 'key_missing'
+  | 'never_backed_up'
+  | 'stale_backup'
+  | 'other_error';
+
+export interface EncryptedBackupPhoneWarning {
+  kind: EncryptedBackupPhoneWarningKind;
+  message: string;
+}
+
+function classifyEncryptedBackupError(rawError: string | null | undefined): EncryptedBackupPhoneWarningKind | null {
+  const lower = (rawError ?? '').trim().toLowerCase();
+  if (!lower) return null;
+  if (
+    lower.includes('disk space') ||
+    lower.includes('disk full') ||
+    lower.includes('no space') ||
+    lower.includes('enospc') ||
+    lower.includes('64 mib') ||
+    lower.includes('not enough free')
+  ) {
+    return 'disk_full';
+  }
+  if (
+    lower.includes('recovery_key_missing') ||
+    lower.includes('key_missing') ||
+    lower.includes('missing key') ||
+    lower.includes('no recovery key') ||
+    lower.includes('key not found') ||
+    lower.includes('decryption key')
+  ) {
+    return 'key_missing';
+  }
+  if (
+    lower.includes('econnrefused') ||
+    lower.includes('unreachable') ||
+    lower.includes('fetch failed') ||
+    lower.includes('timed out') ||
+    lower.includes('enotfound') ||
+    lower.includes('enetunreach') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('econnreset') ||
+    lower.includes('epipe') ||
+    lower.includes('offline') ||
+    lower.includes('away')
+  ) {
+    return 'machine_away';
+  }
+  return 'other_error';
+}
+
 /**
- * Translates encrypted nightly backup errors into plain Vietnamese/English.
+ * Translates encrypted nightly backup errors into one plain Vietnamese/English sentence.
  */
 export function translateEncryptedBackupError(
   rawError: string | null | undefined,
@@ -600,14 +656,20 @@ export function translateEncryptedBackupError(
   const vi = lang === 'vi';
   if (!raw) return '';
 
-  if (lower.includes('disk space') || lower.includes('enospc')) {
+  const kind = classifyEncryptedBackupError(raw);
+  if (kind === 'disk_full') {
     return vi
       ? 'Ổ đĩa trên máy này không đủ chỗ trống để lưu bản sao lưu mã hóa.'
       : 'Not enough free disk space on this machine to save the encrypted backup.';
   }
+  if (kind === 'key_missing') {
+    return vi
+      ? 'Bạn chưa lưu khóa khôi phục trong HNMO trên server đó; hãy lưu trước khi cần dùng.'
+      : 'The recovery key is not saved in HNMO on that server yet; save it before you need it.';
+  }
   if (lower.includes('404') || lower.includes('501') || lower.includes('not supported') || lower.includes('1.0.9')) {
     return vi
-      ? 'Máy chủ HNMO bản cũ (1.0.8 trở xuống) chưa hỗ trợ sao lưu mã hóa từ xa.'
+      ? 'Server HNMO bản cũ (1.0.8 trở xuống) chưa hỗ trợ sao lưu mã hóa từ xa.'
       : 'Older HNMO server (1.0.8 or earlier) does not support remote encrypted backup.';
   }
   if (lower.includes('sha-256') || lower.includes('sha256') || lower.includes('mismatch')) {
@@ -617,8 +679,8 @@ export function translateEncryptedBackupError(
   }
   if (lower.includes('backup_in_progress') || lower.includes('already running')) {
     return vi
-      ? 'HNMO đang chạy một bản sao lưu khác. HVR sẽ thử lại sau.'
-      : 'HNMO is already running another backup. HVR will retry later.';
+      ? 'HNMO đang chạy một bản sao lưu khác; HVR sẽ thử lại sau.'
+      : 'HNMO is already running another backup; HVR will retry later.';
   }
   if (lower.includes('restore_in_progress') || lower.includes('update_in_progress')) {
     return vi
@@ -630,19 +692,88 @@ export function translateEncryptedBackupError(
       ? 'HNMO tạm từ chối sao lưu lúc này (chưa sẵn sàng).'
       : 'HNMO could not run encrypted backup right now.';
   }
-  if (
-    lower.includes('econnrefused') ||
-    lower.includes('unreachable') ||
-    lower.includes('fetch failed') ||
-    lower.includes('timed out') ||
-    lower.includes('enotfound') ||
-    lower.includes('enetunreach')
-  ) {
+  if (kind === 'machine_away') {
     return vi
-      ? 'Không kết nối được tới máy chủ HNMO trong lúc sao lưu. HVR sẽ tự thử lại.'
-      : 'Could not reach the HNMO server during backup. HVR will retry automatically.';
+      ? 'Không kết nối được tới server HNMO lúc sao lưu; HVR sẽ tự thử lại sau.'
+      : 'Could not reach the HNMO server during backup; HVR will retry automatically.';
   }
-  return vi ? 'Sao lưu chưa thành công. HVR sẽ thử lại.' : 'Backup did not complete. HVR will retry.';
+  return vi ? 'Sao lưu chưa thành công; HVR sẽ thử lại sau.' : 'Backup did not complete; HVR will retry automatically.';
+}
+
+/**
+ * Returns plain one-sentence phone warnings for the nightly encrypted backup section:
+ * disk full, machine away, missing recovery key, never backed up while enabled, or last backup older than 2 days.
+ */
+export function getEncryptedBackupPhoneWarnings(
+  backup:
+    | {
+        nightlyEnabled?: boolean | null;
+        lastBackupAt?: string | null;
+        lastError?: string | null;
+        recoveryKeyConfirmedAt?: string | null;
+      }
+    | null
+    | undefined,
+  connectionKind: 'ok' | 'stopped' | 'unreachable' | 'unknown',
+  lang: 'vi' | 'en',
+  nowMs: number = Date.now(),
+): EncryptedBackupPhoneWarning[] {
+  const vi = lang === 'vi';
+  const warnings: EncryptedBackupPhoneWarning[] = [];
+  const seenKinds = new Set<EncryptedBackupPhoneWarningKind>();
+
+  const rawError = (backup?.lastError ?? '').trim();
+  if (rawError) {
+    const errKind = classifyEncryptedBackupError(rawError) ?? 'other_error';
+    seenKinds.add(errKind);
+    warnings.push({
+      kind: errKind,
+      message: translateEncryptedBackupError(rawError, lang),
+    });
+  }
+
+  if (connectionKind === 'unreachable' && !seenKinds.has('machine_away')) {
+    seenKinds.add('machine_away');
+    warnings.push({
+      kind: 'machine_away',
+      message: vi
+        ? 'Hiện không kết nối được tới HNMO trên server này.'
+        : 'Cannot reach HNMO on this server right now.',
+    });
+  }
+
+  if (!backup?.recoveryKeyConfirmedAt && !seenKinds.has('key_missing')) {
+    seenKinds.add('key_missing');
+    warnings.push({
+      kind: 'key_missing',
+      message: vi
+        ? 'Bạn chưa lưu khóa khôi phục trong HNMO trên server đó; hãy lưu trước khi cần dùng.'
+        : 'The recovery key is not saved in HNMO on that server yet; save it before you need it.',
+    });
+  }
+
+  if (!backup?.lastBackupAt) {
+    if (backup?.nightlyEnabled !== false) {
+      warnings.push({
+        kind: 'never_backed_up',
+        message: vi
+          ? 'Sao lưu hằng đêm đang bật nhưng chưa có bản nào được tạo; hãy kiểm tra server HNMO.'
+          : 'Nightly backup is on, but no backup has been made yet; please check the HNMO server.',
+      });
+    }
+  } else {
+    const lastTs = Date.parse(backup.lastBackupAt);
+    if (Number.isFinite(lastTs) && nowMs - lastTs > ENCRYPTED_BACKUP_STALE_MS) {
+      warnings.push({
+        kind: 'stale_backup',
+        message: vi
+          ? 'Bản sao lưu mã hóa gần nhất đã quá 2 ngày; hãy kiểm tra lại server HNMO.'
+          : 'The last encrypted backup is more than 2 days old; please check the HNMO server.',
+      });
+    }
+  }
+
+  return warnings;
 }
 
 /** Shortens a raw browser User-Agent string (e.g. "Mozilla/5.0 ...") into "Chrome trên Windows" / "Chrome on Windows". */
