@@ -79,6 +79,113 @@ export function formatHnmoUpdateAvailabilityLabel(
     : `HNMO is up to date (${info.currentVersion})`;
 }
 
+export type HnmoUpdateButtonVisualState =
+  | 'offline'
+  | 'updating'
+  | 'checking'
+  | 'unsupported'
+  | 'up_to_date'
+  | 'available'
+  | 'unchecked';
+
+export interface HnmoUpdateButtonState {
+  visualState: HnmoUpdateButtonVisualState;
+  disabled: boolean;
+  label: string;
+  title: string;
+  className: string;
+}
+
+/**
+ * Computes the visual state, disabled flag, CSS modifier class, and VI/EN label
+ * for the "Update HNMO" action button so it never shows an active accent highlight
+ * while offline/updating or a misleading "Update HNMO" label on 1.0.8.
+ */
+export function getHnmoUpdateButtonState(input: {
+  info: HnmoUpdateCheckInfo | null;
+  checking: boolean;
+  updating: boolean;
+  offline: boolean;
+  lang: 'vi' | 'en';
+}): HnmoUpdateButtonState {
+  const { info, checking, updating, offline, lang } = input;
+  const vi = lang === 'vi';
+  const title = formatHnmoUpdateAvailabilityLabel(info, lang);
+
+  if (updating) {
+    return {
+      visualState: 'updating',
+      disabled: true,
+      label: vi ? '⏳ Đang cập nhật HNMO...' : '⏳ Updating HNMO...',
+      title: vi ? 'HNMO đang được cập nhật.' : 'HNMO update is in progress.',
+      className: 'sm-btn sm-btn-update-busy',
+    };
+  }
+
+  if (offline) {
+    const versionSuffix =
+      info?.available && !info.unsupported && info.targetVersion ? ` (${info.targetVersion})` : '';
+    return {
+      visualState: 'offline',
+      disabled: true,
+      label: vi ? `⬆ Cập nhật HNMO${versionSuffix}` : `⬆ Update HNMO${versionSuffix}`,
+      title: vi
+        ? 'HNMO đang tắt hoặc không kết nối được.'
+        : 'HNMO is stopped or unreachable.',
+      className: 'sm-btn',
+    };
+  }
+
+  if (checking) {
+    return {
+      visualState: 'checking',
+      disabled: true,
+      label: vi ? '… Đang kiểm tra' : '… Checking...',
+      title: vi ? 'Đang kiểm tra bản mới...' : 'Checking for updates...',
+      className: 'sm-btn sm-btn-update-busy',
+    };
+  }
+
+  if (info?.unsupported) {
+    return {
+      visualState: 'unsupported',
+      disabled: true,
+      label: vi ? 'Cần HNMO 1.0.9+' : 'Needs HNMO 1.0.9+',
+      title,
+      className: 'sm-btn sm-btn-update-current',
+    };
+  }
+
+  if (info && !info.available) {
+    return {
+      visualState: 'up_to_date',
+      disabled: true,
+      label: vi ? '✓ HNMO đã mới nhất' : '✓ HNMO is up to date',
+      title,
+      className: 'sm-btn sm-btn-update-current',
+    };
+  }
+
+  if (info?.available) {
+    const versionSuffix = info.targetVersion ? ` (${info.targetVersion})` : '';
+    return {
+      visualState: 'available',
+      disabled: false,
+      label: vi ? `⬆ Cập nhật HNMO${versionSuffix}` : `⬆ Update HNMO${versionSuffix}`,
+      title,
+      className: 'sm-btn sm-btn-update-available',
+    };
+  }
+
+  return {
+    visualState: 'unchecked',
+    disabled: false,
+    label: vi ? '⬆ Cập nhật HNMO' : '⬆ Update HNMO',
+    title,
+    className: 'sm-btn',
+  };
+}
+
 export function translateHnmoUpdateRefusal(
   input: { code?: string | null; bridgeErrorCode?: string | null; message?: string | null; messageVi?: string | null },
   lang: 'vi' | 'en',

@@ -32,6 +32,7 @@ import {
   formatHnmoConnectionState,
   formatHnmoUpdateAvailabilityLabel,
   getEncryptedBackupPhoneWarnings,
+  getHnmoUpdateButtonState,
   formatHnmoUpdateStateLabel,
   getCrashRecoveryDisplay,
   hasHnmoUpdateTimedOut,
@@ -1699,32 +1700,28 @@ export function SimpleHnmoView({
                   </div>
                 )}
 
-                {isAdmin && (
+                {isAdmin && (() => {
+                  const connState = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
+                  const isServerOffline = connState.kind === 'stopped' || connState.kind === 'unreachable';
+                  const isHnmoUpdating = Boolean(
+                    hnmoUpdateProgress?.active && !hnmoUpdateProgress.done && !hnmoUpdateProgress.failed,
+                  );
+                  const updateBtnState = getHnmoUpdateButtonState({
+                    info: hnmoUpdateInfo,
+                    checking: hnmoUpdateChecking,
+                    updating: isHnmoUpdating,
+                    offline: isServerOffline,
+                    lang,
+                  });
+                  return (
                   <div className="sm-power-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <div className="sm-btn-grid-2">
                       <button
                         type="button"
-                        className="sm-btn"
-                        disabled={
-                          Boolean(hnmoUpdateInfo?.unsupported) ||
-                          Boolean(hnmoUpdateInfo && !hnmoUpdateInfo.available) ||
-                          Boolean(hnmoUpdateProgress?.active && !hnmoUpdateProgress.done && !hnmoUpdateProgress.failed) ||
-                          (() => {
-                            const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
-                            return c.kind === 'stopped' || c.kind === 'unreachable';
-                          })()
-                        }
-                        style={
-                          hnmoUpdateInfo?.available && !hnmoUpdateInfo.unsupported
-                            ? {
-                                borderColor: 'var(--accent)',
-                                color: 'var(--accent)',
-                                background: 'var(--accent-soft, rgba(158, 214, 174, 0.14))',
-                              }
-                            : hnmoUpdateInfo?.unsupported || (hnmoUpdateInfo && !hnmoUpdateInfo.available)
-                              ? { opacity: 0.72, cursor: 'default' }
-                              : undefined
-                        }
+                        className={updateBtnState.className}
+                        data-update-state={updateBtnState.visualState}
+                        title={updateBtnState.title}
+                        disabled={updateBtnState.disabled}
                         onClick={() => {
                           if (!hnmoUpdateInfo?.available || !hnmoUpdateInfo.targetVersion) {
                             void runHnmoUpdateCheck(selectedInstance.id, true);
@@ -1765,23 +1762,13 @@ export function SimpleHnmoView({
                           });
                         }}
                       >
-                        {hnmoUpdateInfo?.available && !hnmoUpdateInfo.unsupported
-                          ? bi(
-                              `⬆ Cập nhật HNMO (${hnmoUpdateInfo.targetVersion})`,
-                              `⬆ Update HNMO (${hnmoUpdateInfo.targetVersion})`,
-                            )
-                          : hnmoUpdateInfo && !hnmoUpdateInfo.available && !hnmoUpdateInfo.unsupported
-                            ? bi('✓ HNMO đã mới nhất', '✓ HNMO is up to date')
-                            : bi('⬆ Cập nhật HNMO', '⬆ Update HNMO')}
+                        {updateBtnState.label}
                       </button>
 
                       <button
                         type="button"
                         className="sm-btn"
-                        disabled={(() => {
-                          const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
-                          return c.kind === 'stopped' || c.kind === 'unreachable';
-                        })()}
+                        disabled={isServerOffline}
                         onClick={() => {
                           setStepUpErr(null);
                           setPendingAction({
@@ -1814,13 +1801,7 @@ export function SimpleHnmoView({
                       <button
                         type="button"
                         className="dktx-btn dktx-btn-ghost dktx-btn-sm"
-                        disabled={
-                          hnmoUpdateChecking ||
-                          (() => {
-                            const c = formatHnmoConnectionState(selectedLink, status, lang, browserOffline);
-                            return c.kind === 'stopped' || c.kind === 'unreachable';
-                          })()
-                        }
+                        disabled={hnmoUpdateChecking || isServerOffline}
                         onClick={() => void runHnmoUpdateCheck(selectedInstance.id, true)}
                       >
                         ↻ {bi('Kiểm tra', 'Check')}
@@ -1889,7 +1870,8 @@ export function SimpleHnmoView({
                       </div>
                     )}
                   </div>
-                )}
+                  );
+                })()}
 
                 {isAdmin && (
                   <div className="sm-danger-zone">

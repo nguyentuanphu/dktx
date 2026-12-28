@@ -11,6 +11,7 @@ import {
   formatFriendlyUserAgent,
   getCrashRecoveryDisplay,
   getEncryptedBackupPhoneWarnings,
+  getHnmoUpdateButtonState,
   hasHnmoUpdateTimedOut,
   isHnmoUpdateDone,
   isHnmoUpdateFailedState,
@@ -95,6 +96,109 @@ test('formatHnmoUpdateAvailabilityLabel formats 1.0.8->1.0.9, up-to-date, and un
     ),
     /1\.0\.8.*1\.0\.9/,
   );
+});
+
+test('getHnmoUpdateButtonState covers available, up_to_date, unsupported, updating, checking, offline, and unchecked states', () => {
+  const availableInfo = {
+    available: true,
+    currentVersion: '1.0.8',
+    targetVersion: '1.0.9',
+    state: 'idle',
+    percent: 0,
+  };
+  const upToDateInfo = {
+    available: false,
+    currentVersion: '1.0.9',
+    targetVersion: null,
+    state: 'idle',
+    percent: 0,
+  };
+  const unsupportedInfo = {
+    available: false,
+    unsupported: true,
+    currentVersion: '1.0.8',
+    targetVersion: null,
+    state: 'unsupported',
+    percent: 0,
+  };
+
+  const avail = getHnmoUpdateButtonState({ info: availableInfo, checking: false, updating: false, offline: false, lang: 'en' });
+  assert.equal(avail.visualState, 'available');
+  assert.equal(avail.disabled, false);
+  assert.equal(avail.className, 'sm-btn sm-btn-update-available');
+  assert.equal(avail.label, '⬆ Update HNMO (1.0.9)');
+
+  const offlineWithCachedAvail = getHnmoUpdateButtonState({
+    info: availableInfo,
+    checking: false,
+    updating: false,
+    offline: true,
+    lang: 'vi',
+  });
+  assert.equal(offlineWithCachedAvail.visualState, 'offline');
+  assert.equal(offlineWithCachedAvail.disabled, true);
+  assert.equal(offlineWithCachedAvail.className, 'sm-btn');
+  assert.equal(offlineWithCachedAvail.label, '⬆ Cập nhật HNMO (1.0.9)');
+
+  const updating = getHnmoUpdateButtonState({
+    info: availableInfo,
+    checking: false,
+    updating: true,
+    offline: true,
+    lang: 'en',
+  });
+  assert.equal(updating.visualState, 'updating');
+  assert.equal(updating.disabled, true);
+  assert.equal(updating.className, 'sm-btn sm-btn-update-busy');
+  assert.equal(updating.label, '⏳ Updating HNMO...');
+
+  const checking = getHnmoUpdateButtonState({
+    info: null,
+    checking: true,
+    updating: false,
+    offline: false,
+    lang: 'vi',
+  });
+  assert.equal(checking.visualState, 'checking');
+  assert.equal(checking.disabled, true);
+  assert.equal(checking.className, 'sm-btn sm-btn-update-busy');
+  assert.equal(checking.label, '… Đang kiểm tra');
+
+  const unsupported = getHnmoUpdateButtonState({
+    info: unsupportedInfo,
+    checking: false,
+    updating: false,
+    offline: false,
+    lang: 'en',
+  });
+  assert.equal(unsupported.visualState, 'unsupported');
+  assert.equal(unsupported.disabled, true);
+  assert.equal(unsupported.className, 'sm-btn sm-btn-update-current');
+  assert.equal(unsupported.label, 'Needs HNMO 1.0.9+');
+
+  const current = getHnmoUpdateButtonState({
+    info: upToDateInfo,
+    checking: false,
+    updating: false,
+    offline: false,
+    lang: 'vi',
+  });
+  assert.equal(current.visualState, 'up_to_date');
+  assert.equal(current.disabled, true);
+  assert.equal(current.className, 'sm-btn sm-btn-update-current');
+  assert.equal(current.label, '✓ HNMO đã mới nhất');
+
+  const unchecked = getHnmoUpdateButtonState({
+    info: null,
+    checking: false,
+    updating: false,
+    offline: false,
+    lang: 'en',
+  });
+  assert.equal(unchecked.visualState, 'unchecked');
+  assert.equal(unchecked.disabled, false);
+  assert.equal(unchecked.className, 'sm-btn');
+  assert.equal(unchecked.label, '⬆ Update HNMO');
 });
 
 test('translateHnmoUpdateRefusal maps locked, backup/restore, and already-updating in EN and VI', () => {

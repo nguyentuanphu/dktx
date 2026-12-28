@@ -1038,6 +1038,31 @@ pre,
   color: var(--text-primary);
 }
 
+.sm-btn-update-available {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.sm-btn-update-available:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+  color: var(--accent-hover);
+}
+
+.sm-btn-update-current:disabled {
+  opacity: 0.72;
+  cursor: default;
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.sm-btn-update-busy:disabled {
+  opacity: 0.85;
+  cursor: progress;
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
 .sm-btn-danger {
   background: var(--danger-soft);
   border-color: rgba(239, 68, 68, 0.6);
